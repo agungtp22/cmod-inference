@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -183,6 +183,20 @@ impl GgufValue {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32_slice(&self) -> Option<&[u32]> {
+        match self {
+            Self::ArrayU32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool_slice(&self) -> Option<&[bool]> {
+        match self {
+            Self::ArrayBool(v) => Some(v.as_slice()),
             _ => None,
         }
     }
@@ -613,7 +627,7 @@ fn read_gguf_string<R: Read>(r: &mut R) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32) -> Result<GgufValue> {
+fn read_gguf_value<R: Read + Seek>(r: &mut BufReader<R>, vtype: u32) -> Result<GgufValue> {
     Ok(match vtype {
         0 => GgufValue::U8(read_u8(r)?),
         1 => GgufValue::I8(read_i8(r)?),
@@ -627,10 +641,26 @@ fn read_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32) -> Result<GgufValue> {
         9 => {
             let elem_type = read_u32(r)?;
             let len = read_u64(r)?;
-            if len <= 256 && elem_type == 4 {
+            if len <= 256 && (elem_type == 4 || elem_type == 5) {
                 let mut v = Vec::with_capacity(len as usize);
                 for _ in 0..len {
-                    v.push(read_u32(r)?);
+                    let val = if elem_type == 4 {
+                        read_u32(r)?
+                    } else {
+                        read_i32(r)?.max(0) as u32
+                    };
+                    v.push(val);
+                }
+                GgufValue::ArrayU32(v)
+            } else if len <= 256 && (elem_type == 10 || elem_type == 11) {
+                let mut v = Vec::with_capacity(len as usize);
+                for _ in 0..len {
+                    let val = if elem_type == 10 {
+                        read_u64(r)? as u32
+                    } else {
+                        read_i64(r)?.max(0) as u32
+                    };
+                    v.push(val);
                 }
                 GgufValue::ArrayU32(v)
             } else if len <= 256 && elem_type == 7 {
@@ -651,27 +681,59 @@ fn read_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32) -> Result<GgufValue> {
     })
 }
 
-fn skip_gguf_array<R: Read + Seek>(r: &mut R, elem_type: u32, len: u64) -> Result<()> {
+fn skip_gguf_array<R: Read + Seek>(
+    r: &mut BufReader<R>,
+    elem_type: u32,
+    len: u64,
+) -> Result<()> {
     match elem_type {
         0 | 1 | 7 => {
-            r.seek(SeekFrom::Current(len as i64))?;
+            r.seek_relative(len as i64)?;
         }
         2 | 3 => {
-            r.seek(SeekFrom::Current((len * 2) as i64))?;
+            r.seek_relative((len * 2) as i64)?;
         }
         4 | 5 | 6 => {
-            r.seek(SeekFrom::Current((len * 4) as i64))?;
+            r.seek_relative((len * 4) as i64)?;
         }
         10 | 11 | 12 => {
-            r.seek(SeekFrom::Current((len * 8) as i64))?;
+            r.seek_relative((len * 8) as i64)?;
         }
         8 => {
             for _ in 0..len {
                 let slen = read_u64(r)?;
-                r.seek(SeekFrom::Current(slen as i64))?;
+                r.seek_relative(slen as i64)?;
             }
         }
         other => bail!("Tipe elemen array GGUF tidak didukung: {other}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn parses_i32_and_bool_gguf_arrays() {
+        let mut raw = Vec::new();
+        // Array of I32 (elem_type = 5, len = 6): [8, 8, 8, 8, 8, 2]
+        raw.extend_from_slice(&5u32.to_le_bytes());
+        raw.extend_from_slice(&6u64.to_le_bytes());
+        for v in [8i32, 8, 8, 8, 8, 2] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut r = BufReader::new(Cursor::new(raw));
+        let val = read_gguf_value(&mut r, 9).unwrap();
+        assert_eq!(val.as_u32_slice(), Some(&[8, 8, 8, 8, 8, 2][..]));
+
+        let mut raw_b = Vec::new();
+        raw_b.extend_from_slice(&7u32.to_le_bytes());
+        raw_b.extend_from_slice(&3u64.to_le_bytes());
+        raw_b.extend_from_slice(&[1u8, 1, 0]);
+        let mut rb = BufReader::new(Cursor::new(raw_b));
+        let val_b = read_gguf_value(&mut rb, 9).unwrap();
+        assert_eq!(val_b.as_bool_slice(), Some(&[true, true, false][..]));
+    }
 }

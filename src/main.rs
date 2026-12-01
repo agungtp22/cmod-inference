@@ -93,7 +93,7 @@ TIPS:
         #[arg(long, env = "CMOD_INFERENCE_CORS_ORIGINS")]
         cors_origin: Option<String>,
 
-        /// Jenis backend: native | mlx | cluster | llamacpp | vllm | passthrough
+        /// Jenis backend: native | nvme-moe | mlx | cluster | llamacpp | vllm | passthrough
         #[arg(short, long)]
         backend: Option<String>,
 
@@ -148,6 +148,10 @@ TIPS:
         /// Offload bobot expert MoE ke CPU RAM sambil menjaga Attention & KV-Cache tetap di VRAM
         #[arg(long)]
         moe_cpu_offload: bool,
+
+        /// Anggaran VRAM LRU Expert Cache dalam MB untuk --backend nvme-moe (default: 4096)
+        #[arg(long)]
+        vram_cache_mb: Option<usize>,
 
         /// Mode pembagian Multi-GPU: layer | row | tensor | none
         #[arg(long)]
@@ -530,6 +534,7 @@ async fn main() -> Result<()> {
             slots,
             gpu_layers,
             moe_cpu_offload,
+            vram_cache_mb,
             split_mode,
             tensor_split,
             main_gpu,
@@ -585,6 +590,7 @@ async fn main() -> Result<()> {
                 match bk.trim().to_ascii_lowercase().as_str() {
                     "auto" => cfg.backend.kind = BackendKind::Auto,
                     "native" | "embedded" | "in-process" => cfg.backend.kind = BackendKind::Native,
+                    "nvme-moe" | "nvme_moe" | "nvme" => cfg.backend.kind = BackendKind::NvmeMoe,
                     "cluster" | "router" | "multi-node" => cfg.backend.kind = BackendKind::Cluster,
                     "mlx" | "mlx-lm" | "mlx_lm" => {
                         cfg.backend.kind = BackendKind::Mlx;
@@ -597,7 +603,7 @@ async fn main() -> Result<()> {
                     }
                     "passthrough" => cfg.backend.kind = BackendKind::Passthrough,
                     other => anyhow::bail!(
-                        "Backend tidak dikenal: '{other}'. Pilihan: native, mlx, cluster, llamacpp, vllm, passthrough"
+                        "Backend tidak dikenal: '{other}'. Pilihan: native, nvme-moe, mlx, cluster, llamacpp, vllm, passthrough"
                     ),
                 }
             }
@@ -701,6 +707,9 @@ async fn main() -> Result<()> {
             if moe_cpu_offload {
                 cfg.backend.moe_cpu_offload = true;
             }
+            if let Some(mb) = vram_cache_mb {
+                cfg.backend.vram_cache_mb = mb.max(256);
+            }
             if let Some(sm) = split_mode {
                 let mode = sm.trim().to_ascii_lowercase();
                 if matches!(mode.as_str(), "none" | "layer" | "row" | "tensor") {
@@ -802,7 +811,23 @@ async fn main() -> Result<()> {
             telemetry.spawn_sampler(hw.clone());
 
             let (_managed, backend): (Option<ManagedLlamaServer>, Arc<dyn InferenceBackend>) =
-                if matches!(cfg.backend.kind, BackendKind::Native) {
+                if matches!(cfg.backend.kind, BackendKind::NvmeMoe) {
+                    #[cfg(all(target_os = "macos", feature = "native"))]
+                    {
+                        let moe = cmod_inference::backend::nvme_moe::gemma4::Gemma4NvmeBackend::load(
+                            &cfg.backend,
+                            telemetry.clone(),
+                            cfg.backend.vram_cache_mb,
+                        )?;
+                        (None, Arc::new(moe))
+                    }
+                    #[cfg(not(all(target_os = "macos", feature = "native")))]
+                    {
+                        anyhow::bail!(
+                            "Backend 'nvme-moe' saat ini memerlukan macOS Apple Silicon dengan build --features metal"
+                        );
+                    }
+                } else if matches!(cfg.backend.kind, BackendKind::Native) {
                     #[cfg(feature = "native")]
                     {
                         let native =

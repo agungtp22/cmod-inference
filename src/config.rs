@@ -38,6 +38,7 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 pub enum BackendKind {
     Auto,
     Native,
+    NvmeMoe,
     Cluster,
     Mlx,
     Vllm,
@@ -135,6 +136,8 @@ pub struct BackendConfig {
     pub models_dir: String,
     pub parallel_slots: u32,
     pub moe_cpu_offload: bool,
+    /// VRAM budget (MB) for the Direct I/O NVMe-MoE LRU Expert Cache (`--vram-cache-mb`, default: 4096)
+    pub vram_cache_mb: usize,
     /// Multi-GPU split mode: "layer" (default), "row", "tensor", or "none" (single GPU)
     pub split_mode: String,
     /// Optional relative VRAM ratio per GPU (e.g. [0.65, 0.35] or [24.0, 12.0])
@@ -174,6 +177,7 @@ impl Default for BackendConfig {
             models_dir: default_models_dir().display().to_string(),
             parallel_slots: 4,
             moe_cpu_offload: false,
+            vram_cache_mb: 4096,
             split_mode: "layer".to_string(),
             tensor_split: Vec::new(),
             main_gpu: 0,
@@ -268,6 +272,7 @@ impl InferenceConfig {
             match v.trim().to_ascii_lowercase().as_str() {
                 "auto" => self.backend.kind = BackendKind::Auto,
                 "native" | "embedded" | "in-process" => self.backend.kind = BackendKind::Native,
+                "nvme-moe" | "nvme_moe" | "nvme" => self.backend.kind = BackendKind::NvmeMoe,
                 "cluster" | "router" | "multi-node" => self.backend.kind = BackendKind::Cluster,
                 "mlx" | "mlx-lm" | "mlx_lm" => {
                     self.backend.kind = BackendKind::Mlx;

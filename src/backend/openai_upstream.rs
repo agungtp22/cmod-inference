@@ -302,6 +302,7 @@ impl InferenceBackend for OpenAiUpstreamBackend {
         match self.kind {
             BackendKind::Auto => "auto",
             BackendKind::Native => "native",
+            BackendKind::NvmeMoe => "nvme-moe",
             BackendKind::Vllm => "vllm",
             BackendKind::Llamacpp => "llamacpp",
             BackendKind::Passthrough => "passthrough",

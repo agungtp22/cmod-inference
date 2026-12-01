@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod gemma4;
 pub mod gguf;
 pub mod metal;
 pub mod quant;
