@@ -7,6 +7,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+use crate::backend::nvme_moe::cache::ExpertCacheStats;
 use crate::hardware::HardwareReport;
 
 const MAX_RECENT_REQUESTS: usize = 60;
@@ -126,6 +127,8 @@ pub struct TelemetrySnapshot {
     pub logs: Vec<TelemetryLogEntry>,
     pub system: SystemMetrics,
     pub history: TelemetryHistory,
+    #[serde(default)]
+    pub expert_cache: Option<ExpertCacheStats>,
 }
 
 struct TelemetryInner {
@@ -141,6 +144,7 @@ struct TelemetryInner {
     cpu_history: VecDeque<f32>,
     disk_history: VecDeque<f64>,
     last_error_at: Option<Instant>,
+    expert_cache: Option<ExpertCacheStats>,
 }
 
 pub struct TelemetryStore {
@@ -219,8 +223,14 @@ impl TelemetryStore {
                 cpu_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
                 disk_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
                 last_error_at: None,
+                expert_cache: None,
             }),
         })
+    }
+
+    pub fn update_expert_cache(&self, stats: ExpertCacheStats) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.expert_cache = Some(stats);
     }
 
     pub fn push_log(&self, level: &str, message: impl Into<String>) {
@@ -427,6 +437,7 @@ impl TelemetryStore {
                 cpu_load_pct: g.cpu_history.iter().copied().collect(),
                 disk_read_mbps: g.disk_history.iter().copied().collect(),
             },
+            expert_cache: g.expert_cache.clone(),
         }
     }
 

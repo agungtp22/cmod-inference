@@ -1,5 +1,6 @@
 pub mod cluster;
 pub mod native_llama;
+pub mod nvme_moe;
 pub mod openai_upstream;
 pub mod parser;
 pub mod supervisor;

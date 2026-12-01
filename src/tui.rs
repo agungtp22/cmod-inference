@@ -989,30 +989,50 @@ fn draw_bottom_bars(f: &mut Frame, st: &StatusResponse, area: Rect, th: Theme) {
         th,
     );
 
-    // 2. KV-Cache L2 RAM + Hit rate
-    let kv = &st.kv_cache;
-    let total_hits = kv.l1_vram_hits + kv.l2_ram_hits + kv.l3_disk_hits;
-    let total_lookups = total_hits + kv.misses;
-    let hit_pct = if total_lookups > 0 {
-        (total_hits * 100) / total_lookups
+    // 2. Experts in VRAM (when NVMe-MoE engine active) or KV-Cache L1/L2
+    if let Some(ec) = tm.and_then(|t| t.expert_cache.as_ref()) {
+        let cap = ec.capacity_experts.max(1) as f64;
+        let ratio = (ec.cached_experts as f64 / cap).clamp(0.0, 1.0);
+        draw_meter(
+            f,
+            rows[1],
+            "Experts in VRAM",
+            &format!(
+                "{}/{} · {:.1} GB ({:.0}% hit)",
+                ec.cached_experts,
+                ec.capacity_experts,
+                ec.vram_used_mb / 1024.0,
+                ec.hit_rate_pct
+            ),
+            ratio,
+            th.progress,
+            th,
+        );
     } else {
-        0
-    };
-    let l2_mb = kv.l2_ram_used_bytes as f64 / 1_048_576.0;
-    let l2_budget = kv.l2_ram_budget_mb.max(1) as f64;
-    let l2_ratio = (l2_mb / l2_budget).clamp(0.0, 1.0);
-    draw_meter(
-        f,
-        rows[1],
-        "KV-Cache L1/L2",
-        &format!(
-            "{hit_pct}% hit · L1:{} L2:{:.0}MB",
-            kv.l1_vram_hits, l2_mb
-        ),
-        l2_ratio,
-        th.progress,
-        th,
-    );
+        let kv = &st.kv_cache;
+        let total_hits = kv.l1_vram_hits + kv.l2_ram_hits + kv.l3_disk_hits;
+        let total_lookups = total_hits + kv.misses;
+        let hit_pct = if total_lookups > 0 {
+            (total_hits * 100) / total_lookups
+        } else {
+            0
+        };
+        let l2_mb = kv.l2_ram_used_bytes as f64 / 1_048_576.0;
+        let l2_budget = kv.l2_ram_budget_mb.max(1) as f64;
+        let l2_ratio = (l2_mb / l2_budget).clamp(0.0, 1.0);
+        draw_meter(
+            f,
+            rows[1],
+            "KV-Cache L1/L2",
+            &format!(
+                "{hit_pct}% hit · L1:{} L2:{:.0}MB",
+                kv.l1_vram_hits, l2_mb
+            ),
+            l2_ratio,
+            th.progress,
+            th,
+        );
+    }
 
     // 3. System RAM
     let ram_used = tm.map(|t| t.system.ram_used_mb).unwrap_or(0) as f64 / 1024.0;

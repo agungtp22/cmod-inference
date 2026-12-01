@@ -265,6 +265,23 @@ TIPS:
         #[arg(long, default_value_t = 500)]
         interval_ms: u64,
     },
+    /// Verifikasi kernel Metal zero-copy & benchmark Direct I/O NVMe expert streaming pada model MoE .gguf
+    NvmeBench {
+        /// Path file model MoE .gguf (contoh: ~/.cmod/models/gemma-4-26B-A4B-it-UD-IQ4_NL.gguf)
+        model: PathBuf,
+        /// Anggaran VRAM LRU Expert Cache dalam MB (default: 4096 MB)
+        #[arg(long, default_value_t = 4096)]
+        vram_cache_mb: usize,
+        /// Jumlah simulasi token untuk mengukur throughput streaming & hit rate (default: 16)
+        #[arg(long, default_value_t = 16)]
+        tokens: usize,
+        /// Matikan Direct I/O F_NOCACHE (gunakan OS page cache untuk perbandingan)
+        #[arg(long)]
+        no_direct_io: bool,
+        /// Jumlah thread paralel pread NVMe (default: 6)
+        #[arg(long, default_value_t = 6)]
+        io_threads: usize,
+    },
     /// Hentikan proses server `cmod serve` yang sedang berjalan di mesin ini
     Stop {
         /// Hentikan hanya PID tertentu (opsional; default hentikan semua proses `cmod serve`)
@@ -473,6 +490,22 @@ async fn main() -> Result<()> {
             interval_ms,
         } => {
             cmod_inference::tui::run_tui(url, api_key, interval_ms).await?;
+        }
+        Commands::NvmeBench {
+            model,
+            vram_cache_mb,
+            tokens,
+            no_direct_io,
+            io_threads,
+        } => {
+            let expanded = expand_tilde(&model);
+            cmod_inference::backend::nvme_moe::run_nvme_bench(
+                &expanded,
+                vram_cache_mb,
+                tokens,
+                !no_direct_io,
+                io_threads,
+            )?;
         }
         Commands::Stop { pid } => {
             run_stop(pid)?;
