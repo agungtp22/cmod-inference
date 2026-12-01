@@ -1,0 +1,1722 @@
+#[cfg(all(target_os = "macos", feature = "native"))]
+mod imp {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use anyhow::{anyhow, bail, Context, Result};
+    use half::f16;
+    use llama_cpp_2::llama_backend::LlamaBackend;
+    use llama_cpp_2::model::params::LlamaModelParams;
+    use llama_cpp_2::model::LlamaModel;
+    use llama_cpp_2::token::LlamaToken;
+    use metal::Buffer;
+    use tokio::sync::mpsc;
+    use tracing::{info, warn};
+
+    use crate::backend::nvme_moe::cache::{ExpertKey, NvmeExpertCache, SlotTensorOffsets};
+    use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan};
+    use crate::backend::nvme_moe::metal::MetalMoeDevice;
+    use crate::backend::nvme_moe::quant::dequant_row_iq4_nl;
+    use crate::backend::parser::NativeOutputParser;
+    use crate::backend::{BackendHealth, EventStream, InferenceBackend};
+    use crate::config::BackendConfig;
+    use crate::ir::{
+        CanonicalRequest, CanonicalResponse, CanonicalStreamEvent, CanonicalToolCall, ContentPart,
+        PriorityLane, Role, StopReason, UsageStats,
+    };
+    use crate::telemetry::{make_request_record, TelemetryStore};
+
+    const RESIDENT_ALIGN: usize = 256;
+
+    fn align_up(n: usize, a: usize) -> usize {
+        n.div_ceil(a) * a
+    }
+
+    #[derive(Clone, Copy)]
+    struct TensorRef {
+        offset: u64,
+        rows: u32,
+        cols: u32,
+        ggml_type: GgmlType,
+    }
+
+    struct HcRefs {
+        norm: TensorRef,
+        down: TensorRef,
+        up: TensorRef,
+        inject: Option<TensorRef>,
+    }
+
+    struct PleLayerRefs {
+        key: TensorRef,
+        value: TensorRef,
+        norm_key: TensorRef,
+        norm_query: TensorRef,
+        norm_conv: TensorRef,
+        conv1d: TensorRef,
+    }
+
+    enum LayerAttnKind {
+        Gdn {
+            wqkv: TensorRef,
+            wqkv_gate: TensorRef,
+            ssm_conv1d: TensorRef,
+            ssm_dt: TensorRef,
+            ssm_a: TensorRef,
+            ssm_beta: TensorRef,
+            ssm_alpha: TensorRef,
+            ssm_norm: TensorRef,
+            ssm_out: TensorRef,
+        },
+        Qsa {
+            wq: TensorRef,
+            wk: TensorRef,
+            wv: TensorRef,
+            wo: TensorRef,
+            q_norm: TensorRef,
+            k_norm: TensorRef,
+        },
+    }
+
+    struct Qwen4LayerResident {
+        layer_idx: usize,
+        buf: Buffer,
+        hc_attn: HcRefs,
+        hc_ffn: HcRefs,
+        ple: Option<PleLayerRefs>,
+        attn: LayerAttnKind,
+        router_weight: TensorRef,
+        shexp_gate_inp: Option<TensorRef>,
+        shexp_gate: Option<TensorRef>,
+        shexp_up: Option<TensorRef>,
+        shexp_down: Option<TensorRef>,
+    }
+
+    enum LayerRuntimeState {
+        Gdn {
+            conv_state: Buffer,
+            ssm_state: Buffer,
+        },
+        Qsa {
+            k_buf: Buffer,
+            v_buf: Buffer,
+            max_seq: u32,
+        },
+    }
+
+    struct Qwen4Hparams {
+        n_embd: u32,
+        hc: u32,
+        hc_lr: u32,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        n_rot: u32,
+        rope_base: f32,
+        rms_eps: f32,
+        n_expert: usize,
+        n_expert_used: usize,
+        n_ff_shared: u32,
+        n_vocab: u32,
+        max_ctx: u32,
+        // GDN
+        ssm_d_conv: u32,
+        ssm_d_inner: u32,
+        ssm_d_state: u32,
+        ssm_n_group: u32,
+        ssm_dt_rank: u32,
+        // PLE 51B n-gram
+        ple_ngram_size: usize,
+        ple_heads_per_ngram: usize,
+        ple_head_dim: usize,
+        ple_conv_kernel: u32,
+        ple_eos_token_id: i64,
+        ple_layer_multipliers: Vec<u64>,
+        ple_head_vocab_sizes: Vec<u64>,
+        ple_head_offsets: Vec<u64>,
+    }
+
+    struct Qwen4Scratch {
+        tok_x: Buffer,
+        res_hc: Buffer,
+        hc_xn: Buffer,
+        hc_lo: Buffer,
+        hc_gate: Buffer,
+        hc_mixed: Buffer,
+        hc_inject: Buffer,
+        // PLE
+        ple_emb: Buffer,
+        ple_key: Buffer,
+        ple_key_n: Buffer,
+        ple_q_n: Buffer,
+        ple_val: Buffer,
+        ple_gated: Buffer,
+        ple_normed: Buffer,
+        ple_conv_out: Buffer,
+        // GDN
+        gdn_qkv: Buffer,
+        gdn_qkv_conv: Buffer,
+        gdn_z: Buffer,
+        gdn_beta: Buffer,
+        gdn_alpha: Buffer,
+        gdn_raw: Buffer,
+        gdn_normed: Buffer,
+        // QSA
+        qsa_q_full: Buffer,
+        qsa_q: Buffer,
+        qsa_gate: Buffer,
+        qsa_k: Buffer,
+        qsa_v: Buffer,
+        qsa_attn_tmp: Buffer,
+        // Shared block out / MoE / LM Head
+        blk_out: Buffer,
+        router_logits: Buffer,
+        moe_out: Buffer,
+        sh_gate: Buffer,
+        sh_up: Buffer,
+        sh_mid: Buffer,
+        sh_down: Buffer,
+        sh_scalar: Buffer,
+        logits: Buffer,
+    }
+
+    struct Qwen4EngineInner {
+        _llama_backend: LlamaBackend,
+        vocab_model: LlamaModel,
+        model_id: String,
+        model_path: String,
+        hparams: Qwen4Hparams,
+        plan: Arc<MoeModelPlan>,
+        expert_cache: Arc<NvmeExpertCache>,
+        metal: MetalMoeDevice,
+        tok_embd_buf: Buffer,
+        output_buf: Buffer,
+        output_type: GgmlType,
+        hc_head_buf: Buffer,
+        hc_head: HcRefs,
+        ple_table_info: Option<GgufTensorInfo>,
+        layers: Vec<Qwen4LayerResident>,
+        telemetry: Arc<TelemetryStore>,
+    }
+
+    unsafe impl Send for Qwen4EngineInner {}
+    unsafe impl Sync for Qwen4EngineInner {}
+
+    struct GenJob {
+        req: CanonicalRequest,
+        tx: mpsc::UnboundedSender<Result<CanonicalStreamEvent>>,
+    }
+
+    pub struct Qwen4ExpNvmeBackend {
+        inner: Arc<Qwen4EngineInner>,
+        worker_tx: std::sync::mpsc::Sender<GenJob>,
+    }
+
+    fn read_tensor_as_f32_bytes(files: &[File], info: &GgufTensorInfo) -> Result<Vec<u8>> {
+        let mut raw = vec![0u8; info.byte_len as usize];
+        files[info.shard_idx as usize]
+            .read_exact_at(&mut raw, info.abs_offset)
+            .with_context(|| format!("gagal membaca tensor {}", info.name))?;
+        match info.ggml_type {
+            GgmlType::F32 => Ok(raw),
+            GgmlType::BF16 => {
+                let mut out = Vec::with_capacity(raw.len() * 2);
+                for c in raw.chunks_exact(2) {
+                    let bits = (u16::from_le_bytes([c[0], c[1]]) as u32) << 16;
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+                Ok(out)
+            }
+            GgmlType::F16 => {
+                let mut out = Vec::with_capacity(raw.len() * 2);
+                for c in raw.chunks_exact(2) {
+                    let v = f16::from_le_bytes([c[0], c[1]]).to_f32();
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Ok(out)
+            }
+            other => bail!("Tensor 1D/conv {} bertipe {:?} tidak bisa dikonversi ke F32", info.name, other),
+        }
+    }
+
+    fn is_f32_vector_tensor(name: &str) -> bool {
+        name.ends_with("_norm.weight")
+            || name.ends_with("norm_key.weight")
+            || name.ends_with("norm_query.weight")
+            || name.ends_with("norm_conv.weight")
+            || name.ends_with(".ssm_conv1d.weight")
+            || name.ends_with(".ple_conv1d.weight")
+            || name.ends_with(".ssm_dt.bias")
+            || name.ends_with(".ssm_a")
+    }
+
+    impl Qwen4ExpNvmeBackend {
+        pub fn load(
+            cfg: &BackendConfig,
+            telemetry: Arc<TelemetryStore>,
+            vram_cache_mb: usize,
+        ) -> Result<Self> {
+            let path = Path::new(cfg.model_path.trim());
+            if !path.exists() {
+                bail!("File/direktori model GGUF tidak ditemukan: {}", path.display());
+            }
+
+            let t0 = Instant::now();
+            let idx = GgufIndex::open(path)?;
+            let plan = Arc::new(idx.build_moe_plan(path)?);
+            if plan.arch != "qwen4exp" {
+                bail!(
+                    "Qwen4ExpNvmeBackend hanya untuk arsitektur 'qwen4exp' (ditemukan '{}').",
+                    plan.arch
+                );
+            }
+            if plan.layers.is_empty() {
+                bail!("Model '{}' tidak memiliki tensor *_exps.weight.", plan.model_name);
+            }
+
+            let get_u32 = |key: &str, default: u32| -> u32 {
+                idx.kv.get(key).and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(default)
+            };
+            let get_f32 = |key: &str, default: f32| -> f32 {
+                idx.kv.get(key).and_then(|v| v.as_f32()).unwrap_or(default)
+            };
+
+            let n_layer = plan.block_count;
+            let n_embd = plan.embedding_length as u32;
+            let hc = get_u32("qwen4exp.hyper_connection.count", 4);
+            let hc_lr = get_u32("qwen4exp.hyper_connection.low_rank", 320);
+            let n_head = get_u32("qwen4exp.attention.head_count", 24);
+            let n_head_kv = get_u32("qwen4exp.attention.head_count_kv", 2);
+            let head_dim = get_u32("qwen4exp.attention.key_length", 256);
+            let n_rot = get_u32("qwen4exp.rope.dimension_count", 64);
+            let rope_base = get_f32("qwen4exp.rope.freq_base", 10_000_000.0);
+            let rms_eps = get_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+            let n_ff_shared = get_u32("qwen4exp.expert_shared_feed_forward_length", 640);
+            let ssm_d_conv = get_u32("qwen4exp.ssm.conv_kernel", 4);
+            let ssm_d_inner = get_u32("qwen4exp.ssm.inner_size", 6144);
+            let ssm_d_state = get_u32("qwen4exp.ssm.state_size", 128);
+            let ssm_n_group = get_u32("qwen4exp.ssm.group_count", 16);
+            let ssm_dt_rank = get_u32("qwen4exp.ssm.time_step_rank", 48);
+
+            let ple_ngram_size = get_u32("qwen4exp.ple.ngram_size", 3) as usize;
+            let ple_heads_per_ngram = get_u32("qwen4exp.ple.heads_per_ngram", 8) as usize;
+            let ple_head_dim = get_u32("qwen4exp.embedding_length_per_layer_input", 160) as usize;
+            let ple_conv_kernel = get_u32("qwen4exp.ple.conv_kernel", 4);
+            let ple_eos_token_id = get_u32("qwen4exp.ple.eos_token_id", 248044) as i64;
+            let ple_layer_multipliers = idx
+                .kv
+                .get("qwen4exp.ple.layer_multipliers")
+                .and_then(|v| v.as_u64_vec())
+                .unwrap_or_default();
+            let ple_head_vocab_sizes = idx
+                .kv
+                .get("qwen4exp.ple.head_vocab_sizes")
+                .and_then(|v| v.as_u64_vec())
+                .unwrap_or_default();
+            let ple_head_offsets = idx
+                .kv
+                .get("qwen4exp.ple.head_offsets")
+                .and_then(|v| v.as_u64_vec())
+                .unwrap_or_default();
+
+            let tok_embd_info = plan
+                .tensors
+                .get("token_embd.weight")
+                .ok_or_else(|| anyhow!("Tensor token_embd.weight tidak ditemukan"))?;
+            let output_info = plan
+                .tensors
+                .get("output.weight")
+                .unwrap_or(tok_embd_info);
+            let n_vocab = output_info.dims[1] as u32;
+            let output_type = output_info.ggml_type;
+            let max_ctx = cfg.max_model_len.clamp(512, 32_768);
+
+            let hparams = Qwen4Hparams {
+                n_embd,
+                hc,
+                hc_lr,
+                n_head,
+                n_head_kv,
+                head_dim,
+                n_rot,
+                rope_base,
+                rms_eps,
+                n_expert: plan.expert_count,
+                n_expert_used: plan.expert_used_count,
+                n_ff_shared,
+                n_vocab,
+                max_ctx,
+                ssm_d_conv,
+                ssm_d_inner,
+                ssm_d_state,
+                ssm_n_group,
+                ssm_dt_rank,
+                ple_ngram_size,
+                ple_heads_per_ngram,
+                ple_head_dim,
+                ple_conv_kernel,
+                ple_eos_token_id,
+                ple_layer_multipliers,
+                ple_head_vocab_sizes,
+                ple_head_offsets,
+            };
+
+            info!(
+                model = %plan.model_name,
+                shards = plan.shard_paths.len(),
+                layers = n_layer,
+                experts = plan.expert_count,
+                top_k = plan.expert_used_count,
+                resident_gb = format!("{:.2}", plan.resident_bytes as f64 / 1_073_741_824.0),
+                nvme_gb = format!("{:.2}", plan.streamable_expert_bytes as f64 / 1_073_741_824.0),
+                lazy_engram_gb = format!("{:.2}", plan.lazy_table_bytes as f64 / 1_073_741_824.0),
+                vram_cache_mb,
+                max_ctx,
+                "Memuat Qwen3.8-Flash-Next (qwen4exp) NVMe-MoE engine"
+            );
+
+            // 1. Vocab-only LlamaModel from shard 0 for exact tokenizer
+            let mut llama_backend = LlamaBackend::init().context("gagal init LlamaBackend vocab")?;
+            if std::env::var("CMOD_INFERENCE_LLAMA_LOGS").is_err() {
+                llama_backend.void_logs();
+            }
+            let vocab_params = LlamaModelParams::default()
+                .with_vocab_only(true)
+                .with_n_gpu_layers(0);
+            let vocab_model = LlamaModel::load_from_file(&llama_backend, &plan.shard_paths[0], &vocab_params)
+                .context("gagal memuat vocab GGUF shard 0")?;
+
+            // 2. Direct I/O Multi-Shard NVMe Expert Cache + Zero-Copy Apple Metal
+            let expert_cache = Arc::new(NvmeExpertCache::new(
+                plan.clone(),
+                vram_cache_mb,
+                true,
+                8,
+            )?);
+            let regions = expert_cache.slot_raw_regions();
+            let metal = MetalMoeDevice::new_with_zero_copy_slots(
+                &regions,
+                n_embd as usize,
+                plan.expert_ffn_length.max(n_ff_shared as usize).max(256),
+            )?;
+
+            // 3. Load Resident Weights (~5.13 GB for UD-Q4_K_XL) into StorageModeShared buffers
+            let shard_files: Vec<File> = plan
+                .shard_paths
+                .iter()
+                .map(|p| File::open(p).with_context(|| format!("gagal buka shard {}", p.display())))
+                .collect::<Result<Vec<_>>>()?;
+
+            let read_raw_buf = |info: &GgufTensorInfo| -> Result<Buffer> {
+                let buf = metal.alloc_shared_bytes(info.byte_len as usize);
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(buf.contents() as *mut u8, info.byte_len as usize)
+                };
+                shard_files[info.shard_idx as usize]
+                    .read_exact_at(dst, info.abs_offset)
+                    .with_context(|| format!("gagal baca resident tensor {}", info.name))?;
+                Ok(buf)
+            };
+
+            let tok_embd_buf = read_raw_buf(tok_embd_info)?;
+            let output_buf = read_raw_buf(output_info)?;
+
+            let pack_tensors = |infos: &[&GgufTensorInfo]| -> Result<(Buffer, Vec<TensorRef>)> {
+                let mut payloads: Vec<(Vec<u8>, GgmlType, u32, u32)> = Vec::with_capacity(infos.len());
+                let mut total = 0usize;
+                let mut offsets = Vec::with_capacity(infos.len());
+                for &info in infos {
+                    let (bytes, eff_type) = if is_f32_vector_tensor(&info.name) {
+                        (read_tensor_as_f32_bytes(&shard_files, info)?, GgmlType::F32)
+                    } else {
+                        let mut raw = vec![0u8; info.byte_len as usize];
+                        shard_files[info.shard_idx as usize]
+                            .read_exact_at(&mut raw, info.abs_offset)
+                            .with_context(|| format!("gagal baca {}", info.name))?;
+                        (raw, info.ggml_type)
+                    };
+                    offsets.push(total);
+                    total = align_up(total + bytes.len(), RESIDENT_ALIGN);
+                    let cols = info.dims.first().copied().unwrap_or(1) as u32;
+                    let rows = info.dims.get(1).copied().unwrap_or(1) as u32;
+                    payloads.push((bytes, eff_type, rows, cols));
+                }
+                let buf = metal.alloc_shared_bytes(total);
+                let dst = unsafe { std::slice::from_raw_parts_mut(buf.contents() as *mut u8, total) };
+                let mut refs = Vec::with_capacity(infos.len());
+                for ((bytes, eff_type, rows, cols), off) in payloads.into_iter().zip(offsets) {
+                    dst[off..off + bytes.len()].copy_from_slice(&bytes);
+                    refs.push(TensorRef {
+                        offset: off as u64,
+                        rows,
+                        cols,
+                        ggml_type: eff_type,
+                    });
+                }
+                Ok((buf, refs))
+            };
+
+            let req_global = |name: &str| -> Result<&GgufTensorInfo> {
+                plan.tensors
+                    .get(name)
+                    .ok_or_else(|| anyhow!("Tensor global tidak ditemukan: {name}"))
+            };
+            let (hc_head_buf, hc_head_refs) = pack_tensors(&[
+                req_global("output_hc_norm.weight")?,
+                req_global("output_hc_down.weight")?,
+                req_global("output_hc_up.weight")?,
+            ])?;
+            let hc_head = HcRefs {
+                norm: hc_head_refs[0],
+                down: hc_head_refs[1],
+                up: hc_head_refs[2],
+                inject: None,
+            };
+
+            let ple_table_info = plan.tensors.get("per_layer_token_embd.weight").cloned();
+
+            let mut layers = Vec::with_capacity(n_layer);
+            for l in 0..n_layer {
+                let req_t = |suffix: &str| -> Result<&GgufTensorInfo> {
+                    let name = format!("blk.{l}.{suffix}");
+                    plan.tensors
+                        .get(&name)
+                        .ok_or_else(|| anyhow!("Tensor layer tidak ditemukan: {name}"))
+                };
+                let opt_t = |suffix: &str| -> Option<&GgufTensorInfo> {
+                    plan.tensors.get(&format!("blk.{l}.{suffix}"))
+                };
+
+                let mut list: Vec<&GgufTensorInfo> = vec![
+                    req_t("hc_attn_norm.weight")?,
+                    req_t("hc_attn_down.weight")?,
+                    req_t("hc_attn_up.weight")?,
+                    req_t("hc_attn_inject.weight")?,
+                    req_t("hc_ffn_norm.weight")?,
+                    req_t("hc_ffn_down.weight")?,
+                    req_t("hc_ffn_up.weight")?,
+                    req_t("hc_ffn_inject.weight")?,
+                    req_t("ffn_gate_inp.weight")?,
+                ];
+
+                let has_ple = opt_t("ple_key.weight").is_some();
+                let ple_start = list.len();
+                if has_ple {
+                    list.push(req_t("ple_key.weight")?);
+                    list.push(req_t("ple_value.weight")?);
+                    list.push(req_t("ple_norm_key.weight")?);
+                    list.push(req_t("ple_norm_query.weight")?);
+                    list.push(req_t("ple_norm_conv.weight")?);
+                    list.push(req_t("ple_conv1d.weight")?);
+                }
+
+                let is_gdn = opt_t("attn_qkv.weight").is_some();
+                let attn_start = list.len();
+                if is_gdn {
+                    list.push(req_t("attn_qkv.weight")?);
+                    list.push(req_t("attn_gate.weight")?);
+                    list.push(req_t("ssm_conv1d.weight")?);
+                    list.push(req_t("ssm_dt.bias")?);
+                    list.push(req_t("ssm_a")?);
+                    list.push(req_t("ssm_beta.weight")?);
+                    list.push(req_t("ssm_alpha.weight")?);
+                    list.push(req_t("ssm_norm.weight")?);
+                    list.push(req_t("ssm_out.weight")?);
+                } else {
+                    list.push(req_t("attn_q.weight")?);
+                    list.push(req_t("attn_k.weight")?);
+                    list.push(req_t("attn_v.weight")?);
+                    list.push(req_t("attn_output.weight")?);
+                    list.push(req_t("attn_q_norm.weight")?);
+                    list.push(req_t("attn_k_norm.weight")?);
+                }
+
+                let has_shexp = opt_t("ffn_up_shexp.weight").is_some();
+                let shexp_start = list.len();
+                if has_shexp {
+                    list.push(req_t("ffn_gate_inp_shexp.weight")?);
+                    list.push(req_t("ffn_gate_shexp.weight")?);
+                    list.push(req_t("ffn_up_shexp.weight")?);
+                    list.push(req_t("ffn_down_shexp.weight")?);
+                }
+
+                let (buf, refs) = pack_tensors(&list)?;
+                let hc_attn = HcRefs {
+                    norm: refs[0],
+                    down: refs[1],
+                    up: refs[2],
+                    inject: Some(refs[3]),
+                };
+                let hc_ffn = HcRefs {
+                    norm: refs[4],
+                    down: refs[5],
+                    up: refs[6],
+                    inject: Some(refs[7]),
+                };
+                let router_weight = refs[8];
+                let ple = if has_ple {
+                    Some(PleLayerRefs {
+                        key: refs[ple_start],
+                        value: refs[ple_start + 1],
+                        norm_key: refs[ple_start + 2],
+                        norm_query: refs[ple_start + 3],
+                        norm_conv: refs[ple_start + 4],
+                        conv1d: refs[ple_start + 5],
+                    })
+                } else {
+                    None
+                };
+                let attn = if is_gdn {
+                    LayerAttnKind::Gdn {
+                        wqkv: refs[attn_start],
+                        wqkv_gate: refs[attn_start + 1],
+                        ssm_conv1d: refs[attn_start + 2],
+                        ssm_dt: refs[attn_start + 3],
+                        ssm_a: refs[attn_start + 4],
+                        ssm_beta: refs[attn_start + 5],
+                        ssm_alpha: refs[attn_start + 6],
+                        ssm_norm: refs[attn_start + 7],
+                        ssm_out: refs[attn_start + 8],
+                    }
+                } else {
+                    LayerAttnKind::Qsa {
+                        wq: refs[attn_start],
+                        wk: refs[attn_start + 1],
+                        wv: refs[attn_start + 2],
+                        wo: refs[attn_start + 3],
+                        q_norm: refs[attn_start + 4],
+                        k_norm: refs[attn_start + 5],
+                    }
+                };
+                let (shexp_gate_inp, shexp_gate, shexp_up, shexp_down) = if has_shexp {
+                    (
+                        Some(refs[shexp_start]),
+                        Some(refs[shexp_start + 1]),
+                        Some(refs[shexp_start + 2]),
+                        Some(refs[shexp_start + 3]),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+
+                layers.push(Qwen4LayerResident {
+                    layer_idx: l,
+                    buf,
+                    hc_attn,
+                    hc_ffn,
+                    ple,
+                    attn,
+                    router_weight,
+                    shexp_gate_inp,
+                    shexp_gate,
+                    shexp_up,
+                    shexp_down,
+                });
+            }
+
+            telemetry.update_expert_cache(expert_cache.stats());
+            info!(
+                gpu = metal.device_name(),
+                vram_slots = expert_cache.capacity(),
+                direct_io = expert_cache.direct_io_enabled(),
+                load_ms = t0.elapsed().as_millis(),
+                "Qwen3.8-Flash-Next NVMe-MoE engine siap!"
+            );
+
+            let inner = Arc::new(Qwen4EngineInner {
+                _llama_backend: llama_backend,
+                vocab_model,
+                model_id: cfg.model.clone(),
+                model_path: cfg.model_path.clone(),
+                hparams,
+                plan,
+                expert_cache,
+                metal,
+                tok_embd_buf,
+                output_buf,
+                output_type,
+                hc_head_buf,
+                hc_head,
+                ple_table_info,
+                layers,
+                telemetry,
+            });
+
+            let (worker_tx, worker_rx) = std::sync::mpsc::channel::<GenJob>();
+            let w_inner = inner.clone();
+            std::thread::Builder::new()
+                .name("cmod-qwen4exp-worker".to_string())
+                .spawn(move || worker_loop(w_inner, worker_rx))
+                .context("gagal membuat worker thread qwen4exp")?;
+
+            Ok(Self { inner, worker_tx })
+        }
+    }
+
+    fn alloc_runtime_states(inner: &Qwen4EngineInner) -> (Vec<LayerRuntimeState>, Option<Buffer>) {
+        let hp = &inner.hparams;
+        let conv_channels = hp.ssm_d_state * hp.ssm_n_group * 2 + hp.ssm_d_inner;
+        let conv_hist = hp.ssm_d_conv.saturating_sub(1);
+        let ssm_elems = (hp.ssm_dt_rank as usize) * (hp.ssm_d_state as usize) * (hp.ssm_d_state as usize);
+
+        let mut states = Vec::with_capacity(inner.layers.len());
+        let mut ple_conv_state = None;
+        for l in &inner.layers {
+            if l.ple.is_some() && ple_conv_state.is_none() {
+                let hist = (hp.ple_conv_kernel.saturating_sub(1) as usize) * hp.ple_ngram_size;
+                let hc_dim = (hp.n_embd * hp.hc) as usize;
+                ple_conv_state = Some(inner.metal.alloc_shared_f32(hc_dim * hist.max(1)));
+            }
+            match l.attn {
+                LayerAttnKind::Gdn { .. } => {
+                    states.push(LayerRuntimeState::Gdn {
+                        conv_state: inner.metal.alloc_shared_f32((conv_channels * conv_hist) as usize),
+                        ssm_state: inner.metal.alloc_shared_f32(ssm_elems),
+                    });
+                }
+                LayerAttnKind::Qsa { .. } => {
+                    let elems = (hp.n_head_kv as usize) * (hp.max_ctx as usize) * (hp.head_dim as usize);
+                    states.push(LayerRuntimeState::Qsa {
+                        k_buf: inner.metal.alloc_shared_f16(elems),
+                        v_buf: inner.metal.alloc_shared_f16(elems),
+                        max_seq: hp.max_ctx,
+                    });
+                }
+            }
+        }
+        (states, ple_conv_state)
+    }
+
+    fn reset_runtime_states(states: &[LayerRuntimeState], ple_conv_state: &Option<Buffer>) {
+        for st in states {
+            if let LayerRuntimeState::Gdn {
+                conv_state,
+                ssm_state,
+            } = st
+            {
+                unsafe {
+                    std::ptr::write_bytes(conv_state.contents() as *mut u8, 0, conv_state.length() as usize);
+                    std::ptr::write_bytes(ssm_state.contents() as *mut u8, 0, ssm_state.length() as usize);
+                }
+            }
+        }
+        if let Some(pbuf) = ple_conv_state {
+            unsafe {
+                std::ptr::write_bytes(pbuf.contents() as *mut u8, 0, pbuf.length() as usize);
+            }
+        }
+    }
+
+    fn alloc_scratch(inner: &Qwen4EngineInner) -> Qwen4Scratch {
+        let m = &inner.metal;
+        let hp = &inner.hparams;
+        let embd = hp.n_embd as usize;
+        let hc_dim = (hp.n_embd * hp.hc) as usize;
+        let qkv_ch = (hp.ssm_d_state * hp.ssm_n_group * 2 + hp.ssm_d_inner) as usize;
+        let qsa_q = (hp.n_head * hp.head_dim) as usize;
+        let qsa_kv = (hp.n_head_kv * hp.head_dim) as usize;
+        Qwen4Scratch {
+            tok_x: m.alloc_shared_f32(embd),
+            res_hc: m.alloc_shared_f32(hc_dim),
+            hc_xn: m.alloc_shared_f32(hc_dim),
+            hc_lo: m.alloc_shared_f32(hp.hc_lr as usize),
+            hc_gate: m.alloc_shared_f32(hc_dim),
+            hc_mixed: m.alloc_shared_f32(embd),
+            hc_inject: m.alloc_shared_f32(hp.hc as usize),
+            ple_emb: m.alloc_shared_f32(embd),
+            ple_key: m.alloc_shared_f32(hc_dim),
+            ple_key_n: m.alloc_shared_f32(hc_dim),
+            ple_q_n: m.alloc_shared_f32(hc_dim),
+            ple_val: m.alloc_shared_f32(embd),
+            ple_gated: m.alloc_shared_f32(hc_dim),
+            ple_normed: m.alloc_shared_f32(hc_dim),
+            ple_conv_out: m.alloc_shared_f32(hc_dim),
+            gdn_qkv: m.alloc_shared_f32(qkv_ch),
+            gdn_qkv_conv: m.alloc_shared_f32(qkv_ch),
+            gdn_z: m.alloc_shared_f32(hp.ssm_d_inner as usize),
+            gdn_beta: m.alloc_shared_f32(hp.ssm_dt_rank as usize),
+            gdn_alpha: m.alloc_shared_f32(hp.ssm_dt_rank as usize),
+            gdn_raw: m.alloc_shared_f32(hp.ssm_d_inner as usize),
+            gdn_normed: m.alloc_shared_f32(hp.ssm_d_inner as usize),
+            qsa_q_full: m.alloc_shared_f32(qsa_q * 2),
+            qsa_q: m.alloc_shared_f32(qsa_q),
+            qsa_gate: m.alloc_shared_f32(qsa_q),
+            qsa_k: m.alloc_shared_f32(qsa_kv),
+            qsa_v: m.alloc_shared_f32(qsa_kv),
+            qsa_attn_tmp: m.alloc_shared_f32(qsa_q),
+            blk_out: m.alloc_shared_f32(embd),
+            router_logits: m.alloc_shared_f32(hp.n_expert),
+            moe_out: m.alloc_shared_f32(embd),
+            sh_gate: m.alloc_shared_f32(hp.n_ff_shared as usize),
+            sh_up: m.alloc_shared_f32(hp.n_ff_shared as usize),
+            sh_mid: m.alloc_shared_f32(hp.n_ff_shared as usize),
+            sh_down: m.alloc_shared_f32(embd),
+            sh_scalar: m.alloc_shared_f32(16),
+            logits: m.alloc_shared_f32(hp.n_vocab as usize),
+        }
+    }
+
+    /// Computes exact PLE n-gram row indices and reads 16 rows (~1.44 KB) directly from the 51B table.
+    fn load_ple_embedding_for_token(
+        inner: &Qwen4EngineInner,
+        token_history: &[i64],
+        dst_buf: &Buffer,
+    ) -> Result<()> {
+        let Some(table) = inner.ple_table_info.as_ref() else {
+            return Ok(());
+        };
+        let hp = &inner.hparams;
+        let n_gram = hp.ple_ngram_size;
+        let per_gram = hp.ple_heads_per_ngram;
+        let eos = hp.ple_eos_token_id;
+        let head_dim = hp.ple_head_dim;
+
+        let cur_idx = token_history.len().saturating_sub(1);
+        let mut ctx = vec![eos; n_gram];
+        ctx[0] = token_history[cur_idx];
+        let mut cut = false;
+        for s in 1..n_gram {
+            let t = if cut || s > cur_idx {
+                -1
+            } else {
+                token_history[cur_idx - s]
+            };
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = if cut { eos } else { t };
+        }
+
+        let row_bytes_len = table.ggml_type.byte_size_for_shape(&[head_dim as u64])? as usize;
+        let mut raw_row = vec![0u8; row_bytes_len];
+        let out_slice = unsafe {
+            std::slice::from_raw_parts_mut(dst_buf.contents() as *mut f32, hp.n_embd as usize)
+        };
+
+        for n in 2..=n_gram {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(hp.ple_layer_multipliers[0]);
+            for j in 1..n {
+                mixed ^= (ctx[j] as u64).wrapping_mul(hp.ple_layer_multipliers[j]);
+            }
+            let base = (n - 2) * per_gram;
+            for g in 0..per_gram {
+                let h_i = base + g;
+                let row = (mixed % hp.ple_head_vocab_sizes[h_i]) + hp.ple_head_offsets[h_i];
+                inner.expert_cache.read_lazy_row(table, row, &mut raw_row)?;
+                let dst = &mut out_slice[h_i * head_dim..(h_i + 1) * head_dim];
+                match table.ggml_type {
+                    GgmlType::IQ4NL => dequant_row_iq4_nl(&raw_row, dst),
+                    GgmlType::F32 => {
+                        for (i, c) in raw_row.chunks_exact(4).enumerate() {
+                            dst[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        }
+                    }
+                    other => bail!("Tipe PLE table {:?} belum didukung", other),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_hc_mix(
+        m: &MetalMoeDevice,
+        enc: &metal::ComputeCommandEncoderRef,
+        hp: &Qwen4Hparams,
+        w_buf: &Buffer,
+        hc_ref: &HcRefs,
+        sc: &Qwen4Scratch,
+    ) -> Result<()> {
+        m.encode_rmsnorm_grouped(
+            enc,
+            &sc.res_hc,
+            w_buf,
+            hc_ref.norm.offset,
+            &sc.hc_xn,
+            hp.hc,
+            hp.n_embd,
+            hp.rms_eps,
+        );
+        m.encode_matvec(
+            enc,
+            w_buf,
+            hc_ref.down.offset,
+            hc_ref.down.ggml_type,
+            hc_ref.down.rows,
+            hc_ref.down.cols,
+            &sc.hc_xn,
+            &sc.hc_lo,
+        )?;
+        m.encode_silu_scale_inplace(enc, &sc.hc_lo, hp.hc_lr, 1.0 / (hp.hc as f32));
+        m.encode_matvec(
+            enc,
+            w_buf,
+            hc_ref.up.offset,
+            hc_ref.up.ggml_type,
+            hc_ref.up.rows,
+            hc_ref.up.cols,
+            &sc.hc_lo,
+            &sc.hc_gate,
+        )?;
+        m.encode_hc_mix(enc, &sc.hc_xn, &sc.hc_gate, &sc.hc_mixed, hp.n_embd, hp.hc);
+        if let Some(inj) = hc_ref.inject {
+            m.encode_matvec(
+                enc,
+                w_buf,
+                inj.offset,
+                inj.ggml_type,
+                inj.rows,
+                inj.cols,
+                &sc.hc_xn,
+                &sc.hc_inject,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn encode_layer_pre_moe(
+        inner: &Qwen4EngineInner,
+        enc: &metal::ComputeCommandEncoderRef,
+        layer: &Qwen4LayerResident,
+        rt: &LayerRuntimeState,
+        ple_conv_state: &Option<Buffer>,
+        sc: &Qwen4Scratch,
+        pos: u32,
+    ) -> Result<()> {
+        let m = &inner.metal;
+        let hp = &inner.hparams;
+        let hc_dim = hp.n_embd * hp.hc;
+
+        // 0. Optional PLE 51B n-gram injection (blk.1)
+        if let (Some(ple), Some(p_state)) = (&layer.ple, ple_conv_state) {
+            m.encode_matvec(
+                enc,
+                &layer.buf,
+                ple.key.offset,
+                ple.key.ggml_type,
+                ple.key.rows,
+                ple.key.cols,
+                &sc.ple_emb,
+                &sc.ple_key,
+            )?;
+            m.encode_matvec(
+                enc,
+                &layer.buf,
+                ple.value.offset,
+                ple.value.ggml_type,
+                ple.value.rows,
+                ple.value.cols,
+                &sc.ple_emb,
+                &sc.ple_val,
+            )?;
+            m.encode_rmsnorm_grouped(
+                enc,
+                &sc.ple_key,
+                &layer.buf,
+                ple.norm_key.offset,
+                &sc.ple_key_n,
+                hp.hc,
+                hp.n_embd,
+                hp.rms_eps,
+            );
+            m.encode_rmsnorm_grouped(
+                enc,
+                &sc.res_hc,
+                &layer.buf,
+                ple.norm_query.offset,
+                &sc.ple_q_n,
+                hp.hc,
+                hp.n_embd,
+                hp.rms_eps,
+            );
+            m.encode_ple_gated(enc, &sc.ple_key_n, &sc.ple_q_n, &sc.ple_val, &sc.ple_gated, hp.n_embd, hp.hc);
+            m.encode_rmsnorm_grouped(
+                enc,
+                &sc.ple_gated,
+                &layer.buf,
+                ple.norm_conv.offset,
+                &sc.ple_normed,
+                hp.hc,
+                hp.n_embd,
+                hp.rms_eps,
+            );
+            let hist = hp.ple_conv_kernel.saturating_sub(1) * (hp.ple_ngram_size as u32);
+            m.encode_depthwise_conv1d_step(
+                enc,
+                &sc.ple_normed,
+                p_state,
+                &layer.buf,
+                ple.conv1d.offset,
+                &sc.ple_conv_out,
+                hc_dim,
+                hp.ple_conv_kernel,
+                hp.ple_ngram_size as u32,
+                hist,
+                true,
+            );
+            m.encode_add_three_inplace(enc, &sc.res_hc, &sc.ple_gated, &sc.ple_conv_out, hc_dim);
+        }
+
+        // 1. Pre-Attention Hyper-Connection mix
+        encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_attn, sc)?;
+
+        // 2. Attention block (Gated DeltaNet OR Qwen Sparse Attention)
+        match (&layer.attn, rt) {
+            (
+                LayerAttnKind::Gdn {
+                    wqkv,
+                    wqkv_gate,
+                    ssm_conv1d,
+                    ssm_dt,
+                    ssm_a,
+                    ssm_beta,
+                    ssm_alpha,
+                    ssm_norm,
+                    ssm_out,
+                },
+                LayerRuntimeState::Gdn {
+                    conv_state,
+                    ssm_state,
+                },
+            ) => {
+                m.encode_matvec(enc, &layer.buf, wqkv.offset, wqkv.ggml_type, wqkv.rows, wqkv.cols, &sc.hc_mixed, &sc.gdn_qkv)?;
+                m.encode_matvec(enc, &layer.buf, wqkv_gate.offset, wqkv_gate.ggml_type, wqkv_gate.rows, wqkv_gate.cols, &sc.hc_mixed, &sc.gdn_z)?;
+                m.encode_matvec(enc, &layer.buf, ssm_beta.offset, ssm_beta.ggml_type, ssm_beta.rows, ssm_beta.cols, &sc.hc_mixed, &sc.gdn_beta)?;
+                m.encode_matvec(enc, &layer.buf, ssm_alpha.offset, ssm_alpha.ggml_type, ssm_alpha.rows, ssm_alpha.cols, &sc.hc_mixed, &sc.gdn_alpha)?;
+                m.encode_gdn_beta_gate_prep(
+                    enc,
+                    &sc.gdn_beta,
+                    &sc.gdn_alpha,
+                    &layer.buf,
+                    ssm_dt.offset,
+                    &layer.buf,
+                    ssm_a.offset,
+                    hp.ssm_dt_rank,
+                );
+                let conv_ch = hp.ssm_d_state * hp.ssm_n_group * 2 + hp.ssm_d_inner;
+                m.encode_depthwise_conv1d_step(
+                    enc,
+                    &sc.gdn_qkv,
+                    conv_state,
+                    &layer.buf,
+                    ssm_conv1d.offset,
+                    &sc.gdn_qkv_conv,
+                    conv_ch,
+                    hp.ssm_d_conv,
+                    1,
+                    hp.ssm_d_conv.saturating_sub(1),
+                    true,
+                );
+                // L2 normalize Q and K heads inside gdn_qkv_conv
+                let q_bytes = (hp.ssm_n_group * hp.ssm_d_state) as u64 * 4;
+                m.encode_gdn_l2_norm(enc, &sc.gdn_qkv_conv, 0, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps);
+                m.encode_gdn_l2_norm(enc, &sc.gdn_qkv_conv, q_bytes, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps);
+                m.encode_gdn_recurrent_step(
+                    enc,
+                    &sc.gdn_qkv_conv,
+                    &sc.gdn_beta,
+                    &sc.gdn_alpha,
+                    ssm_state,
+                    &sc.gdn_raw,
+                    hp.ssm_n_group,
+                    hp.ssm_dt_rank,
+                    hp.ssm_d_state,
+                );
+                m.encode_gdn_norm_gated_sigmoid(
+                    enc,
+                    &sc.gdn_raw,
+                    &layer.buf,
+                    ssm_norm.offset,
+                    &sc.gdn_z,
+                    &sc.gdn_normed,
+                    hp.ssm_dt_rank,
+                    hp.ssm_d_state,
+                    hp.rms_eps,
+                );
+                m.encode_matvec(enc, &layer.buf, ssm_out.offset, ssm_out.ggml_type, ssm_out.rows, ssm_out.cols, &sc.gdn_normed, &sc.blk_out)?;
+            }
+            (
+                LayerAttnKind::Qsa {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    q_norm,
+                    k_norm,
+                },
+                LayerRuntimeState::Qsa {
+                    k_buf,
+                    v_buf,
+                    max_seq,
+                },
+            ) => {
+                m.encode_matvec(enc, &layer.buf, wq.offset, wq.ggml_type, wq.rows, wq.cols, &sc.hc_mixed, &sc.qsa_q_full)?;
+                m.encode_qsa_split_q_gate_norm_rope(
+                    enc,
+                    &sc.qsa_q_full,
+                    &layer.buf,
+                    q_norm.offset,
+                    &sc.qsa_q,
+                    &sc.qsa_gate,
+                    hp.n_head,
+                    hp.head_dim,
+                    pos,
+                    hp.n_rot,
+                    hp.rope_base,
+                    hp.rms_eps,
+                );
+                m.encode_matvec(enc, &layer.buf, wk.offset, wk.ggml_type, wk.rows, wk.cols, &sc.hc_mixed, &sc.qsa_k)?;
+                m.encode_matvec(enc, &layer.buf, wv.offset, wv.ggml_type, wv.rows, wv.cols, &sc.hc_mixed, &sc.qsa_v)?;
+                m.encode_head_norm_rope_partial(
+                    enc,
+                    &sc.qsa_k,
+                    Some((&layer.buf, k_norm.offset)),
+                    None,
+                    hp.n_head_kv,
+                    hp.head_dim,
+                    pos,
+                    hp.rope_base,
+                    hp.rms_eps,
+                    true,
+                    hp.n_rot,
+                );
+                m.encode_kv_store_f16(
+                    enc,
+                    &sc.qsa_k,
+                    &sc.qsa_v,
+                    k_buf,
+                    v_buf,
+                    hp.n_head_kv,
+                    hp.head_dim,
+                    *max_seq,
+                    pos,
+                );
+                let kq_scale = 1.0 / (hp.head_dim as f32).sqrt();
+                m.encode_gqa_attention_f16(
+                    enc,
+                    &sc.qsa_q,
+                    k_buf,
+                    v_buf,
+                    &sc.qsa_attn_tmp,
+                    hp.n_head,
+                    hp.n_head_kv,
+                    hp.head_dim,
+                    *max_seq,
+                    0,
+                    pos + 1,
+                    false,
+                    *max_seq,
+                    kq_scale,
+                );
+                m.encode_mul_sigmoid_gate(enc, &sc.qsa_attn_tmp, &sc.qsa_gate, hp.n_head * hp.head_dim);
+                m.encode_matvec(enc, &layer.buf, wo.offset, wo.ggml_type, wo.rows, wo.cols, &sc.qsa_attn_tmp, &sc.blk_out)?;
+            }
+            _ => bail!("Mismatch runtime state untuk layer {}", layer.layer_idx),
+        }
+
+        // 3. Post-Attention Hyper-Connection combine
+        m.encode_hc_combine(enc, &sc.res_hc, &sc.blk_out, &sc.hc_inject, hp.n_embd, hp.hc);
+
+        // 4. Pre-FFN Hyper-Connection mix
+        encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_ffn, sc)?;
+
+        // 5. MoE Router logits (512 experts)
+        m.encode_matvec(
+            enc,
+            &layer.buf,
+            layer.router_weight.offset,
+            layer.router_weight.ggml_type,
+            layer.router_weight.rows,
+            layer.router_weight.cols,
+            &sc.hc_mixed,
+            &sc.router_logits,
+        )?;
+
+        // 6. Resident Shared Expert FFN (computed while router runs; added after MoE)
+        if let (Some(sg_inp), Some(sg), Some(su), Some(sd)) = (
+            layer.shexp_gate_inp,
+            layer.shexp_gate,
+            layer.shexp_up,
+            layer.shexp_down,
+        ) {
+            m.encode_matvec(enc, &layer.buf, sg.offset, sg.ggml_type, sg.rows, sg.cols, &sc.hc_mixed, &sc.sh_gate)?;
+            m.encode_matvec(enc, &layer.buf, su.offset, su.ggml_type, su.rows, su.cols, &sc.hc_mixed, &sc.sh_up)?;
+            m.encode_swiglu_separate(enc, &sc.sh_gate, &sc.sh_up, &sc.sh_mid, hp.n_ff_shared, 0.0);
+            m.encode_matvec(enc, &layer.buf, sd.offset, sd.ggml_type, sd.rows, sd.cols, &sc.sh_mid, &sc.sh_down)?;
+            m.encode_matvec(enc, &layer.buf, sg_inp.offset, sg_inp.ggml_type, sg_inp.rows, sg_inp.cols, &sc.hc_mixed, &sc.sh_scalar)?;
+        }
+
+        Ok(())
+    }
+
+    fn encode_layer_post_moe(
+        inner: &Qwen4EngineInner,
+        enc: &metal::ComputeCommandEncoderRef,
+        layer: &Qwen4LayerResident,
+        sc: &Qwen4Scratch,
+        experts: &[(usize, SlotTensorOffsets, f32)],
+    ) -> Result<()> {
+        let m = &inner.metal;
+        let hp = &inner.hparams;
+
+        // 1. Zero-Copy NVMe 10-Expert MoE (SwiGLU)
+        m.encode_moe_experts_with_act(enc, &sc.hc_mixed, experts, &sc.moe_out, hp.n_embd, true, 0.0)?;
+
+        // 2. Add gated shared expert: moe_out += sh_down * sigmoid(sh_scalar[0])
+        if layer.shexp_gate_inp.is_some() {
+            m.encode_add_sigmoid_scalar_mul(enc, &sc.moe_out, &sc.sh_down, &sc.sh_scalar, hp.n_embd);
+        }
+
+        // 3. Post-FFN Hyper-Connection combine
+        m.encode_hc_combine(enc, &sc.res_hc, &sc.moe_out, &sc.hc_inject, hp.n_embd, hp.hc);
+        Ok(())
+    }
+
+    fn select_topk_softmax(logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i, (v - max_l).exp()))
+            .collect();
+        let sum_exp: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(1e-12);
+        for (_, p) in &mut probs {
+            *p /= sum_exp;
+        }
+        probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        probs.truncate(top_k);
+        let sum_top: f32 = probs
+            .iter()
+            .map(|&(_, p)| p)
+            .sum::<f32>()
+            .max(6.103515625e-5);
+        for (_, p) in &mut probs {
+            *p /= sum_top;
+        }
+        probs
+    }
+
+    fn forward_token(
+        inner: &Qwen4EngineInner,
+        states: &[LayerRuntimeState],
+        ple_conv_state: &Option<Buffer>,
+        sc: &Qwen4Scratch,
+        token_history: &[i64],
+        tok_id: u32,
+        pos: u32,
+        compute_logits: bool,
+    ) -> Result<()> {
+        let m = &inner.metal;
+        let hp = &inner.hparams;
+        let n_layer = inner.layers.len();
+
+        // Pre-fetch 1.44 KB PLE n-gram embedding for this token from the 51B lazy table
+        load_ple_embedding_for_token(inner, token_history, &sc.ple_emb)?;
+
+        // Kick off: Embed token (scale=1.0) -> HC repeat (4x) -> Layer 0 pre-MoE
+        {
+            let cmd = m.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            m.encode_embed_q8_0(enc, &inner.tok_embd_buf, &sc.tok_x, tok_id, hp.n_embd, 1.0);
+            m.encode_hc_init(enc, &sc.tok_x, &sc.res_hc, hp.n_embd, hp.hc);
+            encode_layer_pre_moe(inner, enc, &inner.layers[0], &states[0], ple_conv_state, sc, pos)?;
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+
+        for l in 0..n_layer {
+            let layer = &inner.layers[l];
+            let logits_slice = unsafe {
+                std::slice::from_raw_parts(sc.router_logits.contents() as *const f32, hp.n_expert)
+            };
+            let selected = select_topk_softmax(logits_slice, hp.n_expert_used);
+            let keys: Vec<ExpertKey> = selected
+                .iter()
+                .map(|&(e, _)| ExpertKey {
+                    layer: layer.layer_idx as u16,
+                    expert: e as u16,
+                })
+                .collect();
+
+            let resolved = inner.expert_cache.fetch_experts_batch(&keys)?;
+            let mut dispatch: Vec<(usize, SlotTensorOffsets, f32)> = Vec::with_capacity(resolved.len());
+            for r in &resolved {
+                let weight = selected
+                    .iter()
+                    .find(|&&(e, _)| e == r.key.expert as usize)
+                    .map(|&(_, w)| w)
+                    .unwrap_or(0.0);
+                dispatch.push((r.slot_idx, r.offsets, weight));
+            }
+
+            let cmd = m.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            encode_layer_post_moe(inner, enc, layer, sc, &dispatch)?;
+
+            if l + 1 < n_layer {
+                encode_layer_pre_moe(
+                    inner,
+                    enc,
+                    &inner.layers[l + 1],
+                    &states[l + 1],
+                    ple_conv_state,
+                    sc,
+                    pos,
+                )?;
+            } else if compute_logits {
+                encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc)?;
+                m.encode_matvec(
+                    enc,
+                    &inner.output_buf,
+                    0,
+                    inner.output_type,
+                    hp.n_vocab,
+                    hp.n_embd,
+                    &sc.hc_mixed,
+                    &sc.logits,
+                )?;
+            }
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+
+        Ok(())
+    }
+
+    fn format_qwen_chatml(req: &CanonicalRequest) -> String {
+        let mut out = String::new();
+        if !req.system.is_empty() {
+            let sys: Vec<&str> = req.system.iter().map(|b| b.text.as_str()).collect();
+            out.push_str("<|im_start|>system\n");
+            out.push_str(&sys.join("\n\n"));
+            out.push_str("<|im_end|>\n");
+        }
+        for msg in &req.messages {
+            let role = match msg.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            out.push_str(&format!("<|im_start|>{role}\n"));
+            for p in &msg.parts {
+                match p {
+                    ContentPart::Text { text } => out.push_str(text),
+                    ContentPart::ToolResult { content, .. } => out.push_str(content),
+                    ContentPart::ToolUse { name, arguments, .. } => {
+                        out.push_str(&format!("<tool_call>{{\"name\":\"{name}\",\"arguments\":{arguments}}}</tool_call>"));
+                    }
+                    ContentPart::Image { .. } => {}
+                }
+            }
+            out.push_str("<|im_end|>\n");
+        }
+        out.push_str("<|im_start|>assistant\n");
+        if req.sampling.non_thinking {
+            out.push_str("<think>\n\n</think>\n\n");
+        }
+        out
+    }
+
+    fn sample_token(logits: &[f32], temperature: f64, top_p: f64, rng: &mut u64) -> u32 {
+        if temperature <= 0.05 {
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            return best_i as u32;
+        }
+        let inv_t = (1.0 / temperature) as f32;
+        let mut indexed: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v.is_finite())
+            .map(|(i, &v)| (i, v))
+            .collect();
+        let k = 20.min(indexed.len());
+        if k == 0 {
+            return 0;
+        }
+        indexed.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        indexed.truncate(k);
+        indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let max_v = indexed[0].1;
+        let mut probs: Vec<(usize, f32)> = indexed
+            .into_iter()
+            .map(|(i, v)| (i, ((v - max_v) * inv_t).exp()))
+            .collect();
+        let sum: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(1e-12);
+        for (_, p) in &mut probs {
+            *p /= sum;
+        }
+        let tp = top_p.clamp(0.05, 1.0) as f32;
+        let mut cum = 0.0f32;
+        let mut cutoff = probs.len();
+        for (idx, &(_, p)) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= tp {
+                cutoff = idx + 1;
+                break;
+            }
+        }
+        probs.truncate(cutoff.max(1));
+        let renorm: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(1e-12);
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        let u = ((*rng as f64) / (u64::MAX as f64)) as f32 * renorm;
+        let mut acc = 0.0f32;
+        for &(i, p) in &probs {
+            acc += p;
+            if acc >= u {
+                return i as u32;
+            }
+        }
+        probs[0].0 as u32
+    }
+
+    fn worker_loop(inner: Arc<Qwen4EngineInner>, rx: std::sync::mpsc::Receiver<GenJob>) {
+        let (states, ple_conv_state) = alloc_runtime_states(&inner);
+        let scratch = alloc_scratch(&inner);
+
+        while let Ok(job) = rx.recv() {
+            let err_tx = job.tx.clone();
+            let req_id = job.req.request_id.clone();
+            let req_model = job.req.model.clone();
+            let lane_str = match job.req.priority {
+                PriorityLane::Interactive => "interactive",
+                PriorityLane::Batch => "batch",
+            };
+            let t0 = Instant::now();
+            reset_runtime_states(&states, &ple_conv_state);
+            if let Err(err) = execute_request(&inner, &states, &ple_conv_state, &scratch, job.req, job.tx) {
+                warn!("Qwen4Exp NVMe-MoE error: {err:#}");
+                inner.telemetry.record_request(make_request_record(
+                    req_id,
+                    "error",
+                    0,
+                    lane_str,
+                    req_model,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    t0.elapsed().as_millis() as u64,
+                    "error",
+                ));
+                inner.telemetry.mark_slot_idle(0, 0, None);
+                let _ = err_tx.send(Err(err));
+            }
+        }
+    }
+
+    fn execute_request(
+        inner: &Qwen4EngineInner,
+        states: &[LayerRuntimeState],
+        ple_conv_state: &Option<Buffer>,
+        sc: &Qwen4Scratch,
+        req: CanonicalRequest,
+        tx: mpsc::UnboundedSender<Result<CanonicalStreamEvent>>,
+    ) -> Result<()> {
+        let req_started = Instant::now();
+        let lane_str = match req.priority {
+            PriorityLane::Interactive => "interactive",
+            PriorityLane::Batch => "batch",
+        };
+        let prompt = format_qwen_chatml(&req);
+        let vocab = inner.vocab_model.vocab();
+        let prompt_tokens = vocab.tokenize(prompt.as_bytes(), false, true);
+        if prompt_tokens.is_empty() {
+            bail!("Prompt kosong setelah tokenisasi");
+        }
+        let max_ctx = inner.hparams.max_ctx as usize;
+        if prompt_tokens.len() + 1 >= max_ctx {
+            bail!("context_length_exceeded");
+        }
+
+        let input_count = prompt_tokens.len() as u64;
+        let available_out = max_ctx.saturating_sub(prompt_tokens.len() + 1).max(1);
+        let max_new = (req.sampling.max_tokens.unwrap_or(512) as usize).min(available_out);
+
+        inner.telemetry.mark_slot_reading(0, &req.request_id, &req.model, lane_str, input_count, 0);
+        let _ = tx.send(Ok(CanonicalStreamEvent::Start {
+            id: req.request_id.clone(),
+            model: req.model.clone(),
+        }));
+
+        let mut token_history: Vec<i64> = Vec::with_capacity(prompt_tokens.len() + max_new);
+        let prefill_t0 = Instant::now();
+        for (pos, &tok) in prompt_tokens.iter().enumerate() {
+            token_history.push(tok.0 as i64);
+            let is_last = pos + 1 == prompt_tokens.len();
+            forward_token(
+                inner,
+                states,
+                ple_conv_state,
+                sc,
+                &token_history,
+                tok.0 as u32,
+                pos as u32,
+                is_last,
+            )?;
+            let done = (pos + 1) as u64;
+            let secs = prefill_t0.elapsed().as_secs_f64().max(0.001);
+            inner.telemetry.update_slot_prefill(0, done, done as f64 / secs);
+            if pos % 4 == 0 || is_last {
+                inner.telemetry.update_expert_cache(inner.expert_cache.stats());
+            }
+        }
+        let prefill_ms = req_started.elapsed().as_millis() as u64;
+
+        let temperature = req.sampling.temperature.unwrap_or(0.2);
+        let top_p = req.sampling.top_p.unwrap_or(0.95);
+        let mut rng: u64 = 0x517cc1b727220a95 ^ (req_started.elapsed().as_nanos() as u64);
+        let mut parser = NativeOutputParser::new();
+        let mut utf8_buf: Vec<u8> = Vec::new();
+        let mut accumulated = String::new();
+        let mut output_count = 0u64;
+        let mut stop_reason = StopReason::EndTurn;
+        let mut cur_pos = prompt_tokens.len() as u32;
+        let decode_started = Instant::now();
+
+        for step in 0..max_new {
+            let logits_slice = unsafe {
+                std::slice::from_raw_parts(
+                    sc.logits.contents() as *const f32,
+                    inner.hparams.n_vocab as usize,
+                )
+            };
+            let next_id = sample_token(logits_slice, temperature, top_p, &mut rng);
+            let token = LlamaToken(next_id as i32);
+            if vocab.is_eog(token) {
+                stop_reason = StopReason::EndTurn;
+                break;
+            }
+            output_count += 1;
+            let piece = vocab.token_to_piece(token, true, None);
+            utf8_buf.extend_from_slice(&piece);
+
+            let live_tps = output_count as f64 / decode_started.elapsed().as_secs_f64().max(0.001);
+            inner
+                .telemetry
+                .update_slot_generating(0, output_count, live_tps, input_count + output_count);
+            inner.telemetry.update_expert_cache(inner.expert_cache.stats());
+
+            let valid_len = match std::str::from_utf8(&utf8_buf) {
+                Ok(_) => utf8_buf.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            if valid_len > 0 {
+                let text = String::from_utf8_lossy(&utf8_buf[..valid_len]).to_string();
+                utf8_buf.drain(..valid_len);
+                accumulated.push_str(&text);
+                if req.sampling.stop.iter().any(|s| !s.is_empty() && accumulated.ends_with(s)) {
+                    stop_reason = StopReason::StopSequence;
+                    break;
+                }
+                for ev in parser.push(&text) {
+                    if tx.send(Ok(ev)).is_err() {
+                        inner.telemetry.mark_slot_idle(0, input_count + output_count, None);
+                        return Ok(());
+                    }
+                }
+            }
+
+            if step + 1 >= max_new || (cur_pos as usize) + 1 >= max_ctx {
+                stop_reason = StopReason::MaxTokens;
+                break;
+            }
+            token_history.push(next_id as i64);
+            forward_token(
+                inner,
+                states,
+                ple_conv_state,
+                sc,
+                &token_history,
+                next_id,
+                cur_pos,
+                true,
+            )?;
+            cur_pos += 1;
+        }
+
+        for ev in parser.finish() {
+            let _ = tx.send(Ok(ev));
+        }
+        if parser.had_tool_calls() {
+            stop_reason = StopReason::ToolUse;
+        }
+
+        let decode_tps = if output_count > 0 {
+            output_count as f64 / decode_started.elapsed().as_secs_f64().max(0.001)
+        } else {
+            0.0
+        };
+        let dur_ms = req_started.elapsed().as_millis() as u64;
+        let ec = inner.expert_cache.stats();
+        inner.telemetry.update_expert_cache(ec.clone());
+        info!(
+            model = %inner.model_id,
+            in_tok = input_count,
+            out_tok = output_count,
+            prefill_ms,
+            decode_tps = format!("{decode_tps:.1}"),
+            exp_hit = format!("{:.1}%", ec.hit_rate_pct),
+            exp_cached = format!("{}/{}", ec.cached_experts, ec.capacity_experts),
+            "Qwen4Exp NVMe-MoE request selesai"
+        );
+        inner.telemetry.record_request(make_request_record(
+            req.request_id.clone(),
+            "done",
+            0,
+            lane_str,
+            req.model.clone(),
+            input_count,
+            0,
+            output_count,
+            prefill_ms,
+            decode_tps,
+            dur_ms,
+            stop_reason.as_openai_str(),
+        ));
+        inner.telemetry.mark_slot_idle(0, input_count + output_count, Some(&req.prefix_hash));
+        let _ = tx.send(Ok(CanonicalStreamEvent::Usage(UsageStats {
+            input_tokens: input_count,
+            output_tokens: output_count,
+            cached_input_tokens: 0,
+        })));
+        let _ = tx.send(Ok(CanonicalStreamEvent::Done { stop_reason }));
+        Ok(())
+    }
+
+    impl InferenceBackend for Qwen4ExpNvmeBackend {
+        fn kind_name(&self) -> &'static str {
+            "nvme-moe-metal"
+        }
+
+        fn default_model(&self) -> &str {
+            &self.inner.model_id
+        }
+
+        fn reports_native_telemetry(&self) -> bool {
+            true
+        }
+
+        fn chat_complete(
+            &self,
+            req: CanonicalRequest,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<CanonicalResponse>> + Send + '_>> {
+            Box::pin(async move {
+                let mut stream = self.chat_stream(req.clone()).await?;
+                use futures::StreamExt;
+                let mut text = String::new();
+                let mut thinking = String::new();
+                let mut usage = UsageStats::default();
+                let mut stop_reason = StopReason::EndTurn;
+                let mut id = req.request_id.clone();
+                let mut model = req.model.clone();
+                let mut pending_tools: Vec<(String, String, String)> = Vec::new();
+                while let Some(ev) = stream.next().await {
+                    match ev? {
+                        CanonicalStreamEvent::Start { id: sid, model: sm } => {
+                            id = sid;
+                            model = sm;
+                        }
+                        CanonicalStreamEvent::ThinkingDelta(d) => thinking.push_str(&d),
+                        CanonicalStreamEvent::TextDelta(d) => text.push_str(&d),
+                        CanonicalStreamEvent::ToolCallStart { index, id: tid, name } => {
+                            while pending_tools.len() <= index {
+                                pending_tools.push((String::new(), String::new(), String::new()));
+                            }
+                            pending_tools[index].0 = tid;
+                            pending_tools[index].1 = name;
+                        }
+                        CanonicalStreamEvent::ToolCallDelta { index, arguments_delta } => {
+                            if let Some(entry) = pending_tools.get_mut(index) {
+                                entry.2.push_str(&arguments_delta);
+                            }
+                        }
+                        CanonicalStreamEvent::Usage(u) => usage = u,
+                        CanonicalStreamEvent::Done { stop_reason: sr } => stop_reason = sr,
+                    }
+                }
+                let tool_calls: Vec<CanonicalToolCall> = pending_tools
+                    .into_iter()
+                    .filter(|(_, name, _)| !name.is_empty())
+                    .map(|(tid, name, args)| CanonicalToolCall {
+                        id: tid,
+                        name,
+                        arguments: serde_json::from_str(&args)
+                            .unwrap_or_else(|_| serde_json::json!({ "raw": args })),
+                    })
+                    .collect();
+                Ok(CanonicalResponse {
+                    id,
+                    model,
+                    text,
+                    thinking: if thinking.is_empty() { None } else { Some(thinking) },
+                    tool_calls,
+                    stop_reason,
+                    usage,
+                })
+            })
+        }
+
+        fn chat_stream(
+            &self,
+            req: CanonicalRequest,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<EventStream>> + Send + '_>> {
+            let sender = self.worker_tx.clone();
+            Box::pin(async move {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                sender
+                    .send(GenJob { req, tx })
+                    .map_err(|_| anyhow!("Worker qwen4exp tidak aktif"))?;
+                let stream = async_stream::stream! {
+                    while let Some(item) = rx.recv().await {
+                        yield item;
+                    }
+                };
+                Ok(Box::pin(stream) as EventStream)
+            })
+        }
+
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn std::future::Future<Output = BackendHealth> + Send + '_>> {
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                let ec = inner.expert_cache.stats();
+                BackendHealth {
+                    ready: true,
+                    kind: "nvme-moe-metal".to_string(),
+                    upstream_url: format!("nvme-direct://{}", inner.model_path),
+                    model: inner.model_id.clone(),
+                    detail: Some(format!(
+                        "arch={}, shards={}, experts_cached={}/{}, vram_cache_gb={:.2}, hit={:.1}%, direct_io={}, resident_gb={:.2}, lazy_engram_gb={:.2}, ctx={}",
+                        inner.plan.arch,
+                        inner.plan.shard_paths.len(),
+                        ec.cached_experts,
+                        ec.capacity_experts,
+                        ec.vram_budget_mb / 1024.0,
+                        ec.hit_rate_pct,
+                        ec.direct_io_enabled,
+                        inner.plan.resident_bytes as f64 / 1_073_741_824.0,
+                        inner.plan.lazy_table_bytes as f64 / 1_073_741_824.0,
+                        inner.hparams.max_ctx,
+                    )),
+                }
+            })
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "native"))]
+pub use imp::Qwen4ExpNvmeBackend;

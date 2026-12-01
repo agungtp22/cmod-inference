@@ -814,12 +814,12 @@ async fn main() -> Result<()> {
                 if matches!(cfg.backend.kind, BackendKind::NvmeMoe) {
                     #[cfg(all(target_os = "macos", feature = "native"))]
                     {
-                        let moe = cmod_inference::backend::nvme_moe::gemma4::Gemma4NvmeBackend::load(
+                        let moe = cmod_inference::backend::nvme_moe::load_nvme_moe_backend(
                             &cfg.backend,
                             telemetry.clone(),
                             cfg.backend.vram_cache_mb,
                         )?;
-                        (None, Arc::new(moe))
+                        (None, moe)
                     }
                     #[cfg(not(all(target_os = "macos", feature = "native")))]
                     {

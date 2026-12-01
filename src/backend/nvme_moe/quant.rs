@@ -104,6 +104,151 @@ pub fn matvec_cpu_ref(
                 *slot = acc;
             }
         }
+        GgmlType::BF16 => {
+            let row_bytes = cols * 2;
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let mut acc = 0.0f32;
+                for (c, &xv) in x.iter().enumerate() {
+                    let bits = u16::from_le_bytes([row[c * 2], row[c * 2 + 1]]) as u32;
+                    let w = f32::from_bits(bits << 16);
+                    acc += w * xv;
+                }
+                *slot = acc;
+            }
+        }
+        GgmlType::Q5_1 => {
+            let nb = cols / 32;
+            let row_bytes = nb * 24;
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let mut acc = 0.0f32;
+                for b in 0..nb {
+                    let blk = &row[b * 24..(b + 1) * 24];
+                    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    let m = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                    let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                    let qs = &blk[8..24];
+                    let xb = &x[b * 32..(b + 1) * 32];
+                    for j in 0..16 {
+                        let xh0 = ((qh >> j) << 4) & 0x10;
+                        let xh1 = (qh >> (j + 12)) & 0x10;
+                        let x0 = ((qs[j] & 0x0f) as u32 | xh0) as f32;
+                        let x1 = ((qs[j] >> 4) as u32 | xh1) as f32;
+                        acc += (x0 * d + m) * xb[j] + (x1 * d + m) * xb[j + 16];
+                    }
+                }
+                *slot = acc;
+            }
+        }
+        GgmlType::Q4K => {
+            let nb = cols / 256;
+            let row_bytes = nb * 144;
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let mut acc = 0.0f32;
+                for b in 0..nb {
+                    let blk = &row[b * 144..(b + 1) * 144];
+                    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                    let scales = &blk[4..16];
+                    let qs = &blk[16..144];
+                    let mut is = 0usize;
+                    let mut y_off = b * 256;
+                    for q_chunk in qs.chunks_exact(32) {
+                        let (sc1, m1_q) = get_scale_min_k4(is, scales);
+                        let (sc2, m2_q) = get_scale_min_k4(is + 1, scales);
+                        let d1 = d * (sc1 as f32);
+                        let m1 = dmin * (m1_q as f32);
+                        let d2 = d * (sc2 as f32);
+                        let m2 = dmin * (m2_q as f32);
+                        for l in 0..32 {
+                            acc += (d1 * ((q_chunk[l] & 0x0f) as f32) - m1) * x[y_off + l];
+                        }
+                        for l in 0..32 {
+                            acc += (d2 * ((q_chunk[l] >> 4) as f32) - m2) * x[y_off + 32 + l];
+                        }
+                        y_off += 64;
+                        is += 2;
+                    }
+                }
+                *slot = acc;
+            }
+        }
+        GgmlType::Q5K => {
+            let nb = cols / 256;
+            let row_bytes = nb * 176;
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let mut acc = 0.0f32;
+                for b in 0..nb {
+                    let blk = &row[b * 176..(b + 1) * 176];
+                    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                    let scales = &blk[4..16];
+                    let qh = &blk[16..48];
+                    let qs = &blk[48..176];
+                    let mut is = 0usize;
+                    let mut u1 = 1u8;
+                    let mut u2 = 2u8;
+                    let mut y_off = b * 256;
+                    for q_chunk in qs.chunks_exact(32) {
+                        let (sc1, m1_q) = get_scale_min_k4(is, scales);
+                        let (sc2, m2_q) = get_scale_min_k4(is + 1, scales);
+                        let d1 = d * (sc1 as f32);
+                        let m1 = dmin * (m1_q as f32);
+                        let d2 = d * (sc2 as f32);
+                        let m2 = dmin * (m2_q as f32);
+                        for l in 0..32 {
+                            let v1 = (q_chunk[l] & 0x0f) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                            acc += (d1 * (v1 as f32) - m1) * x[y_off + l];
+                        }
+                        for l in 0..32 {
+                            let v2 = (q_chunk[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                            acc += (d2 * (v2 as f32) - m2) * x[y_off + 32 + l];
+                        }
+                        y_off += 64;
+                        is += 2;
+                        u1 <<= 2;
+                        u2 <<= 2;
+                    }
+                }
+                *slot = acc;
+            }
+        }
+        GgmlType::Q6K => {
+            let nb = cols / 256;
+            let row_bytes = nb * 210;
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let mut acc = 0.0f32;
+                for b in 0..nb {
+                    let blk = &row[b * 210..(b + 1) * 210];
+                    let ql_all = &blk[0..128];
+                    let qh_all = &blk[128..192];
+                    let sc_all = &blk[192..208];
+                    let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+                    for n in 0..2 {
+                        let ql = &ql_all[n * 64..(n + 1) * 64];
+                        let qh = &qh_all[n * 32..(n + 1) * 32];
+                        let sc = &sc_all[n * 8..(n + 1) * 8];
+                        let y_off = b * 256 + n * 128;
+                        for l in 0..32 {
+                            let is = l / 16;
+                            let q1 = ((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) as i8 - 32;
+                            let q2 = ((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
+                            let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
+                            let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
+                            acc += d * (sc[is] as i8 as f32) * (q1 as f32) * x[y_off + l];
+                            acc += d * (sc[is + 2] as i8 as f32) * (q2 as f32) * x[y_off + l + 32];
+                            acc += d * (sc[is + 4] as i8 as f32) * (q3 as f32) * x[y_off + l + 64];
+                            acc += d * (sc[is + 6] as i8 as f32) * (q4 as f32) * x[y_off + l + 96];
+                        }
+                    }
+                }
+                *slot = acc;
+            }
+        }
         GgmlType::Q8_0 => {
             let nb = cols / 32;
             let row_bytes = nb * 34;
@@ -225,6 +370,33 @@ pub fn matvec_cpu_ref(
     Ok(())
 }
 
+#[inline]
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Dequantizes a single IQ4_NL row into `out` (used by lazy 51B n-gram PLE table lookup).
+pub fn dequant_row_iq4_nl(row_bytes: &[u8], out: &mut [f32]) {
+    let nb = out.len() / 32;
+    for b in 0..nb {
+        let blk = &row_bytes[b * 18..(b + 1) * 18];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs = &blk[2..18];
+        let base = b * 32;
+        for j in 0..16 {
+            out[base + j] = d * (KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as f32);
+            out[base + j + 16] = d * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
+        }
+    }
+}
+
 /// Exact GeGLU activation used by Gemma 4 MoE (`gelu_tanh(gate) * up`) from a fused `[gate; up]` vector.
 pub fn geglu_fused_cpu(gate_up: &[f32], out: &mut [f32]) {
     let half = out.len();
@@ -235,5 +407,17 @@ pub fn geglu_fused_cpu(gate_up: &[f32], out: &mut [f32]) {
         let u = gate_up[half + i];
         let gelu = 0.5 * g * (1.0 + (SQRT_2_OVER_PI * (g + 0.044715 * g * g * g)).tanh());
         out[i] = gelu * u;
+    }
+}
+
+/// Exact SwiGLU activation (`silu(gate) * up`) from a fused `[gate; up]` vector.
+pub fn swiglu_fused_cpu(gate_up: &[f32], out: &mut [f32]) {
+    let half = out.len();
+    debug_assert_eq!(gate_up.len(), half * 2);
+    for i in 0..half {
+        let g = gate_up[i];
+        let u = gate_up[half + i];
+        let silu = g / (1.0 + (-g).exp());
+        out[i] = silu * u;
     }
 }

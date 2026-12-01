@@ -155,6 +155,7 @@ pub enum GgufValue {
     I64(i64),
     F64(f64),
     ArrayU32(Vec<u32>),
+    ArrayU64(Vec<u64>),
     ArrayBool(Vec<bool>),
     SkippedArray { elem_type: u32, len: u64 },
 }
@@ -194,6 +195,21 @@ impl GgufValue {
         }
     }
 
+    pub fn as_u64_slice(&self) -> Option<&[u64]> {
+        match self {
+            Self::ArrayU64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64_vec(&self) -> Option<Vec<u64>> {
+        match self {
+            Self::ArrayU64(v) => Some(v.clone()),
+            Self::ArrayU32(v) => Some(v.iter().map(|&x| x as u64).collect()),
+            _ => None,
+        }
+    }
+
     pub fn as_bool_slice(&self) -> Option<&[bool]> {
         match self {
             Self::ArrayBool(v) => Some(v.as_slice()),
@@ -208,6 +224,7 @@ pub struct GgufTensorInfo {
     pub name: String,
     pub dims: Vec<u64>,
     pub ggml_type: GgmlType,
+    pub shard_idx: u16,
     pub rel_offset: u64,
     pub abs_offset: u64,
     pub byte_len: u64,
@@ -216,6 +233,7 @@ pub struct GgufTensorInfo {
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TensorSliceRef {
+    pub shard_idx: u16,
     pub abs_offset: u64,
     pub byte_len: u64,
     pub cols: u32, // ne0 (input dim)
@@ -271,6 +289,7 @@ pub struct LayerExpertIndex {
 #[serde(rename_all = "camelCase")]
 pub struct MoeModelPlan {
     pub path: PathBuf,
+    pub shard_paths: Vec<PathBuf>,
     pub file_size_bytes: u64,
     pub arch: String,
     pub model_name: String,
@@ -284,6 +303,7 @@ pub struct MoeModelPlan {
     pub data_offset: u64,
     pub resident_bytes: u64,
     pub streamable_expert_bytes: u64,
+    pub lazy_table_bytes: u64,
     pub max_single_expert_bytes: u64,
     pub total_experts: usize,
     pub quant_histogram: HashMap<String, usize>,
@@ -297,12 +317,86 @@ pub struct GgufIndex {
     pub version: u32,
     pub data_offset: u64,
     pub file_size_bytes: u64,
+    pub shard_paths: Vec<PathBuf>,
     pub kv: HashMap<String, GgufValue>,
     pub tensors: Vec<GgufTensorInfo>,
 }
 
+/// Resolves a single GGUF file, a split GGUF shard (`*-00001-of-00004.gguf`), or a directory
+/// containing split GGUF shards into an ordered list of all shard paths.
+pub fn discover_gguf_shards(path: &Path) -> Result<Vec<PathBuf>> {
+    let target = if path.is_dir() {
+        let mut ggufs: Vec<PathBuf> = std::fs::read_dir(path)
+            .with_context(|| format!("gagal membaca direktori {}", path.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                    && !p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .starts_with("mmproj")
+            })
+            .collect();
+        ggufs.sort();
+        ggufs
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("Tidak menemukan file .gguf di {}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if let Some(stem) = fname.strip_suffix(".gguf") {
+        // Match pattern `<prefix>-NNNNN-of-MMMMM`
+        if let Some(of_pos) = stem.rfind("-of-") {
+            let total_str = &stem[of_pos + 4..];
+            let before_of = &stem[..of_pos];
+            if let Some(dash_pos) = before_of.rfind('-') {
+                let idx_str = &before_of[dash_pos + 1..];
+                if idx_str.len() == 5
+                    && total_str.len() == 5
+                    && idx_str.chars().all(|c| c.is_ascii_digit())
+                    && total_str.chars().all(|c| c.is_ascii_digit())
+                {
+                    let total: usize = total_str.parse().unwrap_or(0);
+                    if total >= 2 {
+                        let prefix = &before_of[..dash_pos];
+                        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+                        let mut shards = Vec::with_capacity(total);
+                        for i in 1..=total {
+                            let shard_path =
+                                parent.join(format!("{prefix}-{i:05}-of-{total:05}.gguf"));
+                            if !shard_path.exists() {
+                                bail!(
+                                    "Shard GGUF tidak lengkap: {} tidak ditemukan (total {} shard)",
+                                    shard_path.display(),
+                                    total
+                                );
+                            }
+                            shards.push(shard_path);
+                        }
+                        return Ok(shards);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(vec![target])
+}
+
 impl GgufIndex {
-    pub fn open(path: &Path) -> Result<Self> {
+    fn read_single_shard(
+        path: &Path,
+        shard_idx: u16,
+        keep_kv: bool,
+    ) -> Result<(u32, u64, u64, HashMap<String, GgufValue>, Vec<GgufTensorInfo>)> {
         let file = File::open(path)
             .with_context(|| format!("gagal membuka file GGUF {}", path.display()))?;
         let file_size_bytes = file.metadata()?.len();
@@ -311,7 +405,7 @@ impl GgufIndex {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         if &magic != GGUF_MAGIC {
-            bail!("Bukan file GGUF valid (magic mismatch)");
+            bail!("Bukan file GGUF valid (magic mismatch): {}", path.display());
         }
         let version = read_u32(&mut r)?;
         if version != 2 && version != 3 {
@@ -320,12 +414,24 @@ impl GgufIndex {
         let n_tensors = read_u64(&mut r)?;
         let n_kv = read_u64(&mut r)?;
 
-        let mut kv = HashMap::with_capacity(n_kv as usize);
+        let mut kv = if keep_kv {
+            HashMap::with_capacity(n_kv as usize)
+        } else {
+            HashMap::new()
+        };
+        let mut alignment = 32u64;
         for _ in 0..n_kv {
             let key = read_gguf_string(&mut r)?;
             let vtype = read_u32(&mut r)?;
             let val = read_gguf_value(&mut r, vtype)?;
-            kv.insert(key, val);
+            if key == "general.alignment" {
+                if let Some(a) = val.as_u64() {
+                    alignment = a.max(1);
+                }
+            }
+            if keep_kv {
+                kv.insert(key, val);
+            }
         }
 
         let mut raw_tensors = Vec::with_capacity(n_tensors as usize);
@@ -343,11 +449,6 @@ impl GgufIndex {
         }
 
         let pos = r.stream_position()?;
-        let alignment = kv
-            .get("general.alignment")
-            .and_then(GgufValue::as_u64)
-            .unwrap_or(32)
-            .max(1);
         let data_offset = pos.div_ceil(alignment) * alignment;
 
         let mut tensors = Vec::with_capacity(raw_tensors.len());
@@ -355,7 +456,7 @@ impl GgufIndex {
             let abs_offset = data_offset + rel_offset;
             if abs_offset + byte_len > file_size_bytes {
                 bail!(
-                    "Tensor '{name}' melampaui ukuran file ({} + {} > {})",
+                    "Tensor '{name}' pada shard {shard_idx} melampaui ukuran file ({} + {} > {})",
                     abs_offset,
                     byte_len,
                     file_size_bytes
@@ -365,18 +466,35 @@ impl GgufIndex {
                 name,
                 dims,
                 ggml_type,
+                shard_idx,
                 rel_offset,
                 abs_offset,
                 byte_len,
             });
         }
 
+        Ok((version, data_offset, file_size_bytes, kv, tensors))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let shard_paths = discover_gguf_shards(path)?;
+        let (version, data_offset, mut total_bytes, kv, mut all_tensors) =
+            Self::read_single_shard(&shard_paths[0], 0, true)?;
+
+        for (idx, shard_path) in shard_paths.iter().enumerate().skip(1) {
+            let (_, _, shard_bytes, _, tensors) =
+                Self::read_single_shard(shard_path, idx as u16, false)?;
+            total_bytes += shard_bytes;
+            all_tensors.extend(tensors);
+        }
+
         Ok(Self {
             version,
             data_offset,
-            file_size_bytes,
+            file_size_bytes: total_bytes,
+            shard_paths,
             kv,
-            tensors,
+            tensors: all_tensors,
         })
     }
 
@@ -419,6 +537,7 @@ impl GgufIndex {
         let mut quant_histogram: HashMap<String, usize> = HashMap::new();
         let mut resident_bytes = 0u64;
         let mut streamable_expert_bytes = 0u64;
+        let mut lazy_table_bytes = 0u64;
 
         for t in &self.tensors {
             *quant_histogram
@@ -426,6 +545,8 @@ impl GgufIndex {
                 .or_insert(0) += 1;
             if is_streamable_expert_tensor(&t.name) {
                 streamable_expert_bytes += t.byte_len;
+            } else if is_lazy_table_tensor(&t.name) {
+                lazy_table_bytes += t.byte_len;
             } else {
                 resident_bytes += t.byte_len;
             }
@@ -460,6 +581,7 @@ impl GgufIndex {
                 for e in 0..n_exp {
                     let layout = ExpertStorageLayout::FusedGateUp {
                         gate_up: TensorSliceRef {
+                            shard_idx: gu_t.shard_idx,
                             abs_offset: gu_t.abs_offset + (e as u64) * gu_per_exp,
                             byte_len: gu_per_exp,
                             cols: gu_t.dims[0] as u32,
@@ -467,6 +589,7 @@ impl GgufIndex {
                             ggml_type: gu_t.ggml_type,
                         },
                         down: TensorSliceRef {
+                            shard_idx: down_t.shard_idx,
                             abs_offset: down_t.abs_offset + (e as u64) * down_per_exp,
                             byte_len: down_per_exp,
                             cols: down_t.dims[0] as u32,
@@ -499,6 +622,7 @@ impl GgufIndex {
                 for e in 0..n_exp {
                     let layout = ExpertStorageLayout::SplitGateUp {
                         gate: TensorSliceRef {
+                            shard_idx: g_t.shard_idx,
                             abs_offset: g_t.abs_offset + (e as u64) * g_per,
                             byte_len: g_per,
                             cols: g_t.dims[0] as u32,
@@ -506,6 +630,7 @@ impl GgufIndex {
                             ggml_type: g_t.ggml_type,
                         },
                         up: TensorSliceRef {
+                            shard_idx: u_t.shard_idx,
                             abs_offset: u_t.abs_offset + (e as u64) * u_per,
                             byte_len: u_per,
                             cols: u_t.dims[0] as u32,
@@ -513,6 +638,7 @@ impl GgufIndex {
                             ggml_type: u_t.ggml_type,
                         },
                         down: TensorSliceRef {
+                            shard_idx: down_t.shard_idx,
                             abs_offset: down_t.abs_offset + (e as u64) * down_per_exp,
                             byte_len: down_per_exp,
                             cols: down_t.dims[0] as u32,
@@ -537,7 +663,8 @@ impl GgufIndex {
         }
 
         Ok(MoeModelPlan {
-            path: path.to_path_buf(),
+            path: self.shard_paths[0].clone(),
+            shard_paths: self.shard_paths.clone(),
             file_size_bytes: self.file_size_bytes,
             arch,
             model_name,
@@ -551,6 +678,7 @@ impl GgufIndex {
             data_offset: self.data_offset,
             resident_bytes,
             streamable_expert_bytes,
+            lazy_table_bytes,
             max_single_expert_bytes,
             total_experts,
             quant_histogram,
@@ -566,6 +694,10 @@ pub fn is_streamable_expert_tensor(name: &str) -> bool {
             || name.ends_with(".ffn_gate_exps.weight")
             || name.ends_with(".ffn_up_exps.weight")
             || name.ends_with(".ffn_down_exps.weight"))
+}
+
+pub fn is_lazy_table_tensor(name: &str) -> bool {
+    name == "per_layer_token_embd.weight"
 }
 
 fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
@@ -656,13 +788,13 @@ fn read_gguf_value<R: Read + Seek>(r: &mut BufReader<R>, vtype: u32) -> Result<G
                 let mut v = Vec::with_capacity(len as usize);
                 for _ in 0..len {
                     let val = if elem_type == 10 {
-                        read_u64(r)? as u32
+                        read_u64(r)?
                     } else {
-                        read_i64(r)?.max(0) as u32
+                        read_i64(r)?.max(0) as u64
                     };
                     v.push(val);
                 }
-                GgufValue::ArrayU32(v)
+                GgufValue::ArrayU64(v)
             } else if len <= 256 && elem_type == 7 {
                 let mut v = Vec::with_capacity(len as usize);
                 for _ in 0..len {
@@ -735,5 +867,17 @@ mod tests {
         let mut rb = BufReader::new(Cursor::new(raw_b));
         let val_b = read_gguf_value(&mut rb, 9).unwrap();
         assert_eq!(val_b.as_bool_slice(), Some(&[true, true, false][..]));
+
+        let mut raw_u64 = Vec::new();
+        raw_u64.extend_from_slice(&10u32.to_le_bytes());
+        raw_u64.extend_from_slice(&2u64.to_le_bytes());
+        raw_u64.extend_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        raw_u64.extend_from_slice(&999_999_999_999u64.to_le_bytes());
+        let mut ru = BufReader::new(Cursor::new(raw_u64));
+        let val_u = read_gguf_value(&mut ru, 9).unwrap();
+        assert_eq!(
+            val_u.as_u64_slice(),
+            Some(&[0x1234_5678_9abc_def0u64, 999_999_999_999u64][..])
+        );
     }
 }

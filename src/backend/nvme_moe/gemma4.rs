@@ -261,13 +261,18 @@ mod imp {
             )?;
 
             // 3. Load Resident Weights (~2.40 GB) into Apple Metal StorageModeShared buffers
-            let file = File::open(path)?;
+            let shard_files: Vec<File> = plan
+                .shard_paths
+                .iter()
+                .map(|p| File::open(p).with_context(|| format!("gagal membuka shard {}", p.display())))
+                .collect::<Result<Vec<_>>>()?;
             let read_tensor_to_buf = |info: &GgufTensorInfo| -> Result<Buffer> {
                 let buf = metal.alloc_shared_bytes(info.byte_len as usize);
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut(buf.contents() as *mut u8, info.byte_len as usize)
                 };
-                file.read_exact_at(dst, info.abs_offset)
+                shard_files[info.shard_idx as usize]
+                    .read_exact_at(dst, info.abs_offset)
                     .with_context(|| format!("gagal membaca resident tensor {}", info.name))?;
                 Ok(buf)
             };
@@ -365,7 +370,7 @@ mod imp {
                     std::slice::from_raw_parts_mut(layer_buf.contents() as *mut u8, total_packed)
                 };
                 for (info, &off) in packed_list.iter().zip(offsets.iter()) {
-                    file.read_exact_at(
+                    shard_files[info.shard_idx as usize].read_exact_at(
                         &mut base_slice[off..off + info.byte_len as usize],
                         info.abs_offset,
                     )?;
@@ -385,7 +390,8 @@ mod imp {
 
                 // Load 128 f32 down_exps.scale values to CPU for router weight fusion
                 let mut down_scale_bytes = vec![0u8; t_down_scale.byte_len as usize];
-                file.read_exact_at(&mut down_scale_bytes, t_down_scale.abs_offset)?;
+                shard_files[t_down_scale.shard_idx as usize]
+                    .read_exact_at(&mut down_scale_bytes, t_down_scale.abs_offset)?;
                 let down_exps_scale: Vec<f32> = down_scale_bytes
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

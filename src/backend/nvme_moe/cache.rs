@@ -11,7 +11,9 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::nvme_moe::gguf::{ExpertStorageLayout, MoeModelPlan, TensorSliceRef};
+use crate::backend::nvme_moe::gguf::{
+    ExpertStorageLayout, GgufTensorInfo, MoeModelPlan, TensorSliceRef,
+};
 
 /// 16 KiB alignment matches Apple Silicon page size (and is a 4x multiple of x86 4 KiB pages),
 /// enabling zero-copy `MTLBuffer` wrapping (`newBufferWithBytesNoCopy`) and clean Direct I/O.
@@ -137,7 +139,7 @@ struct CacheSlot {
 /// Each slot holds one complete `(layer, expert)` weight bundle (`gate_up + down` or
 /// `gate + up + down`) and can be wrapped zero-copy into Apple Metal `MTLBuffer`s.
 pub struct NvmeExpertCache {
-    file: File,
+    files: Vec<File>,
     direct_io_enabled: bool,
     io_threads: usize,
     slot_bytes: usize,
@@ -172,8 +174,23 @@ impl NvmeExpertCache {
         direct_io: bool,
         io_threads: usize,
     ) -> Result<Self> {
-        let file = open_direct_read(&plan.path, direct_io)?;
-        let direct_io_enabled = direct_io && enable_direct_io(&file);
+        let mut files = Vec::with_capacity(plan.shard_paths.len().max(1));
+        let mut direct_io_enabled = direct_io;
+        if plan.shard_paths.is_empty() {
+            let f = open_direct_read(&plan.path, direct_io)?;
+            if direct_io {
+                direct_io_enabled &= enable_direct_io(&f);
+            }
+            files.push(f);
+        } else {
+            for sp in &plan.shard_paths {
+                let f = open_direct_read(sp, direct_io)?;
+                if direct_io {
+                    direct_io_enabled &= enable_direct_io(&f);
+                }
+                files.push(f);
+            }
+        }
 
         // Reserve aligned room for up to 3 tensor slices inside each slot.
         let min_slot_bytes = (plan.max_single_expert_bytes as usize) + (3 * TENSOR_ALIGN);
@@ -196,7 +213,7 @@ impl NvmeExpertCache {
         }
 
         Ok(Self {
-            file,
+            files,
             direct_io_enabled,
             io_threads: io_threads.clamp(1, 16),
             slot_bytes,
@@ -213,6 +230,22 @@ impl NvmeExpertCache {
             window_bytes: AtomicU64::new(0),
             window_started: Mutex::new(Instant::now()),
         })
+    }
+
+    /// Direct `pread` of a single row from a lazy table tensor (e.g. Qwen3.8-Flash-Next 51B
+    /// `per_layer_token_embd.weight`) without loading the table into RAM.
+    pub fn read_lazy_row(&self, info: &GgufTensorInfo, row_idx: u64, dst: &mut [u8]) -> Result<()> {
+        let file = self
+            .files
+            .get(info.shard_idx as usize)
+            .ok_or_else(|| anyhow!("Shard {} tidak ditemukan", info.shard_idx))?;
+        let row_bytes = dst.len() as u64;
+        let offset = info.abs_offset + row_idx * row_bytes;
+        file.read_exact_at(dst, offset)
+            .with_context(|| format!("gagal pread lazy row {} pada {}", row_idx, info.name))?;
+        self.nvme_bytes_read.fetch_add(row_bytes, Ordering::Relaxed);
+        self.window_bytes.fetch_add(row_bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn capacity(&self) -> usize {
@@ -366,7 +399,7 @@ impl NvmeExpertCache {
         if !pending.is_empty() {
             let miss_count = pending.len() as u64;
             let t0 = Instant::now();
-            let file_ref = &self.file;
+            let files_ref: &[File] = &self.files;
             let bytes_read_batch = AtomicU64::new(0);
 
             let chunk_size = pending.len().div_ceil(self.io_threads).max(1);
@@ -381,7 +414,7 @@ impl NvmeExpertCache {
                             let dst = unsafe {
                                 std::slice::from_raw_parts_mut(job.dst_ptr, job.dst_len)
                             };
-                            match read_expert_into_slot(file_ref, job.layout, job.offsets, dst) {
+                            match read_expert_into_slot(files_ref, job.layout, job.offsets, dst) {
                                 Ok(n) => {
                                     br_ref.fetch_add(n, Ordering::Relaxed);
                                 }
@@ -548,11 +581,16 @@ fn compute_slot_offsets(layout: ExpertStorageLayout) -> SlotTensorOffsets {
 }
 
 fn read_expert_into_slot(
-    file: &File,
+    files: &[File],
     layout: ExpertStorageLayout,
     offsets: SlotTensorOffsets,
     dst: &mut [u8],
 ) -> Result<u64> {
+    let shard_file = |idx: u16| -> Result<&File> {
+        files
+            .get(idx as usize)
+            .ok_or_else(|| anyhow!("Shard file index {idx} out of range"))
+    };
     match (layout, offsets) {
         (
             ExpertStorageLayout::FusedGateUp { gate_up, down },
@@ -564,9 +602,14 @@ fn read_expert_into_slot(
         ) => {
             let gu_len = gate_up.byte_len as usize;
             let dn_len = down.byte_len as usize;
-            file.read_exact_at(&mut dst[gate_up_offset..gate_up_offset + gu_len], gate_up.abs_offset)
+            shard_file(gate_up.shard_idx)?
+                .read_exact_at(
+                    &mut dst[gate_up_offset..gate_up_offset + gu_len],
+                    gate_up.abs_offset,
+                )
                 .with_context(|| format!("pread gate_up gagal pada offset {}", gate_up.abs_offset))?;
-            file.read_exact_at(&mut dst[down_offset..down_offset + dn_len], down.abs_offset)
+            shard_file(down.shard_idx)?
+                .read_exact_at(&mut dst[down_offset..down_offset + dn_len], down.abs_offset)
                 .with_context(|| format!("pread down gagal pada offset {}", down.abs_offset))?;
             Ok((gu_len + dn_len) as u64)
         }
@@ -582,9 +625,12 @@ fn read_expert_into_slot(
             let g_len = gate.byte_len as usize;
             let u_len = up.byte_len as usize;
             let d_len = down.byte_len as usize;
-            file.read_exact_at(&mut dst[gate_offset..gate_offset + g_len], gate.abs_offset)?;
-            file.read_exact_at(&mut dst[up_offset..up_offset + u_len], up.abs_offset)?;
-            file.read_exact_at(&mut dst[down_offset..down_offset + d_len], down.abs_offset)?;
+            shard_file(gate.shard_idx)?
+                .read_exact_at(&mut dst[gate_offset..gate_offset + g_len], gate.abs_offset)?;
+            shard_file(up.shard_idx)?
+                .read_exact_at(&mut dst[up_offset..up_offset + u_len], up.abs_offset)?;
+            shard_file(down.shard_idx)?
+                .read_exact_at(&mut dst[down_offset..down_offset + d_len], down.abs_offset)?;
             Ok((g_len + u_len + d_len) as u64)
         }
         _ => bail!("Mismatch antara layout dan slot offsets"),

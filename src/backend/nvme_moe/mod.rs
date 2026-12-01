@@ -3,12 +3,44 @@ pub mod gemma4;
 pub mod gguf;
 pub mod metal;
 pub mod quant;
+pub mod qwen4exp;
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
+
+#[cfg(all(target_os = "macos", feature = "native"))]
+pub fn load_nvme_moe_backend(
+    cfg: &crate::config::BackendConfig,
+    telemetry: Arc<crate::telemetry::TelemetryStore>,
+    vram_cache_mb: usize,
+) -> Result<Arc<dyn crate::backend::InferenceBackend>> {
+    let path = Path::new(cfg.model_path.trim());
+    let idx = gguf::GgufIndex::open(path)?;
+    let arch = idx
+        .kv
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    match arch {
+        "gemma4" => Ok(Arc::new(gemma4::Gemma4NvmeBackend::load(
+            cfg,
+            telemetry,
+            vram_cache_mb,
+        )?)),
+        "qwen4exp" => Ok(Arc::new(qwen4exp::Qwen4ExpNvmeBackend::load(
+            cfg,
+            telemetry,
+            vram_cache_mb,
+        )?)),
+        other => bail!(
+            "Arsitektur NVMe-MoE '{}' belum didukung (didukung saat ini: gemma4, qwen4exp).",
+            other
+        ),
+    }
+}
 
 use crate::backend::nvme_moe::cache::{ExpertKey, NvmeExpertCache, SlotTensorOffsets};
 use crate::backend::nvme_moe::gguf::GgufIndex;
@@ -41,7 +73,12 @@ pub fn run_nvme_bench(
     }
 
     println!("=== cmod-inference NVMe-MoE Plan (Direct GGUF, 0 GB disk duplication) ===");
-    println!("  Model         : {} (arch={})", plan.model_name, plan.arch);
+    println!(
+        "  Model         : {} (arch={}, shards={})",
+        plan.model_name,
+        plan.arch,
+        plan.shard_paths.len()
+    );
     println!(
         "  File Size     : {:.2} GB  |  Indexed in {:.1} ms",
         plan.file_size_bytes as f64 / 1e9,
@@ -59,6 +96,12 @@ pub fn run_nvme_bench(
         "  Resident VRAM : {:.2} GB  (embeddings + attention + shared FFN + routers)",
         plan.resident_bytes as f64 / 1_073_741_824.0
     );
+    if plan.lazy_table_bytes > 0 {
+        println!(
+            "  Lazy Table    : {:.2} GB  (per-token Direct I/O lookup, ~0 MB RAM)",
+            plan.lazy_table_bytes as f64 / 1_073_741_824.0
+        );
+    }
     println!(
         "  Stream NVMe   : {:.2} GB  ({} experts, max {:.2} MB/expert, {} reads/expert)",
         plan.streamable_expert_bytes as f64 / 1_073_741_824.0,
