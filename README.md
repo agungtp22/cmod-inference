@@ -79,6 +79,7 @@ Because `cmod-inference` natively implements both the **OpenAI** and **Anthropic
 - **Anthropic Ecosystem:** `anthropic` (Python), `@anthropic-ai/sdk` (TypeScript), and Anthropic-compatible agent runners — set `base_url="http://127.0.0.1:8790"`.
 
 **Python (OpenAI SDK):**
+
 ```python
 from openai import OpenAI
 
@@ -92,6 +93,7 @@ print(resp.choices[0].message.content)
 ```
 
 **Python (Anthropic SDK):**
+
 ```python
 import anthropic
 
@@ -106,13 +108,13 @@ print(msg.content[0].text)
 
 ### Supported Formats, Model Families & Hardware Matrix
 
-| Category | Supported Options | Backend Mode |
-|---|---|---|
-| **Model Formats** | **GGUF** (Q4_K_M, Q8_0, UD-Q4_K_XL, etc. + `mmproj` VLM) | `native` (in-process), `llamacpp` |
-| | **Apple MLX** (4-bit / 8-bit MLX models on Apple Silicon) | `mlx` (managed `mlx_lm.server`) |
-| | **Safetensors / FP8 / AWQ / GPTQ** | `vllm`, `passthrough` (vLLM, SGLang, mistral.rs, Ollama) |
-| **Model Families** | **Qwen3 / Qwen3.5 / Qwen3-VL / Qwen3-Coder**, **Gemma 4 / Gemma 3**, **DeepSeek-R1**, **gpt-oss MoE**, **Mistral Small 3.2 / Devstral**, **Phi-4**, **GLM-4**, **SmolLM3**, **Llama 3/4** | All GGUF architectures supported by `llama.cpp` |
-| **Hardware & OS** | **macOS Apple Silicon** (Metal & MLX), **NVIDIA** (CUDA), **AMD** (ROCm), **Intel/Cross-Vendor** (Vulkan), **CPU** (AVX2/AVX-512/NEON) | Build feature: `metal`, `cuda`, `rocm`, `vulkan`, or `native` |
+| Category           | Supported Options                                                                                                                                                                         | Backend Mode                                                  |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| **Model Formats**  | **GGUF** (Q4_K_M, Q8_0, UD-Q4_K_XL, etc. + `mmproj` VLM)                                                                                                                                  | `native` (in-process), `llamacpp`                             |
+|                    | **Apple MLX** (4-bit / 8-bit MLX models on Apple Silicon)                                                                                                                                 | `mlx` (managed `mlx_lm.server`)                               |
+|                    | **Safetensors / FP8 / AWQ / GPTQ**                                                                                                                                                        | `vllm`, `passthrough` (vLLM, SGLang, mistral.rs, Ollama)      |
+| **Model Families** | **Qwen3 / Qwen3.5 / Qwen3-VL / Qwen3-Coder**, **Gemma 4 / Gemma 3**, **DeepSeek-R1**, **gpt-oss MoE**, **Mistral Small 3.2 / Devstral**, **Phi-4**, **GLM-4**, **SmolLM3**, **Llama 3/4** | All GGUF architectures supported by `llama.cpp`               |
+| **Hardware & OS**  | **macOS Apple Silicon** (Metal & MLX), **NVIDIA** (CUDA), **AMD** (ROCm), **Intel/Cross-Vendor** (Vulkan), **CPU** (AVX2/AVX-512/NEON)                                                    | Build feature: `metal`, `cuda`, `rocm`, `vulkan`, or `native` |
 
 ### Core Rust Stack
 
@@ -129,22 +131,22 @@ Measured head-to-head against **Ollama `v0.40.16`** using the **exact same GGUF 
 
 ### `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (2.38 GB, Non-Thinking)
 
-| Scenario | `cmod-inference` (`--release`) | Ollama `v0.40.16` | Result |
-|---|---:|---:|---|
-| **Boot + Warmup** | **1,229 ms** (`818` boot + `411` warmup) | 3,983 ms | **3.2× faster** cold start |
-| **Direct Chat** *(3× avg, 128 tok)* | **2,608 ms** (**49.1 tok/s**) | 3,086 ms (`41.5 tok/s`) | **+18.3% faster** decode |
-| **Strict JSON Schema** *(3× avg)* | **1,054 ms** (**3/3 valid**) | 1,102 ms (**3/3 valid**) | **48 ms faster** |
-| **KV-Cache Reuse** *(~1,822 tok prompt)* | R1 `4,236 ms` → R2 **`1,084 ms`** → R3 **`676 ms`** | R1 `4,004 ms` → R2 `1,112 ms` → R3 `956 ms` | **29% faster** warm cache |
-| **Post-Restart / Unload** *(~1,822 tok)* | Reboot `1,028 ms` + Req **`1,041 ms`** (`l3DiskHits=1`) | Reload + Req `5,328 ms` | **5.1× faster** request (**2.6×** incl. reboot) |
+| Scenario                                 |                          `cmod-inference` (`--release`) |                           Ollama `v0.40.16` | Result                                          |
+| ---------------------------------------- | ------------------------------------------------------: | ------------------------------------------: | ----------------------------------------------- |
+| **Boot + Warmup**                        |                **1,229 ms** (`818` boot + `411` warmup) |                                    3,983 ms | **3.2× faster** cold start                      |
+| **Direct Chat** _(3× avg, 128 tok)_      |                           **2,608 ms** (**49.1 tok/s**) |                     3,086 ms (`41.5 tok/s`) | **+18.3% faster** decode                        |
+| **Strict JSON Schema** _(3× avg)_        |                            **1,054 ms** (**3/3 valid**) |                    1,102 ms (**3/3 valid**) | **48 ms faster**                                |
+| **KV-Cache Reuse** _(~1,822 tok prompt)_ |     R1 `4,236 ms` → R2 **`1,084 ms`** → R3 **`676 ms`** | R1 `4,004 ms` → R2 `1,112 ms` → R3 `956 ms` | **29% faster** warm cache                       |
+| **Post-Restart / Unload** _(~1,822 tok)_ | Reboot `1,028 ms` + Req **`1,041 ms`** (`l3DiskHits=1`) |                     Reload + Req `5,328 ms` | **5.1× faster** request (**2.6×** incl. reboot) |
 
 ### `Qwen3-0.6B-Q4_K_M.gguf` (378 MB, Hybrid-Think)
 
-| Scenario | `cmod-inference` (`--release`) | Ollama `v0.40.16` | Result |
-|---|---:|---:|---|
-| **Warmup** | **428 ms** | 4,489 ms | **10.5× faster** |
-| **Chat Non-Thinking** *(3× avg)* | **420 ms** (`228.4 tok/s`, think leak **0/3**) | 427 ms (`224.9 tok/s`, think leak **3/3**) | `enable_thinking: false` honored |
-| **Strict JSON Schema** *(3× avg)* | **386 ms** (**3/3 valid JSON**) | 349 ms (**0/3 valid**, empty `content`) | **100% vs 0%** JSON reliability |
-| **Post-Restart / Unload** *(~1,831 tok)* | Reboot `309 ms` + Req **`171 ms`** (`l3DiskHits=1`) | Reload + Req `1,667 ms` | **9.7× faster** request |
+| Scenario                                 |                      `cmod-inference` (`--release`) |                          Ollama `v0.40.16` | Result                           |
+| ---------------------------------------- | --------------------------------------------------: | -----------------------------------------: | -------------------------------- |
+| **Warmup**                               |                                          **428 ms** |                                   4,489 ms | **10.5× faster**                 |
+| **Chat Non-Thinking** _(3× avg)_         |      **420 ms** (`228.4 tok/s`, think leak **0/3**) | 427 ms (`224.9 tok/s`, think leak **3/3**) | `enable_thinking: false` honored |
+| **Strict JSON Schema** _(3× avg)_        |                     **386 ms** (**3/3 valid JSON**) |    349 ms (**0/3 valid**, empty `content`) | **100% vs 0%** JSON reliability  |
+| **Post-Restart / Unload** _(~1,831 tok)_ | Reboot `309 ms` + Req **`171 ms`** (`l3DiskHits=1`) |                    Reload + Req `1,667 ms` | **9.7× faster** request          |
 
 ---
 
@@ -154,20 +156,22 @@ Measured head-to-head against **Ollama `v0.40.16`** using the **exact same GGUF 
 
 Every push to `main` automatically builds and publishes standalone release binaries on [GitHub Actions](https://github.com/agungtp22/cmod-inference/actions/workflows/ci.yml):
 
-| Platform | Architecture | Included Features | Artifact Name |
-|---|---|---|---|
-| **macOS** | Apple Silicon (`arm64` only) | `metal` + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-macos-arm64` |
-| **Linux CUDA (`.deb` + `.tar.gz`)** | `x86_64` (`amd64`, NVIDIA T4/L4/A100/H100/RTX) | `cuda` + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-linux-x86_64-cuda` |
-| **Linux ROCm (`.deb` + `.tar.gz`)** | `x86_64` (`amd64`, AMD Radeon RX 6000/7000 & Instinct) | `rocm` + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-linux-x86_64-rocm` |
-| **Linux Vulkan (`.deb` + `.tar.gz`)** | `x86_64` (`amd64`, Cross-Vendor AMD/Intel/NVIDIA) | `vulkan` + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-linux-x86_64-vulkan` |
-| **Linux CPU (`.deb` + `.tar.gz`)** | `x86_64` (`amd64`) | `native` (CPU) + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-linux-x86_64` |
-| **Windows** | `x86_64` | `native` (CPU) + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-windows-x86_64` |
+| Platform                              | Architecture                                           | Included Features                                                 | Artifact Name                        |
+| ------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------- | ------------------------------------ |
+| **macOS**                             | Apple Silicon (`arm64` only)                           | `metal` + `grammar` (`llguidance`) + `multimodal` (`mtmd`)        | `cmod-inference-macos-arm64`         |
+| **Linux CUDA (`.deb` + `.tar.gz`)**   | `x86_64` (`amd64`, NVIDIA T4/L4/A100/H100/RTX)         | `cuda` + `grammar` (`llguidance`) + `multimodal` (`mtmd`)         | `cmod-inference-linux-x86_64-cuda`   |
+| **Linux ROCm (`.deb` + `.tar.gz`)**   | `x86_64` (`amd64`, AMD Radeon RX 6000/7000 & Instinct) | `rocm` + `grammar` (`llguidance`) + `multimodal` (`mtmd`)         | `cmod-inference-linux-x86_64-rocm`   |
+| **Linux Vulkan (`.deb` + `.tar.gz`)** | `x86_64` (`amd64`, Cross-Vendor AMD/Intel/NVIDIA)      | `vulkan` + `grammar` (`llguidance`) + `multimodal` (`mtmd`)       | `cmod-inference-linux-x86_64-vulkan` |
+| **Linux CPU (`.deb` + `.tar.gz`)**    | `x86_64` (`amd64`)                                     | `native` (CPU) + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-linux-x86_64`        |
+| **Windows**                           | `x86_64`                                               | `native` (CPU) + `grammar` (`llguidance`) + `multimodal` (`mtmd`) | `cmod-inference-windows-x86_64`      |
 
 #### Download from GitHub Actions UI
+
 1. Open [Actions → CI](https://github.com/agungtp22/cmod-inference/actions/workflows/ci.yml) and click the latest green run on `main`.
 2. Scroll to **Artifacts** and download the zip for your OS.
 
-*(Or download via [GitHub CLI](https://cli.github.com/):)*
+_(Or download via [GitHub CLI](https://cli.github.com/):)_
+
 ```bash
 # macOS Apple Silicon (ARM64)
 gh run download -R agungtp22/cmod-inference -n cmod-inference-macos-arm64 -D /tmp/cmod-bin
@@ -182,6 +186,7 @@ gh run download -R agungtp22/cmod-inference -n cmod-inference-windows-x86_64 -D 
 #### Install the Downloaded Binary
 
 **macOS (Apple Silicon ARM64):**
+
 ```bash
 unzip cmod-inference-macos-arm64.zip -d /tmp/cmod-bin
 mkdir -p ~/.local/bin
@@ -197,6 +202,7 @@ cmod --version
 ```
 
 **Linux — Debian / Ubuntu (`.deb` installer, recommended):**
+
 ```bash
 unzip cmod-inference-linux-x86_64-deb.zip -d /tmp/cmod-deb
 sudo apt install -y /tmp/cmod-deb/cmod-inference_*_amd64.deb
@@ -204,6 +210,7 @@ cmod --version
 ```
 
 **Linux — Raw Binary (other distros):**
+
 ```bash
 unzip cmod-inference-linux-x86_64.zip -d /tmp/cmod-bin
 mkdir -p ~/.local/bin
@@ -216,6 +223,7 @@ cmod --version
 ```
 
 **Windows (PowerShell):**
+
 ```powershell
 Expand-Archive cmod-inference-windows-x86_64.zip -DestinationPath "$env:LOCALAPPDATA\cmod\bin" -Force
 Copy-Item "$env:LOCALAPPDATA\cmod\bin\cmod-inference.exe" "$env:LOCALAPPDATA\cmod\bin\cmod.exe" -Force
@@ -305,18 +313,18 @@ Once `cmod serve` is running, open:
 http://127.0.0.1:8790/
 ```
 
-*(or `http://<host>:<port>/` when bound with `--bind` / `--port`)*
+_(or `http://<host>:<port>/` when bound with `--bind` / `--port`)_
 
 ### Views & Capabilities
 
-| View | What It Does |
-|---|---|
-| **Chat** | ChatGPT / Claude / OpenWebUI-style streaming chat with collapsible left sidebar, persistent `localStorage` conversation history (`+ New Chat` / `⌘K`), System / Dark / Light theme toggle, safe pure-DOM Markdown + code-block copy rendering, collapsible **Thinking / Reasoning** accordion (`Think: Off / On`), and live `tok/s` + `TTFT` telemetry pill. |
-| **Multimodal Vision (`+ Image`)** | Attach, paste, or drag-and-drop images directly into the composer when the server is launched with `--mmproj <file.gguf>`. Automatically disabled with a tooltip when running a text-only model so images are never silently ignored. |
-| **Parameters Drawer (`⚙`)** | Slide-over panel for **System Prompt**, **Temperature** (`0.0–1.5`), **Max Tokens** (`128–4096`), **Priority Lane** (`interactive` vs `batch`), optional **API Key** (`Bearer` token when `--api-key` is enabled), and **Export Chat JSON**. |
-| **Live Monitor** | Real-time dashboard polling `/cmod/v1/status` — displays active backend, VRAM/RAM telemetry, scheduler lane utilization, and 3-Tier KV-Cache (`L1 VRAM` / `L2 RAM` / `L3 Disk`) hit counters. |
-| **Models & Pull** | Lists all locally downloaded `.gguf` files in `~/.cmod/models` (with copyable `cmod serve` commands) alongside the 30-model hardware-recommended catalog (`All` / `Recommended` / `Installed` filters) with one-click HTTP background download & progress tracking. |
-| **IDE & API Setup** | Ready-to-copy configuration snippets for **Zed**, **Claude Code**, **Continue / Cursor**, and OpenAI / Anthropic SDKs pre-filled with the active server URL and model ID. |
+| View                              | What It Does                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Chat**                          | ChatGPT / Claude / OpenWebUI-style streaming chat with collapsible left sidebar, persistent `localStorage` conversation history (`+ New Chat` / `⌘K`), System / Dark / Light theme toggle, safe pure-DOM Markdown + code-block copy rendering, collapsible **Thinking / Reasoning** accordion (`Think: Off / On`), and live `tok/s` + `TTFT` telemetry pill. |
+| **Multimodal Vision (`+ Image`)** | Attach, paste, or drag-and-drop images directly into the composer when the server is launched with `--mmproj <file.gguf>`. Automatically disabled with a tooltip when running a text-only model so images are never silently ignored.                                                                                                                        |
+| **Parameters Drawer (`⚙`)**       | Slide-over panel for **System Prompt**, **Temperature** (`0.0–1.5`), **Max Tokens** (`128–4096`), **Priority Lane** (`interactive` vs `batch`), optional **API Key** (`Bearer` token when `--api-key` is enabled), and **Export Chat JSON**.                                                                                                                 |
+| **Live Monitor**                  | Real-time dashboard polling `/cmod/v1/status` — displays active backend, VRAM/RAM telemetry, scheduler lane utilization, and 3-Tier KV-Cache (`L1 VRAM` / `L2 RAM` / `L3 Disk`) hit counters.                                                                                                                                                                |
+| **Models & Pull**                 | Lists all locally downloaded `.gguf` files in `~/.cmod/models` (with copyable `cmod serve` commands) alongside the 30-model hardware-recommended catalog (`All` / `Recommended` / `Installed` filters) with one-click HTTP background download & progress tracking.                                                                                          |
+| **IDE & API Setup**               | Ready-to-copy configuration snippets for **Zed**, **Claude Code**, **Continue / Cursor**, and OpenAI / Anthropic SDKs pre-filled with the active server URL and model ID.                                                                                                                                                                                    |
 
 > **Authentication:** If you start the server with `--api-key`, open the **Parameters Drawer (`⚙`)** and enter your key in the **API Key** field — it is stored locally in your browser and sent as `Authorization: Bearer <key>` to both chat and `/cmod/v1/*` control-plane endpoints.
 
@@ -417,21 +425,21 @@ cmod serve --backend mlx --model mlx-community/Qwen3-4B-Instruct-2507-4bit
 
 ## HTTP Endpoints
 
-| Plane | Endpoint | Description |
-|---|---|---|
-| **Web GUI** | `GET /` | Embedded `cmod Studio` Web UI (Chat, Live Monitor, Models & Pull, IDE Setup) |
-| **OpenAI** | `POST /v1/chat/completions` | Chat completions (streaming, JSON schema, tools, base64 images) |
-| **OpenAI** | `POST /v1/embeddings` | L2-normalized text embeddings (in-process GGUF or upstream/cluster) |
-| **OpenAI** | `GET /v1/models`, `GET /v1/models/{id}` | List / inspect active model and presets |
-| **Anthropic** | `POST /v1/messages` | Messages API (full SSE, thinking blocks, tool_use, prompt caching) |
-| **Anthropic** | `POST /v1/messages/count_tokens` | Token count estimator |
-| **Control** | `GET /healthz`, `GET /readyz` | Liveness and backend readiness probes |
-| **Monitoring** | `GET /metrics` | Prometheus text exposition metrics for Grafana & alerting |
-| **Telemetry** | `GET /cmod/v1/status` | Live backend, scheduler, 3-Tier KV-Cache, and hardware telemetry |
-| **Telemetry** | `GET /cmod/v1/hardware`, `GET /cmod/v1/presets` | GPU/RAM hardware report & built-in presets |
-| **Models** | `GET /cmod/v1/models/recommend` | 30 curated models scored for current hardware with capability tags |
-| **Models** | `GET /cmod/v1/models/local` | List downloaded local `.gguf` files |
-| **Models** | `POST /cmod/v1/models/pull`, `GET /cmod/v1/models/pull/{id}` | Start & monitor model downloads over HTTP |
+| Plane          | Endpoint                                                     | Description                                                                  |
+| -------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| **Web GUI**    | `GET /`                                                      | Embedded `cmod Studio` Web UI (Chat, Live Monitor, Models & Pull, IDE Setup) |
+| **OpenAI**     | `POST /v1/chat/completions`                                  | Chat completions (streaming, JSON schema, tools, base64 images)              |
+| **OpenAI**     | `POST /v1/embeddings`                                        | L2-normalized text embeddings (in-process GGUF or upstream/cluster)          |
+| **OpenAI**     | `GET /v1/models`, `GET /v1/models/{id}`                      | List / inspect active model and presets                                      |
+| **Anthropic**  | `POST /v1/messages`                                          | Messages API (full SSE, thinking blocks, tool_use, prompt caching)           |
+| **Anthropic**  | `POST /v1/messages/count_tokens`                             | Token count estimator                                                        |
+| **Control**    | `GET /healthz`, `GET /readyz`                                | Liveness and backend readiness probes                                        |
+| **Monitoring** | `GET /metrics`                                               | Prometheus text exposition metrics for Grafana & alerting                    |
+| **Telemetry**  | `GET /cmod/v1/status`                                        | Live backend, scheduler, 3-Tier KV-Cache, and hardware telemetry             |
+| **Telemetry**  | `GET /cmod/v1/hardware`, `GET /cmod/v1/presets`              | GPU/RAM hardware report & built-in presets                                   |
+| **Models**     | `GET /cmod/v1/models/recommend`                              | 30 curated models scored for current hardware with capability tags           |
+| **Models**     | `GET /cmod/v1/models/local`                                  | List downloaded local `.gguf` files                                          |
+| **Models**     | `POST /cmod/v1/models/pull`, `GET /cmod/v1/models/pull/{id}` | Start & monitor model downloads over HTTP                                    |
 
 ---
 
