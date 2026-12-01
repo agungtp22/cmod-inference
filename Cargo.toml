@@ -30,10 +30,13 @@ async-stream = "0.3"
 axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"
 bytes = "1"
+chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
 futures = "0.3"
 llama-cpp-2 = { version = "0.1.161", optional = true }
 llguidance = { version = "1.7.5", optional = true }
+ratatui = "0.29"
 toktrie = { version = "1.7.5", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

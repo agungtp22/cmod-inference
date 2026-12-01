@@ -10,6 +10,8 @@ pub mod presets;
 pub mod protocol;
 pub mod scanner;
 pub mod scheduler;
+pub mod telemetry;
+pub mod tui;
 pub mod ui;
 
 use std::sync::Arc;
@@ -26,6 +28,7 @@ use crate::config::{is_loopback_bind, InferenceConfig, ServerConfig};
 use crate::hardware::HardwareReport;
 use crate::models::DownloadManager;
 use crate::scheduler::PriorityScheduler;
+use crate::telemetry::TelemetryStore;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -35,6 +38,7 @@ pub struct AppState {
     pub hardware: Arc<HardwareReport>,
     pub kv_cache: Arc<TieredKvCache>,
     pub downloads: Arc<DownloadManager>,
+    pub telemetry: Arc<TelemetryStore>,
 }
 
 fn build_cors_layer(cfg: &ServerConfig) -> CorsLayer {

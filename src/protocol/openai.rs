@@ -484,6 +484,26 @@ pub async fn chat_completions(
         }
     };
     canonical.assigned_slot = Some(assigned_slot);
+    let record_proto_telemetry = !state.backend.reports_native_telemetry();
+    let proto_slot = assigned_slot as usize;
+    let proto_lane = match canonical.priority {
+        crate::ir::PriorityLane::Interactive => "interactive",
+        crate::ir::PriorityLane::Batch => "batch",
+    };
+    let proto_prefix = canonical.prefix_hash.clone();
+    let proto_req_id = canonical.request_id.clone();
+    let proto_model = canonical.model.clone();
+    let proto_started = std::time::Instant::now();
+    if record_proto_telemetry {
+        state.telemetry.mark_slot_reading(
+            proto_slot,
+            &proto_req_id,
+            &proto_model,
+            proto_lane,
+            0,
+            0,
+        );
+    }
 
     if canonical.stream {
         let model_name = canonical.model.clone();
@@ -491,6 +511,23 @@ pub async fn chat_completions(
         let stream = match state.backend.chat_stream(canonical).await {
             Ok(s) => s,
             Err(err) => {
+                if record_proto_telemetry {
+                    state.telemetry.record_request(crate::telemetry::make_request_record(
+                        proto_req_id,
+                        "error",
+                        proto_slot,
+                        proto_lane,
+                        proto_model,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0.0,
+                        proto_started.elapsed().as_millis() as u64,
+                        "error",
+                    ));
+                    state.telemetry.mark_slot_idle(proto_slot, 0, Some(&proto_prefix));
+                }
                 return openai_error(
                     StatusCode::BAD_GATEWAY,
                     "backend_error",
@@ -501,12 +538,17 @@ pub async fn chat_completions(
         };
 
         let created = unix_ts();
+        let telemetry = state.telemetry.clone();
         let sse_stream = async_stream::stream! {
             let _permit = permit;
             let mut stream = stream;
             let mut cur_id = req_id;
             let mut cur_model = model_name;
             let mut sent_role = false;
+            let mut proto_usage = crate::ir::UsageStats::default();
+            let mut first_tok_ms: Option<u64> = None;
+            let mut first_tok_at: Option<std::time::Instant> = None;
+            let mut delta_chunks: u64 = 0;
 
             while let Some(item) = stream.next().await {
                 match item {
@@ -530,6 +572,15 @@ pub async fn chat_completions(
                         }
                     }
                     Ok(CanonicalStreamEvent::ThinkingDelta(think)) => {
+                        if record_proto_telemetry {
+                            if first_tok_ms.is_none() {
+                                first_tok_ms = Some(proto_started.elapsed().as_millis() as u64);
+                                first_tok_at = Some(std::time::Instant::now());
+                            }
+                            delta_chunks += 1;
+                            let secs = first_tok_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.001).max(0.001);
+                            telemetry.update_slot_generating(proto_slot, delta_chunks, delta_chunks as f64 / secs, delta_chunks);
+                        }
                         let payload = json!({
                             "id": cur_id,
                             "object": "chat.completion.chunk",
@@ -544,6 +595,15 @@ pub async fn chat_completions(
                         yield Ok::<Event, Infallible>(Event::default().data(payload.to_string()));
                     }
                     Ok(CanonicalStreamEvent::TextDelta(text)) => {
+                        if record_proto_telemetry {
+                            if first_tok_ms.is_none() {
+                                first_tok_ms = Some(proto_started.elapsed().as_millis() as u64);
+                                first_tok_at = Some(std::time::Instant::now());
+                            }
+                            delta_chunks += 1;
+                            let secs = first_tok_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.001).max(0.001);
+                            telemetry.update_slot_generating(proto_slot, delta_chunks, delta_chunks as f64 / secs, delta_chunks);
+                        }
                         let payload = json!({
                             "id": cur_id,
                             "object": "chat.completion.chunk",
@@ -598,6 +658,7 @@ pub async fn chat_completions(
                         yield Ok::<Event, Infallible>(Event::default().data(payload.to_string()));
                     }
                     Ok(CanonicalStreamEvent::Usage(u)) => {
+                        proto_usage = u.clone();
                         let payload = json!({
                             "id": cur_id,
                             "object": "chat.completion.chunk",
@@ -616,6 +677,28 @@ pub async fn chat_completions(
                         yield Ok::<Event, Infallible>(Event::default().data(payload.to_string()));
                     }
                     Ok(CanonicalStreamEvent::Done { stop_reason }) => {
+                        if record_proto_telemetry {
+                            let dur = proto_started.elapsed().as_millis() as u64;
+                            let out_tok = proto_usage.output_tokens.max(delta_chunks);
+                            let prefill_ms = first_tok_ms.unwrap_or(dur);
+                            let dec_secs = first_tok_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(dur as f64 / 1000.0).max(0.001);
+                            let tps = if out_tok > 0 { out_tok as f64 / dec_secs } else { 0.0 };
+                            telemetry.record_request(crate::telemetry::make_request_record(
+                                cur_id.clone(),
+                                "done",
+                                proto_slot,
+                                proto_lane,
+                                cur_model.clone(),
+                                proto_usage.input_tokens,
+                                proto_usage.cached_input_tokens,
+                                out_tok,
+                                prefill_ms,
+                                tps,
+                                dur,
+                                stop_reason.as_openai_str(),
+                            ));
+                            telemetry.mark_slot_idle(proto_slot, proto_usage.input_tokens + out_tok, Some(&proto_prefix));
+                        }
                         let payload = json!({
                             "id": cur_id,
                             "object": "chat.completion.chunk",
@@ -631,6 +714,23 @@ pub async fn chat_completions(
                         yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
                     }
                     Err(err) => {
+                        if record_proto_telemetry {
+                            telemetry.record_request(crate::telemetry::make_request_record(
+                                cur_id.clone(),
+                                "error",
+                                proto_slot,
+                                proto_lane,
+                                cur_model.clone(),
+                                proto_usage.input_tokens,
+                                proto_usage.cached_input_tokens,
+                                delta_chunks,
+                                first_tok_ms.unwrap_or(0),
+                                0.0,
+                                proto_started.elapsed().as_millis() as u64,
+                                "error",
+                            ));
+                            telemetry.mark_slot_idle(proto_slot, 0, Some(&proto_prefix));
+                        }
                         let payload = json!({ "error": { "message": err.to_string(), "type": "stream_error" } });
                         yield Ok::<Event, Infallible>(Event::default().data(payload.to_string()));
                         yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
@@ -645,13 +745,39 @@ pub async fn chat_completions(
             .into_response()
     } else {
         let _permit = permit;
-        let started_at = std::time::Instant::now();
+        let started_at = proto_started;
         let thinking_enabled = !canonical.sampling.non_thinking;
         let assigned_slot = canonical.assigned_slot;
         let prefix_hash = canonical.prefix_hash.clone();
         match state.backend.chat_complete(canonical).await {
             Ok(resp) => {
                 let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                if record_proto_telemetry {
+                    let tps = if elapsed_ms > 0 {
+                        (resp.usage.output_tokens as f64) / (elapsed_ms as f64 / 1000.0)
+                    } else {
+                        0.0
+                    };
+                    state.telemetry.record_request(crate::telemetry::make_request_record(
+                        resp.id.clone(),
+                        "done",
+                        proto_slot,
+                        proto_lane,
+                        resp.model.clone(),
+                        resp.usage.input_tokens,
+                        resp.usage.cached_input_tokens,
+                        resp.usage.output_tokens,
+                        0,
+                        tps,
+                        elapsed_ms,
+                        resp.stop_reason.as_openai_str(),
+                    ));
+                    state.telemetry.mark_slot_idle(
+                        proto_slot,
+                        resp.usage.input_tokens + resp.usage.output_tokens,
+                        Some(&prefix_hash),
+                    );
+                }
                 let mut msg = serde_json::Map::new();
                 msg.insert("role".to_string(), json!("assistant"));
                 if resp.text.is_empty() && !resp.tool_calls.is_empty() {
@@ -718,12 +844,31 @@ pub async fn chat_completions(
 
                 Json(body).into_response()
             }
-            Err(err) => openai_error(
-                StatusCode::BAD_GATEWAY,
-                "backend_error",
-                "upstream_error",
-                err.to_string(),
-            ),
+            Err(err) => {
+                if record_proto_telemetry {
+                    state.telemetry.record_request(crate::telemetry::make_request_record(
+                        proto_req_id,
+                        "error",
+                        proto_slot,
+                        proto_lane,
+                        proto_model,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0.0,
+                        started_at.elapsed().as_millis() as u64,
+                        "error",
+                    ));
+                    state.telemetry.mark_slot_idle(proto_slot, 0, Some(&prefix_hash));
+                }
+                openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "backend_error",
+                    "upstream_error",
+                    err.to_string(),
+                )
+            }
         }
     }
 }

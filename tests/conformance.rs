@@ -242,6 +242,11 @@ async fn spawn_test_stack(
     let scheduler = PriorityScheduler::new(&cfg.scheduler, cfg.backend.parallel_slots);
     let hardware = Arc::new(detect_hardware());
     let kv_cache = TieredKvCache::new(512, 2048, None);
+    let telemetry = cmod_inference::telemetry::TelemetryStore::new(
+        &hardware,
+        cfg.backend.parallel_slots,
+        cfg.backend.max_model_len,
+    );
     let state = AppState {
         config: Arc::new(cfg),
         backend,
@@ -249,6 +254,7 @@ async fn spawn_test_stack(
         hardware,
         kv_cache,
         downloads: DownloadManager::new(),
+        telemetry,
     };
 
     let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

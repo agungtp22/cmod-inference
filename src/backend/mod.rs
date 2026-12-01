@@ -37,6 +37,12 @@ pub trait InferenceBackend: Send + Sync {
 
     fn default_model(&self) -> &str;
 
+    /// Returns true if the backend itself records fine-grained prefill/decode/request
+    /// telemetry directly into `TelemetryStore` (avoiding duplicate protocol-layer logs).
+    fn reports_native_telemetry(&self) -> bool {
+        false
+    }
+
     fn chat_complete(
         &self,
         req: CanonicalRequest,

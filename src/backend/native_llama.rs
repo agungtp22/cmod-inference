@@ -30,8 +30,9 @@ mod imp {
     use crate::config::BackendConfig;
     use crate::ir::{
         CanonicalRequest, CanonicalResponse, CanonicalStreamEvent, CanonicalToolCall, ContentPart,
-        ResponseFormat, Role, StopReason, ToolChoice, ToolDefinition, UsageStats,
+        PriorityLane, ResponseFormat, Role, StopReason, ToolChoice, ToolDefinition, UsageStats,
     };
+    use crate::telemetry::{make_request_record, TelemetryStore};
 
     struct GenerationJob {
         req: CanonicalRequest,
@@ -51,6 +52,7 @@ mod imp {
         kv_cache_quant: KvCacheType,
         n_threads: i32,
         kv_cache: Arc<TieredKvCache>,
+        telemetry: Arc<TelemetryStore>,
         #[cfg(feature = "grammar")]
         tok_env: toktrie::TokEnv,
         #[cfg(feature = "multimodal")]
@@ -117,7 +119,11 @@ mod imp {
     }
 
     impl NativeLlamaBackend {
-        pub fn load(cfg: &BackendConfig, kv_cache: Arc<TieredKvCache>) -> Result<Self> {
+        pub fn load(
+            cfg: &BackendConfig,
+            kv_cache: Arc<TieredKvCache>,
+            telemetry: Arc<TelemetryStore>,
+        ) -> Result<Self> {
             let path = Path::new(cfg.model_path.trim());
             if !path.exists() {
                 return Err(anyhow!(
@@ -258,6 +264,7 @@ mod imp {
                 kv_cache_quant: parse_kv_cache_type(&cfg.kv_cache_quant),
                 n_threads,
                 kv_cache,
+                telemetry,
                 #[cfg(feature = "grammar")]
                 tok_env,
                 #[cfg(feature = "multimodal")]
@@ -446,8 +453,16 @@ mod imp {
 
         while let Ok(job) = rx.recv() {
             let err_tx = job.tx.clone();
+            let req_id_for_err = job.req.request_id.clone();
+            let req_model_for_err = job.req.model.clone();
+            let req_lane_for_err = match job.req.priority {
+                PriorityLane::Interactive => "interactive",
+                PriorityLane::Batch => "batch",
+            };
+            let job_started = std::time::Instant::now();
             let res = if let Some(ref mut mtp) = mtp_ctx {
                 execute_on_context(
+                    slot_idx,
                     &inner,
                     TargetSlot::Mtp(mtp),
                     None,
@@ -461,6 +476,7 @@ mod imp {
                 )
             } else {
                 execute_on_context(
+                    slot_idx,
                     &inner,
                     TargetSlot::Plain(plain_ctx.as_mut().unwrap()),
                     ext_draft_ctx.as_mut(),
@@ -476,6 +492,21 @@ mod imp {
             if let Err(err) = res {
                 l1_valid = false;
                 l1_tenant.clear();
+                inner.telemetry.record_request(make_request_record(
+                    req_id_for_err,
+                    "error",
+                    slot_idx,
+                    req_lane_for_err,
+                    req_model_for_err,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    job_started.elapsed().as_millis() as u64,
+                    "error",
+                ));
+                inner.telemetry.mark_slot_idle(slot_idx, 0, None);
                 let _ = err_tx.send(Err(err));
             }
         }
@@ -948,6 +979,7 @@ mod imp {
     }
 
     fn execute_on_context(
+        slot_idx: usize,
         inner: &NativeEngineInner,
         mut slot: TargetSlot<'_, '_>,
         mut draft_ctx_opt: Option<&mut LlamaContext<'_>>,
@@ -1050,6 +1082,10 @@ mod imp {
         }
 
         let input_count = prompt_tokens.len() as u64;
+        let lane_str = match req.priority {
+            PriorityLane::Interactive => "interactive",
+            PriorityLane::Batch => "batch",
+        };
         if prompt_tokens.len() + 1 >= max_ctx_usize {
             return Err(anyhow!(
                 "context_length_exceeded: jumlah token aktual ({}) melampaui batas context server ({}). Mulai thread baru atau naikkan --ctx.",
@@ -1059,6 +1095,15 @@ mod imp {
         }
         let available_out = max_ctx_usize.saturating_sub(prompt_tokens.len() + 1).max(1);
         let max_new = (req.sampling.max_tokens.unwrap_or(1024) as usize).min(available_out);
+
+        inner.telemetry.mark_slot_reading(
+            slot_idx,
+            &req.request_id,
+            &req.model,
+            lane_str,
+            input_count,
+            0,
+        );
 
         let _ = tx.send(Ok(CanonicalStreamEvent::Start {
             id: req.request_id.clone(),
@@ -1280,6 +1325,17 @@ mod imp {
                 None
             };
             let mut prefill_start = cached_prefix_tokens;
+            if cached_prefix_tokens > 0 {
+                inner.telemetry.mark_slot_reading(
+                    slot_idx,
+                    &req.request_id,
+                    &req.model,
+                    lane_str,
+                    input_count,
+                    cached_prefix_tokens as u64,
+                );
+            }
+            let prefill_loop_started = std::time::Instant::now();
             let mut retried_clean = false;
             loop {
                 let mut prefill_ok = true;
@@ -1320,6 +1376,13 @@ mod imp {
                             }
                             return Err(err).context("gagal prefill prompt");
                         }
+                        let uncached_done = chunk_end.saturating_sub(prefill_start) as u64;
+                        let elapsed_s = prefill_loop_started.elapsed().as_secs_f64().max(0.001);
+                        inner.telemetry.update_slot_prefill(
+                            slot_idx,
+                            chunk_end as u64,
+                            uncached_done as f64 / elapsed_s,
+                        );
                         if let TargetSlot::Mtp(ref mut mtp) = slot {
                             if !mtp_begun {
                                 let _ = mtp.begin(&prompt_tokens[..chunk_end]);
@@ -1445,6 +1508,22 @@ mod imp {
             utf8_buf.extend_from_slice(&piece);
             *output_count += 1;
 
+            let live_decode = if *output_count > 1 {
+                let secs = decode_started_after_first
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.001)
+                    .max(0.001);
+                (*output_count - 1) as f64 / secs
+            } else {
+                1000.0 / (prefill_ms_first_tok.unwrap_or(1).max(1) as f64)
+            };
+            inner.telemetry.update_slot_generating(
+                slot_idx,
+                *output_count,
+                live_decode,
+                input_count + *output_count,
+            );
+
             let valid_len = match std::str::from_utf8(utf8_buf) {
                 Ok(_) => utf8_buf.len(),
                 Err(e) => e.valid_up_to(),
@@ -1467,6 +1546,28 @@ mod imp {
                 if !is_forced_tool {
                     for ev in parser.push(&text) {
                         if tx.send(Ok(ev)).is_err() {
+                            let prefill_ms = prefill_ms_first_tok
+                                .unwrap_or_else(|| req_started.elapsed().as_millis())
+                                as u64;
+                            inner.telemetry.record_request(make_request_record(
+                                req.request_id.clone(),
+                                "cancelled",
+                                slot_idx,
+                                lane_str,
+                                req.model.clone(),
+                                input_count,
+                                cached_prefix_tokens as u64,
+                                *output_count,
+                                prefill_ms,
+                                live_decode,
+                                req_started.elapsed().as_millis() as u64,
+                                "cancelled",
+                            ));
+                            inner.telemetry.mark_slot_idle(
+                                slot_idx,
+                                input_count + *output_count,
+                                Some(&req.prefix_hash),
+                            );
                             return None;
                         }
                     }
@@ -1826,7 +1927,7 @@ mod imp {
             "off".to_string()
         };
         info!(
-            slot = req.assigned_slot.unwrap_or(0),
+            slot = slot_idx,
             model = %inner.model_id,
             in_tok = input_count,
             cached_tok = cached_prefix_tokens,
@@ -1835,6 +1936,31 @@ mod imp {
             decode_tps = format!("{decode_tps:.1}"),
             spec_acc = %spec_acc_pct,
             "Request selesai"
+        );
+
+        let duration_ms = req_started.elapsed().as_millis() as u64;
+        inner.telemetry.record_request(make_request_record(
+            req.request_id.clone(),
+            "done",
+            slot_idx,
+            lane_str,
+            req.model.clone(),
+            input_count,
+            cached_prefix_tokens as u64,
+            output_count,
+            prefill_ms as u64,
+            decode_tps,
+            duration_ms,
+            stop_reason.as_openai_str(),
+        ));
+        inner.telemetry.mark_slot_idle(
+            slot_idx,
+            if *l1_valid {
+                l1_tokens.len() as u64
+            } else {
+                input_count + output_count
+            },
+            Some(&req.prefix_hash),
         );
 
         let _ = tx.send(Ok(CanonicalStreamEvent::Usage(UsageStats {
@@ -1893,6 +2019,10 @@ mod imp {
 
         fn default_model(&self) -> &str {
             &self.inner.model_id
+        }
+
+        fn reports_native_telemetry(&self) -> bool {
+            true
         }
 
         fn chat_complete(

@@ -460,6 +460,33 @@
       margin: 0; padding: 12px; border-radius: 10px; background: var(--code-bg);
       border: 1px solid var(--border); overflow-x: auto; font-size: 12px; line-height: 1.5;
     }
+    .state-banner {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .state-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .state-pills { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .state-pill { color: var(--muted); padding: 2px 6px; border-radius: 6px; }
+    .state-pill.active { font-weight: 700; color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+    .state-pill.active.reading { color: var(--brand); background: color-mix(in srgb, var(--brand) 16%, transparent); }
+    .state-pill.active.queued { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+    .state-pill.active.error { color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
+    .progress-track { width: 100%; height: 10px; border-radius: 6px; background: var(--code-bg); overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; width: 0%; background: var(--ok); transition: width 0.25s ease; }
+    .progress-fill.reading { background: var(--brand); }
+    .sparkline { display: flex; align-items: flex-end; gap: 2px; height: 22px; margin-top: 4px; }
+    .spark-bar { flex: 1; min-width: 2px; background: var(--ok); border-radius: 2px 2px 0 0; opacity: 0.85; }
+    .monitor-split { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(380px, 1.85fr); gap: 14px; }
+    @media (max-width: 860px) { .monitor-split { grid-template-columns: 1fr; } }
+    .meter-item { display: flex; flex-direction: column; gap: 5px; }
+    .meter-head { display: flex; justify-content: space-between; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .meter-head strong { color: var(--ok); }
+    .meter-track { width: 100%; height: 8px; border-radius: 5px; background: var(--code-bg); overflow: hidden; border: 1px solid var(--border); }
+    .meter-fill { height: 100%; background: var(--ok); transition: width 0.25s ease; }
+    .meter-fill.brand { background: var(--brand); }
+    .meter-fill.warn { background: var(--warn); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
@@ -576,11 +603,62 @@
     <section id="tab-monitor" class="view">
       <div class="scroll-view">
         <div class="container">
-          <div class="grid-4" id="monitor-cards"></div>
-          <div class="card">
-            <div class="k">Live Engine Telemetry (/cmod/v1/status)</div>
-            <pre id="engine-detail" class="snippet">Loading...</pre>
+          <div class="state-banner">
+            <div class="state-row">
+              <div class="state-pills" id="monitor-state-pills">
+                <strong style="color:var(--ok)">Model state</strong>
+                <span class="state-pill active" data-state="idle">Idle</span>
+                <span class="state-pill" data-state="reading">Reading</span>
+                <span class="state-pill" data-state="generating">Generating</span>
+                <span class="state-pill" data-state="queued">Queued</span>
+                <span class="state-pill" data-state="error">Error</span>
+              </div>
+              <div class="mono" style="font-size:12px;color:var(--muted)" id="monitor-state-meta">Waiting...</div>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="monitor-state-bar"></div>
+            </div>
           </div>
+
+          <div class="grid-4" id="monitor-cards"></div>
+
+          <div class="monitor-split">
+            <div class="card" style="gap:14px">
+              <div class="k">Memory & Context Fill</div>
+              <div id="monitor-meters" style="display:flex;flex-direction:column;gap:12px"></div>
+              <div class="k" style="margin-top:4px">VRAM Slots</div>
+              <div id="monitor-slots" class="mono" style="font-size:12px;display:flex;flex-direction:column;gap:6px"></div>
+            </div>
+            <div class="card">
+              <div class="toolbar">
+                <div class="k">Recent Requests</div>
+                <span class="mono" style="font-size:11.5px;color:var(--muted)" id="monitor-req-summary"></span>
+              </div>
+              <div style="overflow-x:auto">
+                <table class="mono" style="font-size:12px">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Status</th>
+                      <th class="num">Prompt</th>
+                      <th class="num">Reused</th>
+                      <th class="num">Output</th>
+                      <th class="num">Tok/s</th>
+                      <th class="num">Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody id="monitor-requests-body">
+                    <tr><td colspan="7" style="color:var(--muted)">Belum ada request.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <details class="card">
+            <summary class="k" style="cursor:pointer">Raw Telemetry JSON (/cmod/v1/status)</summary>
+            <pre id="engine-detail" class="snippet" style="margin-top:10px">Loading...</pre>
+          </details>
         </div>
       </div>
     </section>
@@ -1369,6 +1447,9 @@ async function pollStatus() {
     const kv = s.kvCache || {};
     const sc = s.scheduler || {};
     const hw = s.hardware || {};
+    const tm = s.telemetry || null;
+    const sys = tm?.system || {};
+    const hist = tm?.history || {};
     const hits = (kv.l1VramHits || 0) + (kv.l2RamHits || 0) + (kv.l3DiskHits || 0);
     const totalLookups = hits + (kv.misses || 0);
     const hitPct = totalLookups > 0 ? Math.round((hits / totalLookups) * 100) : 0;
@@ -1377,23 +1458,160 @@ async function pollStatus() {
     $('sb-vram').textContent = Math.round((hw.usableVramMb || 0) / 1024) + ' GB VRAM';
     $('sb-kv-pill').textContent = totalLookups > 0 ? hitPct + '% KV' : '';
 
+    // 1. Model state strip & progress bar
+    const modelState = tm?.modelState || 'idle';
+    document.querySelectorAll('#monitor-state-pills .state-pill').forEach((el) => {
+      const stKey = el.dataset.state;
+      el.className = 'state-pill' + (stKey === modelState ? ' active ' + stKey : '');
+    });
+    const stateBar = $('monitor-state-bar');
+    const stateMeta = $('monitor-state-meta');
+    if (modelState === 'reading' && tm) {
+      const total = Math.max(1, tm.activePromptTotal || 1);
+      const proc = Math.min(total, tm.activePromptProcessed || 0);
+      const pct = Math.round((proc / total) * 100);
+      stateBar.className = 'progress-fill reading';
+      stateBar.style.width = pct + '%';
+      stateMeta.textContent = `${proc.toLocaleString()} / ${total.toLocaleString()} tokens · ${pct}%`;
+    } else if (modelState === 'generating' && tm) {
+      const total = Math.max(1, tm.contextTotal || s.maxModelLen || 1);
+      const used = Math.min(total, (tm.activePromptTotal || 0) + (tm.activeOutputTokens || 0));
+      const pct = Math.max(5, Math.round((used / total) * 100));
+      stateBar.className = 'progress-fill';
+      stateBar.style.width = pct + '%';
+      stateMeta.textContent = `${(tm.activeOutputTokens || 0).toLocaleString()} out tokens · ${(tm.activeSpeedTps || 0).toFixed(1)} tok/s`;
+    } else {
+      stateBar.className = 'progress-fill';
+      stateBar.style.width = '0%';
+      const up = tm ? `${Math.floor(tm.uptimeSecs / 60)}m ${tm.uptimeSecs % 60}s` : '--';
+      stateMeta.textContent = `${state.activeModel} · uptime ${up} · ${sc.totalCompleted || 0} reqs done`;
+    }
+
+    // 2. 2x4 Strata-style metric cards with sparklines
+    const vramUsedGb = ((sys.vramUsedMb || sys.processRssMb || 0) / 1024).toFixed(1);
+    const vramTotGb = Math.max(1, Math.round((sys.vramTotalMb || hw.usableVramMb || 1024) / 1024));
+    const rssGb = ((sys.processRssMb || 0) / 1024).toFixed(1);
+    const activeSlots = (sc.interactiveActive || 0) + (sc.batchActive || 0);
+    const totalSlots = tm?.slots?.length || sc.interactiveSlots || 1;
+    const gpuNameShort = (sys.gpuName || hw.recommendedBackend || '').replace('Apple Silicon GPU (', '').replace(')', '');
+
     const cards = [
-      ['Active Model', state.activeModel, `${s.backend?.kind || ''} · ctx ${s.maxModelLen} · kv ${s.kvCacheQuant}`],
-      ['Scheduler', `${sc.interactiveActive || 0}/${sc.interactiveSlots || 0} active`, `batch ${sc.batchActive || 0}/${sc.batchSlots || 0} · done ${sc.totalCompleted || 0}`],
-      ['3-Tier KV-Cache', `${hitPct}% hit rate`, `L1 ${kv.l1VramHits || 0} · L2 ${kv.l2RamHits || 0} (${Math.round((kv.l2RamUsedBytes || 0)/1048576)}MB) · L3 ${kv.l3DiskHits || 0}`],
-      ['Hardware VRAM', `${hw.usableVramMb || 0} MB`, `recommended: ${hw.recommendedBackend || ''}`],
+      ['Speed', `${(tm?.activeSpeedTps || 0).toFixed(1)} tok/s`, tm?.speedPhase || 'idle', hist.speedTps || [], null],
+      ['GPU load', sys.gpuLoadPct != null ? `${Math.round(sys.gpuLoadPct)} %` : '-- %', gpuNameShort || s.backend?.kind || '', hist.gpuLoadPct || [], 100],
+      ['VRAM', `${vramUsedGb} / ${vramTotGb} GB`, `RSS ${rssGb} GB · ${hits} KV hits`, hist.vramUsedMb || [], sys.vramTotalMb || hw.usableVramMb || null],
+      ['GPU temp', sys.gpuTempC != null ? `${Math.round(sys.gpuTempC)} °C` : '-- °C', `kv_quant: ${s.kvCacheQuant || '-'}`, [], null],
+      ['Power', sys.gpuPowerW != null ? `${Math.round(sys.gpuPowerW)} W` : '-- W', `slots ${activeSlots}/${totalSlots} · done ${sc.totalCompleted || 0}`, [], null],
+      ['PCIe', sys.unifiedMemory ? 'not used' : 'discrete', sys.unifiedMemory ? 'memory is shared' : (s.backend?.kind || ''), [], null],
+      ['CPU', `${Math.round(sys.cpuLoadPct || 0)} %`, `${sys.cpuCores || hw.cpuCores || 1} cores`, hist.cpuLoadPct || [], 100],
+      ['Disk read', `${(sys.diskReadMbps || 0).toFixed(1)} MB/s`, `write ${(sys.diskWriteMbps || 0).toFixed(1)} MB/s`, hist.diskReadMbps || [], null],
     ];
     const grid = $('monitor-cards');
     grid.replaceChildren();
-    for (const [k, v, sub] of cards) {
+    for (const [k, v, sub, sparkData, sparkMax] of cards) {
       const c = document.createElement('div');
       c.className = 'card';
       const ek = document.createElement('div'); ek.className = 'k'; ek.textContent = k;
-      const ev = document.createElement('div'); ev.className = 'v'; ev.textContent = v;
+      const ev = document.createElement('div'); ev.className = 'v mono'; ev.textContent = v;
       const es = document.createElement('div'); es.className = 'sub'; es.textContent = sub;
       c.append(ek, ev, es);
-      grid.append(c);
+      if (sparkData && sparkData.length) {
+        const sp = document.createElement('div');
+        sp.className = 'sparkline';
+        const maxV = sparkMax || Math.max(1, ...sparkData);
+        for (const pt of sparkData.slice(-28)) {
+          const b = document.createElement('div');
+          b.className = 'spark-bar';
+          const h = Math.max(8, Math.min(100, Math.round((pt / maxV) * 100)));
+          b.style.height = h + '%';
+          sp.appendChild(b);
+        }
+        c.appendChild(sp);
+      }
+      grid.appendChild(c);
     }
+
+    // 3. Meters (Context fill, KV-Cache L1/L2, System RAM)
+    const metersEl = $('monitor-meters');
+    metersEl.replaceChildren();
+    const ctxUsed = tm?.contextUsed || 0;
+    const ctxTot = Math.max(1, s.maxModelLen || 1);
+    const ctxPct = Math.min(100, Math.round((ctxUsed / ctxTot) * 100));
+    const l2Mb = (kv.l2RamUsedBytes || 0) / 1048576;
+    const l2Pct = Math.min(100, Math.round((l2Mb / Math.max(1, kv.l2RamBudgetMb || 1)) * 100));
+    const ramUsedGb = (sys.ramUsedMb || 0) / 1024;
+    const ramTotGb = Math.max(1, (sys.ramTotalMb || hw.totalMemoryMb || 1024) / 1024);
+    const ramPct = Math.min(100, Math.round((ramUsedGb / ramTotGb) * 100));
+
+    const meters = [
+      ['Context fill', `${(ctxUsed/1000).toFixed(1)}K / ${(ctxTot/1000).toFixed(0)}K (${ctxPct}%)`, ctxPct, ''],
+      ['KV-Cache L1/L2', `${hitPct}% hit · L1:${kv.l1VramHits || 0} L2:${Math.round(l2Mb)}MB`, l2Pct, 'brand'],
+      ['System RAM', `${ramUsedGb.toFixed(1)} / ${ramTotGb.toFixed(0)} GB (${ramPct}%)`, ramPct, ramPct > 88 ? 'warn' : ''],
+    ];
+    for (const [lbl, meta, pct, cls] of meters) {
+      const m = document.createElement('div');
+      m.className = 'meter-item';
+      const hd = document.createElement('div');
+      hd.className = 'meter-head';
+      const s1 = document.createElement('strong'); s1.textContent = lbl;
+      const s2 = document.createElement('span'); s2.style.color = 'var(--muted)'; s2.textContent = meta;
+      hd.append(s1, s2);
+      const tr = document.createElement('div'); tr.className = 'meter-track';
+      const fl = document.createElement('div'); fl.className = 'meter-fill ' + cls; fl.style.width = pct + '%';
+      tr.appendChild(fl);
+      m.append(hd, tr);
+      metersEl.appendChild(m);
+    }
+
+    // 4. VRAM Slots
+    const slotsEl = $('monitor-slots');
+    slotsEl.replaceChildren();
+    for (const sl of (tm?.slots || [])) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;justify-content:space-between;gap:8px;padding:4px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--border)';
+      const left = document.createElement('span');
+      left.textContent = `Slot #${sl.slot} · ${sl.state}`;
+      left.style.color = sl.state === 'generating' ? 'var(--ok)' : sl.state === 'reading' ? 'var(--brand)' : 'var(--muted)';
+      const right = document.createElement('span');
+      right.style.color = 'var(--muted)';
+      right.textContent = `ctx ${(sl.contextUsed || 0).toLocaleString()}` + (sl.liveTps > 0 ? ` · ${sl.liveTps.toFixed(1)} tok/s` : '');
+      row.append(left, right);
+      slotsEl.appendChild(row);
+    }
+
+    // 5. Recent requests table
+    const reqs = tm?.recentRequests || [];
+    $('monitor-req-summary').textContent = `${reqs.length} logged · ${sc.totalCompleted || 0} total`;
+    const tbody = $('monitor-requests-body');
+    tbody.replaceChildren();
+    if (!reqs.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7; td.style.color = 'var(--muted)'; td.textContent = 'Belum ada request yang selesai.';
+      tr.appendChild(td); tbody.appendChild(tr);
+    } else {
+      for (const r of reqs.slice(0, 15)) {
+        const tr = document.createElement('tr');
+        const stColor = r.status === 'done' ? 'var(--ok)' : r.status === 'error' ? 'var(--danger)' : 'var(--warn)';
+        const cells = [
+          [r.timeLabel || '--', ''],
+          [r.status === 'done' ? 'Done' : r.status, '', stColor],
+          [(r.promptTokens || 0).toLocaleString(), 'num'],
+          [(r.reusedTokens || 0).toLocaleString(), 'num', r.reusedTokens > 0 ? 'var(--ok)' : 'var(--muted)'],
+          [(r.outputTokens || 0).toLocaleString(), 'num'],
+          [r.decodeTps > 0 ? r.decodeTps.toFixed(1) : '--', 'num'],
+          [((r.durationMs || 0) / 1000).toFixed(1) + ' s', 'num', 'var(--muted)'],
+        ];
+        for (const [txt, cls, col] of cells) {
+          const td = document.createElement('td');
+          if (cls) td.className = cls;
+          if (col) td.style.color = col;
+          td.textContent = txt;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+
     $('engine-detail').textContent = JSON.stringify(s, null, 2);
   } catch (_) {
     $('status-dot').className = 'dot offline';
@@ -1568,8 +1786,14 @@ claude`;
 }
 
 loadThreads();
+if (location.hash === '#monitor') switchTab('monitor');
+else if (location.hash === '#models') switchTab('models');
+else if (location.hash === '#setup') switchTab('setup');
 pollStatus();
-setInterval(pollStatus, 2500);
+setInterval(() => {
+  const isMonitor = $('tab-monitor').classList.contains('active');
+  if (isMonitor || (Date.now() % 2000 < 1000)) pollStatus();
+}, 1000);
 </script>
 </body>
 </html>

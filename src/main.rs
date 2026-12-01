@@ -18,6 +18,7 @@ use cmod_inference::models::{list_local_models, pull_model_cli, recommend_for_ha
 use cmod_inference::presets::builtin_presets;
 use cmod_inference::scanner::{scan_gguf_model, ScanSeverity, ScanVerdict};
 use cmod_inference::scheduler::PriorityScheduler;
+use cmod_inference::telemetry::TelemetryStore;
 use cmod_inference::{build_router, AppState};
 
 #[derive(Parser)]
@@ -251,6 +252,19 @@ TIPS:
         #[arg(long)]
         json: bool,
     },
+    /// Buka live terminal TUI monitor bergaya Strata (speed, GPU load, VRAM, KV-Cache, recent requests)
+    #[command(visible_aliases = ["monitor", "tui"])]
+    Top {
+        /// URL server cmod-inference (default: http://127.0.0.1:8790)
+        #[arg(long, default_value = "http://127.0.0.1:8790")]
+        url: String,
+        /// API key server jika autentikasi diaktifkan
+        #[arg(long, env = "CMOD_INFERENCE_API_KEY")]
+        api_key: Option<String>,
+        /// Interval polling refresh dalam milidetik (default: 500ms)
+        #[arg(long, default_value_t = 500)]
+        interval_ms: u64,
+    },
     /// Hentikan proses server `cmod serve` yang sedang berjalan di mesin ini
     Stop {
         /// Hentikan hanya PID tertentu (opsional; default hentikan semua proses `cmod serve`)
@@ -261,13 +275,15 @@ TIPS:
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+
+    if !matches!(cli.command, Commands::Top { .. }) {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .init();
+    }
 
     match cli.command {
         Commands::Hardware => {
@@ -450,6 +466,13 @@ async fn main() -> Result<()> {
         }
         Commands::Ps { url, json } => {
             run_ps(&url, json).await?;
+        }
+        Commands::Top {
+            url,
+            api_key,
+            interval_ms,
+        } => {
+            cmod_inference::tui::run_tui(url, api_key, interval_ms).await?;
         }
         Commands::Stop { pid } => {
             run_stop(pid)?;
@@ -738,6 +761,12 @@ async fn main() -> Result<()> {
                 cfg.backend.kv_cache_disk_mb,
                 kv_dir,
             );
+            let telemetry = TelemetryStore::new(
+                &hw,
+                cfg.backend.parallel_slots,
+                cfg.backend.max_model_len,
+            );
+            telemetry.spawn_sampler(hw.clone());
 
             let (_managed, backend): (Option<ManagedLlamaServer>, Arc<dyn InferenceBackend>) =
                 if matches!(cfg.backend.kind, BackendKind::Native) {
@@ -747,6 +776,7 @@ async fn main() -> Result<()> {
                             cmod_inference::backend::native_llama::NativeLlamaBackend::load(
                                 &cfg.backend,
                                 kv_cache.clone(),
+                                telemetry.clone(),
                             )?;
                         (None, Arc::new(native))
                     }
@@ -786,6 +816,7 @@ async fn main() -> Result<()> {
                 hardware: hw,
                 kv_cache,
                 downloads: DownloadManager::new(),
+                telemetry,
             };
 
             let listener = tokio::net::TcpListener::bind(addr).await?;

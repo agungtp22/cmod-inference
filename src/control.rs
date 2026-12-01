@@ -60,6 +60,8 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Respon
     let backend = state.backend.health().await;
     let scheduler = state.scheduler.status();
     let kv_cache = state.kv_cache.stats();
+    let total_queued = scheduler.interactive_queued + scheduler.batch_queued;
+    let telemetry = state.telemetry.snapshot(total_queued);
     Json(json!({
         "service": "cmod-inference",
         "version": env!("CARGO_PKG_VERSION"),
@@ -70,10 +72,15 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "backend": backend,
         "scheduler": scheduler,
         "kvCache": kv_cache,
+        "telemetry": telemetry,
         "hardware": {
             "recommendedBackend": state.hardware.recommended_backend,
             "accelerators": state.hardware.available_accelerators,
             "usableVramMb": state.hardware.total_usable_vram_mb,
+            "cpuBrand": state.hardware.cpu_brand,
+            "cpuCores": state.hardware.cpu_cores,
+            "totalMemoryMb": state.hardware.total_memory_mb,
+            "gpus": state.hardware.gpus,
         }
     }))
     .into_response()
@@ -92,6 +99,9 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
     let sc = state.scheduler.status();
     let kv = state.kv_cache.stats();
     let hw = &state.hardware;
+    let tm = state
+        .telemetry
+        .snapshot(sc.interactive_queued + sc.batch_queued);
 
     let body = format!(
         "# HELP cmod_inference_ready Whether the inference backend is ready (1=ready, 0=not ready)\n\
@@ -131,7 +141,19 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
          cmod_inference_kv_cache_l3_disk_files {}\n\
          # HELP cmod_inference_hardware_usable_vram_mb Detected usable GPU VRAM / Unified Memory in MB\n\
          # TYPE cmod_inference_hardware_usable_vram_mb gauge\n\
-         cmod_inference_hardware_usable_vram_mb {}\n",
+         cmod_inference_hardware_usable_vram_mb {}\n\
+         # HELP cmod_inference_active_speed_tps Current or last measured inference speed in tokens/sec\n\
+         # TYPE cmod_inference_active_speed_tps gauge\n\
+         cmod_inference_active_speed_tps {:.2}\n\
+         # HELP cmod_inference_gpu_load_percent Current GPU utilization percent\n\
+         # TYPE cmod_inference_gpu_load_percent gauge\n\
+         cmod_inference_gpu_load_percent {:.1}\n\
+         # HELP cmod_inference_cpu_load_percent Current host CPU utilization percent\n\
+         # TYPE cmod_inference_cpu_load_percent gauge\n\
+         cmod_inference_cpu_load_percent {:.1}\n\
+         # HELP cmod_inference_process_rss_mb Current inference process resident memory in MB\n\
+         # TYPE cmod_inference_process_rss_mb gauge\n\
+         cmod_inference_process_rss_mb {}\n",
         backend.kind,
         backend.model,
         if backend.ready { 1 } else { 0 },
@@ -148,6 +170,10 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         kv.l2_ram_used_bytes,
         kv.l3_disk_files,
         hw.total_usable_vram_mb,
+        tm.active_speed_tps,
+        tm.system.gpu_load_pct.unwrap_or(0.0),
+        tm.system.cpu_load_pct,
+        tm.system.process_rss_mb,
     );
 
     (
