@@ -277,6 +277,12 @@ mod imp {
                 Ok(buf)
             };
 
+            if tok_embd_info.ggml_type != GgmlType::Q8_0 {
+                bail!(
+                    "token_embd.weight bertipe {:?}; saat ini engine gemma4 NVMe-MoE membutuhkan Q8_0 (mis. UD-IQ4_NL)",
+                    tok_embd_info.ggml_type
+                );
+            }
             let tok_embd_buf = read_tensor_to_buf(tok_embd_info)?;
             let output_norm_info = plan
                 .tensors
@@ -437,10 +443,15 @@ mod imp {
                 "Gemma-4 NVMe-MoE engine siap melayani request!"
             );
 
+            let model_id = if cfg.model.is_empty() || cfg.model == "cmod-doc-extract" {
+                plan.model_name.clone()
+            } else {
+                cfg.model.clone()
+            };
             let inner = Arc::new(Gemma4EngineInner {
                 _llama_backend: llama_backend,
                 vocab_model,
-                model_id: cfg.model.clone(),
+                model_id,
                 model_path: cfg.model_path.clone(),
                 hparams,
                 plan,
@@ -553,12 +564,82 @@ mod imp {
         }
     }
 
+    const PREFILL_CHUNK: usize = 128;
+
+    #[derive(Clone, Copy)]
+    struct TokenIo<'a> {
+        x: &'a Buffer,
+        attn_out: &'a Buffer,
+        mlp_out: &'a Buffer,
+        moe_in: &'a Buffer,
+        router_logits: &'a Buffer,
+    }
+
+    impl<'a> TokenIo<'a> {
+        fn from_scratch(sc: &'a Gemma4Scratch) -> Self {
+            Self {
+                x: &sc.x,
+                attn_out: &sc.attn_out,
+                mlp_out: &sc.mlp_out,
+                moe_in: &sc.moe_in,
+                router_logits: &sc.router_logits,
+            }
+        }
+    }
+
+    struct PrefillBatchScratch {
+        x: Vec<Buffer>,
+        attn_out: Vec<Buffer>,
+        mlp_out: Vec<Buffer>,
+        moe_in: Vec<Buffer>,
+        router_logits: Vec<Buffer>,
+    }
+
+    impl PrefillBatchScratch {
+        fn new(inner: &Gemma4EngineInner, len: usize) -> Self {
+            let m = &inner.metal;
+            let embd = inner.hparams.n_embd as usize;
+            let n_expert = inner.hparams.n_expert;
+            let mut x = Vec::with_capacity(len);
+            let mut attn_out = Vec::with_capacity(len);
+            let mut mlp_out = Vec::with_capacity(len);
+            let mut moe_in = Vec::with_capacity(len);
+            let mut router_logits = Vec::with_capacity(len);
+            for _ in 0..len {
+                x.push(m.alloc_shared_f32(embd));
+                attn_out.push(m.alloc_shared_f32(embd));
+                mlp_out.push(m.alloc_shared_f32(embd));
+                moe_in.push(m.alloc_shared_f32(embd));
+                router_logits.push(m.alloc_shared_f32(n_expert));
+            }
+            Self {
+                x,
+                attn_out,
+                mlp_out,
+                moe_in,
+                router_logits,
+            }
+        }
+
+        fn io(&self, idx: usize) -> TokenIo<'_> {
+            TokenIo {
+                x: &self.x[idx],
+                attn_out: &self.attn_out[idx],
+                mlp_out: &self.mlp_out[idx],
+                moe_in: &self.moe_in[idx],
+                router_logits: &self.router_logits[idx],
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encode_layer_pre_moe(
         inner: &Gemma4EngineInner,
         enc: &metal::ComputeCommandEncoderRef,
         layer: &Gemma4LayerResident,
         kv: &LayerKvCache,
         sc: &Gemma4Scratch,
+        io: &TokenIo<'_>,
         pos: u32,
     ) -> Result<()> {
         let m = &inner.metal;
@@ -571,7 +652,7 @@ mod imp {
         // 1. Attention RMSNorm
         m.encode_rmsnorm(
             enc,
-            &sc.x,
+            io.x,
             Some((&layer.buf, layer.attn_norm.offset)),
             &sc.norm,
             embd,
@@ -722,12 +803,12 @@ mod imp {
             eps,
             1.0,
         );
-        m.encode_add(enc, &sc.x, &sc.o_norm, &sc.attn_out, embd);
+        m.encode_add(enc, io.x, &sc.o_norm, io.attn_out, embd);
 
         // 8. Resident Shared Dense MLP branch
         m.encode_rmsnorm(
             enc,
-            &sc.attn_out,
+            io.attn_out,
             Some((&layer.buf, layer.ffn_norm.offset)),
             &sc.mlp_in,
             embd,
@@ -775,7 +856,7 @@ mod imp {
             enc,
             &sc.mlp_down,
             Some((&layer.buf, layer.post_ffw_norm_1.offset)),
-            &sc.mlp_out,
+            io.mlp_out,
             embd,
             eps,
             1.0,
@@ -785,7 +866,7 @@ mod imp {
         let inv_sqrt_embd = 1.0 / (embd as f32).sqrt();
         m.encode_rmsnorm(
             enc,
-            &sc.attn_out,
+            io.attn_out,
             Some((&layer.buf, layer.router_scale.offset)),
             &sc.router_in,
             embd,
@@ -800,15 +881,15 @@ mod imp {
             layer.router_weight.rows,
             layer.router_weight.cols,
             &sc.router_in,
-            &sc.router_logits,
+            io.router_logits,
         )?;
 
         // 10. MoE Expert Pre-Norm
         m.encode_rmsnorm(
             enc,
-            &sc.attn_out,
+            io.attn_out,
             Some((&layer.buf, layer.pre_ffw_norm_2.offset)),
-            &sc.moe_in,
+            io.moe_in,
             embd,
             eps,
             1.0,
@@ -821,6 +902,7 @@ mod imp {
         enc: &metal::ComputeCommandEncoderRef,
         layer: &Gemma4LayerResident,
         sc: &Gemma4Scratch,
+        io: &TokenIo<'_>,
         experts: &[(usize, SlotTensorOffsets, f32)],
     ) -> Result<()> {
         let m = &inner.metal;
@@ -828,7 +910,7 @@ mod imp {
         let eps = inner.hparams.rms_eps;
 
         // 1. Zero-Copy NVMe Expert FFN (all top-8 experts in one encoder!)
-        m.encode_moe_experts_fused(enc, &sc.moe_in, experts, &sc.moe_raw, embd)?;
+        m.encode_moe_experts_fused(enc, io.moe_in, experts, &sc.moe_raw, embd)?;
 
         // 2. Post-MoE norm + combine with Shared MLP + post_ffw_norm + residual * layer_output_scale
         m.encode_rmsnorm(
@@ -840,7 +922,7 @@ mod imp {
             eps,
             1.0,
         );
-        m.encode_add(enc, &sc.mlp_out, &sc.moe_out, &sc.ffn_sum, embd);
+        m.encode_add(enc, io.mlp_out, &sc.moe_out, &sc.ffn_sum, embd);
         m.encode_rmsnorm(
             enc,
             &sc.ffn_sum,
@@ -852,11 +934,11 @@ mod imp {
         );
         m.encode_add_scale_ptr(
             enc,
-            &sc.attn_out,
+            io.attn_out,
             &sc.ffn_post,
             &layer.buf,
             layer.layer_out_scale.offset,
-            &sc.x,
+            io.x,
             embd,
         );
         Ok(())
@@ -877,6 +959,7 @@ mod imp {
         let n_layer = inner.layers.len();
         let top_k = inner.hparams.n_expert_used;
         let n_expert = inner.hparams.n_expert;
+        let io = TokenIo::from_scratch(sc);
 
         // Kick off: Embed token + Layer 0 pre-MoE (Attention + Shared MLP + Router)
         {
@@ -885,12 +968,12 @@ mod imp {
             m.encode_embed_q8_0(
                 enc,
                 &inner.tok_embd_buf,
-                &sc.x,
+                io.x,
                 tok_id,
                 embd,
                 (embd as f32).sqrt(),
             );
-            encode_layer_pre_moe(inner, enc, &inner.layers[0], &kv_caches[0], sc, pos)?;
+            encode_layer_pre_moe(inner, enc, &inner.layers[0], &kv_caches[0], sc, &io, pos)?;
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
@@ -901,7 +984,7 @@ mod imp {
 
             // Read 128 router logits from shared memory -> Softmax -> Top-8 -> normalize -> apply down_exps_scale
             let logits_slice = unsafe {
-                std::slice::from_raw_parts(sc.router_logits.contents() as *const f32, n_expert)
+                std::slice::from_raw_parts(io.router_logits.contents() as *const f32, n_expert)
             };
             let selected = select_topk_gemma4(logits_slice, top_k, &layer.down_exps_scale);
             let keys: Vec<ExpertKey> = selected
@@ -928,7 +1011,7 @@ mod imp {
             // Fuse Layer `l` post-MoE + Layer `l+1` pre-MoE (or final LM Head) into ONE CommandBuffer!
             let cmd = m.new_command_buffer();
             let enc = cmd.new_compute_command_encoder();
-            encode_layer_post_moe(inner, enc, layer, sc, &dispatch)?;
+            encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
 
             if l + 1 < n_layer {
                 encode_layer_pre_moe(
@@ -937,12 +1020,13 @@ mod imp {
                     &inner.layers[l + 1],
                     &kv_caches[l + 1],
                     sc,
+                    &io,
                     pos,
                 )?;
             } else if compute_logits {
                 m.encode_rmsnorm(
                     enc,
-                    &sc.x,
+                    io.x,
                     Some((&inner.output_norm_buf, 0)),
                     &sc.final_norm,
                     embd,
@@ -976,6 +1060,270 @@ mod imp {
         Ok(())
     }
 
+    /// Layer-by-layer batched prefill with cross-token expert deduplication for Gemma-4.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefill_chunk(
+        inner: &Gemma4EngineInner,
+        kv_caches: &[LayerKvCache],
+        sc: &Gemma4Scratch,
+        batch: &PrefillBatchScratch,
+        chunk_tokens: &[u32],
+        start_pos: u32,
+        compute_logits: bool,
+        prefill_t0: Instant,
+    ) -> Result<()> {
+        let b = chunk_tokens.len();
+        if b == 0 {
+            return Ok(());
+        }
+        let m = &inner.metal;
+        let embd = inner.hparams.n_embd;
+        let n_layer = inner.layers.len();
+        let top_k = inner.hparams.n_expert_used;
+        let n_expert = inner.hparams.n_expert;
+        let cache_cap = inner.expert_cache.capacity();
+
+        // 1. Embed + Layer 0 Pre-MoE for all B tokens in 1 command buffer
+        {
+            let cmd = m.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            let embd_scale = (embd as f32).sqrt();
+            for (t, &tok_id) in chunk_tokens.iter().enumerate() {
+                m.encode_embed_q8_0(enc, &inner.tok_embd_buf, &batch.x[t], tok_id, embd, embd_scale);
+            }
+            for t in 0..b {
+                let io = batch.io(t);
+                encode_layer_pre_moe(
+                    inner,
+                    enc,
+                    &inner.layers[0],
+                    &kv_caches[0],
+                    sc,
+                    &io,
+                    start_pos + t as u32,
+                )?;
+            }
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+
+        let mut selected_per_tok: Vec<Vec<(usize, f32)>> = Vec::with_capacity(b);
+        let mut seen_exp = vec![false; n_expert];
+        let mut unique_keys: Vec<ExpertKey> = Vec::with_capacity(n_expert);
+        let mut slot_lut: Vec<Option<(usize, SlotTensorOffsets)>> = vec![None; n_expert];
+        let mut dispatch: Vec<(usize, SlotTensorOffsets, f32)> = Vec::with_capacity(top_k);
+
+        for l in 0..n_layer {
+            let layer = &inner.layers[l];
+            selected_per_tok.clear();
+            seen_exp.fill(false);
+            unique_keys.clear();
+
+            for t in 0..b {
+                let logits_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.router_logits[t].contents() as *const f32,
+                        n_expert,
+                    )
+                };
+                let sel = select_topk_gemma4(logits_slice, top_k, &layer.down_exps_scale);
+                for &(e, _) in &sel {
+                    if !seen_exp[e] {
+                        seen_exp[e] = true;
+                        unique_keys.push(ExpertKey {
+                            layer: layer.layer_idx as u16,
+                            expert: e as u16,
+                        });
+                    }
+                }
+                selected_per_tok.push(sel);
+            }
+
+            if unique_keys.len() <= cache_cap {
+                let resolved = inner.expert_cache.fetch_experts_batch(&unique_keys)?;
+                slot_lut.fill(None);
+                for r in &resolved {
+                    slot_lut[r.key.expert as usize] = Some((r.slot_idx, r.offsets));
+                }
+
+                let cmd = m.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                for (t, sel) in selected_per_tok.iter().enumerate() {
+                    dispatch.clear();
+                    for &(e, w) in sel {
+                        if let Some((slot_idx, offsets)) = slot_lut[e] {
+                            dispatch.push((slot_idx, offsets, w));
+                        }
+                    }
+                    let io = batch.io(t);
+                    encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
+                }
+
+                if l + 1 < n_layer {
+                    for t in 0..b {
+                        let io = batch.io(t);
+                        encode_layer_pre_moe(
+                            inner,
+                            enc,
+                            &inner.layers[l + 1],
+                            &kv_caches[l + 1],
+                            sc,
+                            &io,
+                            start_pos + t as u32,
+                        )?;
+                    }
+                } else if compute_logits {
+                    let last_io = batch.io(b - 1);
+                    m.encode_rmsnorm(
+                        enc,
+                        last_io.x,
+                        Some((&inner.output_norm_buf, 0)),
+                        &sc.final_norm,
+                        embd,
+                        inner.hparams.rms_eps,
+                        1.0,
+                    );
+                    m.encode_matvec(
+                        enc,
+                        &inner.tok_embd_buf,
+                        0,
+                        inner.tok_embd_type,
+                        inner.hparams.n_vocab,
+                        embd,
+                        &sc.final_norm,
+                        &sc.logits,
+                    )?;
+                    if inner.hparams.final_logit_softcap > 0.0 {
+                        m.encode_softcap(
+                            enc,
+                            &sc.logits,
+                            inner.hparams.n_vocab,
+                            inner.hparams.final_logit_softcap,
+                        );
+                    }
+                }
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+            } else {
+                let mut sub_start = 0usize;
+                while sub_start < b {
+                    seen_exp.fill(false);
+                    unique_keys.clear();
+                    let mut sub_end = sub_start;
+                    while sub_end < b {
+                        let mut added = 0usize;
+                        for &(e, _) in &selected_per_tok[sub_end] {
+                            if !seen_exp[e] {
+                                added += 1;
+                            }
+                        }
+                        if sub_end > sub_start && unique_keys.len() + added > cache_cap {
+                            break;
+                        }
+                        for &(e, _) in &selected_per_tok[sub_end] {
+                            if !seen_exp[e] {
+                                seen_exp[e] = true;
+                                unique_keys.push(ExpertKey {
+                                    layer: layer.layer_idx as u16,
+                                    expert: e as u16,
+                                });
+                            }
+                        }
+                        sub_end += 1;
+                    }
+
+                    let resolved = inner.expert_cache.fetch_experts_batch(&unique_keys)?;
+                    slot_lut.fill(None);
+                    for r in &resolved {
+                        slot_lut[r.key.expert as usize] = Some((r.slot_idx, r.offsets));
+                    }
+
+                    let cmd = m.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    for (t, sel) in selected_per_tok.iter().enumerate().take(sub_end).skip(sub_start) {
+                        dispatch.clear();
+                        for &(e, w) in sel {
+                            if let Some((slot_idx, offsets)) = slot_lut[e] {
+                                dispatch.push((slot_idx, offsets, w));
+                            }
+                        }
+                        let io = batch.io(t);
+                        encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
+                    }
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    sub_start = sub_end;
+                }
+
+                if l + 1 < n_layer || compute_logits {
+                    let cmd = m.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    if l + 1 < n_layer {
+                        for t in 0..b {
+                            let io = batch.io(t);
+                            encode_layer_pre_moe(
+                                inner,
+                                enc,
+                                &inner.layers[l + 1],
+                                &kv_caches[l + 1],
+                                sc,
+                                &io,
+                                start_pos + t as u32,
+                            )?;
+                        }
+                    } else if compute_logits {
+                        let last_io = batch.io(b - 1);
+                        m.encode_rmsnorm(
+                            enc,
+                            last_io.x,
+                            Some((&inner.output_norm_buf, 0)),
+                            &sc.final_norm,
+                            embd,
+                            inner.hparams.rms_eps,
+                            1.0,
+                        );
+                        m.encode_matvec(
+                            enc,
+                            &inner.tok_embd_buf,
+                            0,
+                            inner.tok_embd_type,
+                            inner.hparams.n_vocab,
+                            embd,
+                            &sc.final_norm,
+                            &sc.logits,
+                        )?;
+                        if inner.hparams.final_logit_softcap > 0.0 {
+                            m.encode_softcap(
+                                enc,
+                                &sc.logits,
+                                inner.hparams.n_vocab,
+                                inner.hparams.final_logit_softcap,
+                            );
+                        }
+                    }
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                }
+            }
+
+            let approx_done = start_pos as u64
+                + ((((l + 1) * b) as u64) / (n_layer as u64)).max(1).min(b as u64);
+            let secs = prefill_t0.elapsed().as_secs_f64().max(0.001);
+            inner
+                .telemetry
+                .update_slot_prefill(0, approx_done, approx_done as f64 / secs);
+            if l % 4 == 0 || l + 1 == n_layer {
+                inner.telemetry.update_expert_cache(inner.expert_cache.stats());
+            }
+        }
+
+        Ok(())
+    }
+
     fn select_topk_gemma4(logits: &[f32], top_k: usize, down_scale: &[f32]) -> Vec<(usize, f32)> {
         let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut probs: Vec<(usize, f32)> = logits
@@ -993,7 +1341,7 @@ mod imp {
             .iter()
             .map(|&(_, p)| p)
             .sum::<f32>()
-            .max(6.103515625e-5);
+            .max(6.103_515_6e-5);
         for (e, p) in &mut probs {
             let sc = down_scale.get(*e).copied().unwrap_or(1.0);
             *p = (*p / sum_top) * sc;
@@ -1152,21 +1500,44 @@ mod imp {
             model: req.model.clone(),
         }));
 
-        // 1. Prefill prompt tokens
+        // 1. Prefill prompt tokens (batched layer-by-layer with expert deduplication)
         let prefill_t0 = Instant::now();
-        for (pos, &tok) in prompt_tokens.iter().enumerate() {
-            let is_last = pos + 1 == prompt_tokens.len();
-            forward_token(inner, kv_caches, sc, tok.0 as u32, pos as u32, is_last)?;
-            let done = (pos + 1) as u64;
+        if prompt_tokens.len() == 1 {
+            forward_token(inner, kv_caches, sc, prompt_tokens[0].0 as u32, 0, true)?;
+            let secs = prefill_t0.elapsed().as_secs_f64().max(0.001);
+            inner.telemetry.update_slot_prefill(0, 1, 1.0 / secs);
+            inner
+                .telemetry
+                .update_expert_cache(inner.expert_cache.stats());
+        } else {
+            let prompt_u32: Vec<u32> = prompt_tokens.iter().map(|t| t.0 as u32).collect();
+            let batch_len = prompt_u32.len().min(PREFILL_CHUNK);
+            let batch = PrefillBatchScratch::new(inner, batch_len);
+            let mut start_pos = 0usize;
+            while start_pos < prompt_u32.len() {
+                let end_pos = (start_pos + PREFILL_CHUNK).min(prompt_u32.len());
+                let chunk = &prompt_u32[start_pos..end_pos];
+                let is_last_chunk = end_pos == prompt_u32.len();
+                forward_prefill_chunk(
+                    inner,
+                    kv_caches,
+                    sc,
+                    &batch,
+                    chunk,
+                    start_pos as u32,
+                    is_last_chunk,
+                    prefill_t0,
+                )?;
+                start_pos = end_pos;
+            }
+            let done = prompt_u32.len() as u64;
             let secs = prefill_t0.elapsed().as_secs_f64().max(0.001);
             inner
                 .telemetry
                 .update_slot_prefill(0, done, done as f64 / secs);
-            if pos % 4 == 0 || is_last {
-                inner
-                    .telemetry
-                    .update_expert_cache(inner.expert_cache.stats());
-            }
+            inner
+                .telemetry
+                .update_expert_cache(inner.expert_cache.stats());
         }
         let prefill_ms = req_started.elapsed().as_millis() as u64;
 
@@ -1185,10 +1556,11 @@ mod imp {
         let mut accumulated = String::new();
         let mut output_count = 0u64;
         let mut stop_reason = StopReason::EndTurn;
-        let mut cur_pos = prompt_tokens.len() as u32;
+        let base_pos = prompt_tokens.len() as u32;
         let decode_started = Instant::now();
 
         for step in 0..max_new {
+            let cur_pos = base_pos + step as u32;
             let logits_slice = unsafe {
                 std::slice::from_raw_parts(
                     sc.logits.contents() as *const f32,
@@ -1261,7 +1633,6 @@ mod imp {
             }
 
             forward_token(inner, kv_caches, sc, next_id, cur_pos, true)?;
-            cur_pos += 1;
         }
 
         for ev in parser.finish() {

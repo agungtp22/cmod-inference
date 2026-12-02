@@ -401,7 +401,7 @@ pub fn dequant_row_iq4_nl(row_bytes: &[u8], out: &mut [f32]) {
 pub fn geglu_fused_cpu(gate_up: &[f32], out: &mut [f32]) {
     let half = out.len();
     debug_assert_eq!(gate_up.len(), half * 2);
-    const SQRT_2_OVER_PI: f32 = 0.79788456;
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
     for i in 0..half {
         let g = gate_up[i];
         let u = gate_up[half + i];

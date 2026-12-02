@@ -24,6 +24,10 @@ flowchart LR
 
 ## Key Features
 
+- **NVMe-MoE Direct Streaming Engine (`--backend nvme-moe`, Apple Silicon Metal):**
+  - Run massive MoE models larger than system RAM (**26B to 176B+ / 100+ GiB**) directly from single or multi-shard GGUF files with **0 GB disk duplication**.
+  - **Zero-Copy Apple Metal VRAM LRU Expert Cache** (`StorageModeShared` pre-wrapped slots) + **`F_NOCACHE` Direct I/O** (`pread`, zero swap/SSD write wear) + **Lazy 51B N-Gram Table Reader** (`1.44 KB/token`) + **Layer-by-Layer Batched Prefill with Expert Deduplication**.
+  - Built-in `cmod-inference nvme-bench <MODEL>` CLI for GGUF indexing, CPU-vs-Metal quant verification (`F32`, `F16`, `BF16`, `Q8_0`, `Q5_1`, `IQ4_NL`, `IQ3_S`, `Q4_K`, `Q5_K`, `Q6_K`), and live NVMe bandwidth benchmarking.
 - **Built-in Web GUI (`cmod Studio` at `http://127.0.0.1:8790/`):**
   - ChatGPT/Claude/OpenWebUI-style streaming chat with persistent local conversation history, safe Markdown & code-block rendering, collapsible Thinking blocks, live `tok/s` & `TTFT`, multimodal image upload (auto-guarded when `--mmproj` is active), Live Monitor, Model Manager/Downloader, and IDE Setup snippets.
 - **Universal Open-Weight Tool & Thinking Parser (Zero-Config Auto-Detection):**
@@ -147,6 +151,29 @@ Measured head-to-head against **Ollama `v0.40.16`** using the **exact same GGUF 
 | **Chat Non-Thinking** _(3× avg)_         |      **420 ms** (`228.4 tok/s`, think leak **0/3**) | 427 ms (`224.9 tok/s`, think leak **3/3**) | `enable_thinking: false` honored |
 | **Strict JSON Schema** _(3× avg)_        |                     **386 ms** (**3/3 valid JSON**) |    349 ms (**0/3 valid**, empty `content`) | **100% vs 0%** JSON reliability  |
 | **Post-Restart / Unload** _(~1,831 tok)_ | Reboot `309 ms` + Req **`171 ms`** (`l3DiskHits=1`) |                    Reload + Req `1,667 ms` | **9.7× faster** request          |
+
+### NVMe-MoE Direct Streaming (`--backend nvme-moe` on Apple M4 Pro 24 GB)
+
+Streaming giant MoE models directly from GGUF on NVMe SSD with **0 GB disk duplication**, **`F_NOCACHE` Direct I/O**, **Zero-Copy Metal LRU Expert Cache**, and **Layer-by-Layer Batched Prefill**:
+
+| Model (GGUF)                                    | Total Size | Resident VRAM | NVMe Streamed | Lazy Table | Load Time | Prefill (Batched) | Decode Speed | Accuracy vs `llama.cpp` |
+| ----------------------------------------------- | ---------: | ------------: | ------------: | ---------: | --------: | ----------------: | -----------: | ----------------------- |
+| **`Gemma-4-26B-A4B-it` (`UD-IQ4_NL`)**          |  16.70 GB  |       2.40 GB |      14.30 GB |         —  |   **1.39 s** |      ~10+ tok/s | **11.6–13.2 tok/s** | **`cos = 1.000000`** (33/33 pos) |
+| **`Qwen3.8-Flash-Next 176B` (`UD-Q4_K_XL`, 4 shards)** | **103.69 GiB** | **5.13 GB** | **71.73 GB** | **26.82 GB (~0 MB RAM)** | **2.82 s** | **4.03 tok/s** (6.35× vs token-by-token) | **1.9–2.1 tok/s** | Metal vs CPU **`cos = 1.000000`** |
+
+```bash
+# Run Qwen3.8-Flash-Next 176B (103.69 GiB) on a 24 GB Mac:
+cmod-inference serve \
+  --backend nvme-moe \
+  --model-path ~/.cmod/models/Qwen3.8-Flash-Next/UD-Q4_K_XL \
+  --vram-cache-mb 8192 \
+  --ctx 4096 \
+  --no-think \
+  --port 8790
+
+# Benchmark NVMe streaming & verify Metal quant kernels on any MoE GGUF:
+cmod-inference nvme-bench ~/.cmod/models/Qwen3.8-Flash-Next/UD-Q4_K_XL --vram-cache-mb 8192
+```
 
 ---
 

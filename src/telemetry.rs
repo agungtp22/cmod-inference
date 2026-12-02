@@ -523,6 +523,7 @@ impl TelemetryStore {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn make_request_record(
     id: String,
     status: &str,

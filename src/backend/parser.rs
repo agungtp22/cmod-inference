@@ -146,6 +146,12 @@ pub struct NativeOutputParser {
     tool_count: usize,
 }
 
+impl Default for NativeOutputParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NativeOutputParser {
     pub fn new() -> Self {
         Self {
@@ -1011,7 +1017,7 @@ pub fn extract_bare_tool_calls(
         .unwrap_or(trimmed);
 
     // Find the first `{` or `[` to tolerate a short preamble sentence before the JSON object.
-    let json_slice = match candidate.find(|c| c == '{' || c == '[') {
+    let json_slice = match candidate.find(['{', '[']) {
         Some(start) => &candidate[start..],
         None => return Vec::new(),
     };

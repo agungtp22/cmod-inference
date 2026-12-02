@@ -477,7 +477,7 @@ impl NvmeExpertCache {
         };
         let nvme_bytes_read = self.nvme_bytes_read.load(Ordering::Relaxed);
         let miss_us = self.miss_total_us.load(Ordering::Relaxed);
-        let avg_miss_us = if misses > 0 { miss_us / misses } else { 0 };
+        let avg_miss_us = miss_us.checked_div(misses).unwrap_or(0);
 
         let nvme_read_mbps = {
             let mut ws = self.window_started.lock().unwrap_or_else(|e| e.into_inner());

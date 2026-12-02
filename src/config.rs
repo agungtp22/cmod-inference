@@ -33,7 +33,7 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
     Auto,
@@ -43,10 +43,11 @@ pub enum BackendKind {
     Mlx,
     Vllm,
     Llamacpp,
+    #[default]
     Passthrough,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClusterNodeConfig {
     pub name: String,
@@ -54,23 +55,6 @@ pub struct ClusterNodeConfig {
     pub api_key: String,
     /// Optional model filter: if non-empty, this node handles only these model IDs.
     pub models: Vec<String>,
-}
-
-impl Default for ClusterNodeConfig {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            url: String::new(),
-            api_key: String::new(),
-            models: Vec::new(),
-        }
-    }
-}
-
-impl Default for BackendKind {
-    fn default() -> Self {
-        Self::Passthrough
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

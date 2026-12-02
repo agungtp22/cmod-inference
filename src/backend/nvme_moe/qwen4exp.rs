@@ -422,6 +422,12 @@ mod imp {
                 Ok(buf)
             };
 
+            if tok_embd_info.ggml_type != GgmlType::Q8_0 {
+                bail!(
+                    "token_embd.weight bertipe {:?}; saat ini engine qwen4exp NVMe-MoE membutuhkan Q8_0 (mis. UD-Q4_K_XL)",
+                    tok_embd_info.ggml_type
+                );
+            }
             let tok_embd_buf = read_raw_buf(tok_embd_info)?;
             let output_buf = read_raw_buf(output_info)?;
 
@@ -627,10 +633,15 @@ mod imp {
                 "Qwen3.8-Flash-Next NVMe-MoE engine siap!"
             );
 
+            let model_id = if cfg.model.is_empty() || cfg.model == "cmod-doc-extract" {
+                plan.model_name.clone()
+            } else {
+                cfg.model.clone()
+            };
             let inner = Arc::new(Qwen4EngineInner {
                 _llama_backend: llama_backend,
                 vocab_model,
-                model_id: cfg.model.clone(),
+                model_id,
                 model_path: cfg.model_path.clone(),
                 hparams,
                 plan,
@@ -797,8 +808,8 @@ mod imp {
 
         for n in 2..=n_gram {
             let mut mixed = (ctx[0] as u64).wrapping_mul(hp.ple_layer_multipliers[0]);
-            for j in 1..n {
-                mixed ^= (ctx[j] as u64).wrapping_mul(hp.ple_layer_multipliers[j]);
+            for (j, &c) in ctx.iter().enumerate().take(n).skip(1) {
+                mixed ^= (c as u64).wrapping_mul(hp.ple_layer_multipliers[j]);
             }
             let base = (n - 2) * per_gram;
             for g in 0..per_gram {
@@ -959,6 +970,7 @@ mod imp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_layer_pre_moe(
         inner: &Qwen4EngineInner,
         enc: &metal::ComputeCommandEncoderRef,
@@ -1276,13 +1288,14 @@ mod imp {
             .iter()
             .map(|&(_, p)| p)
             .sum::<f32>()
-            .max(6.103515625e-5);
+            .max(6.103_515_6e-5);
         for (_, p) in &mut probs {
             *p /= sum_top;
         }
         probs
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_token(
         inner: &Qwen4EngineInner,
         states: &[LayerRuntimeState],
@@ -1486,9 +1499,9 @@ mod imp {
 
                 let cmd = m.new_command_buffer();
                 let enc = cmd.new_compute_command_encoder();
-                for t in 0..b {
+                for (t, sel) in selected_per_tok.iter().enumerate() {
                     dispatch.clear();
-                    for &(e, w) in &selected_per_tok[t] {
+                    for &(e, w) in sel {
                         if let Some((slot_idx, offsets)) = slot_lut[e] {
                             dispatch.push((slot_idx, offsets, w));
                         }
@@ -1565,9 +1578,9 @@ mod imp {
 
                     let cmd = m.new_command_buffer();
                     let enc = cmd.new_compute_command_encoder();
-                    for t in sub_start..sub_end {
+                    for (t, sel) in selected_per_tok.iter().enumerate().take(sub_end).skip(sub_start) {
                         dispatch.clear();
-                        for &(e, w) in &selected_per_tok[t] {
+                        for &(e, w) in sel {
                             if let Some((slot_idx, offsets)) = slot_lut[e] {
                                 dispatch.push((slot_idx, offsets, w));
                             }
@@ -1857,10 +1870,11 @@ mod imp {
         let mut accumulated = String::new();
         let mut output_count = 0u64;
         let mut stop_reason = StopReason::EndTurn;
-        let mut cur_pos = prompt_tokens.len() as u32;
+        let base_pos = prompt_tokens.len() as u32;
         let decode_started = Instant::now();
 
         for step in 0..max_new {
+            let cur_pos = base_pos + step as u32;
             let logits_slice = unsafe {
                 std::slice::from_raw_parts(
                     sc.logits.contents() as *const f32,
@@ -1918,7 +1932,6 @@ mod imp {
                 cur_pos,
                 true,
             )?;
-            cur_pos += 1;
         }
 
         for ev in parser.finish() {

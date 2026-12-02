@@ -1944,6 +1944,7 @@ kernel void add_three_inplace(
             );
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn encode_add_scale_ptr(
             &self,
             enc: &ComputeCommandEncoderRef,
@@ -2355,6 +2356,7 @@ kernel void add_three_inplace(
             enc.dispatch_thread_groups(MTLSize::new((len as u64).div_ceil(64), 1, 1), MTLSize::new(64, 1, 1));
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn encode_ple_gated(
             &self,
             enc: &ComputeCommandEncoderRef,

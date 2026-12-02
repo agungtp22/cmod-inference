@@ -99,7 +99,7 @@ fn skip_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32) -> Result<Option<Strin
             Ok(None)
         }
         // UINT32, INT32, FLOAT32
-        4 | 5 | 6 => {
+        4..=6 => {
             r.seek(SeekFrom::Current(4))?;
             Ok(None)
         }
@@ -116,8 +116,8 @@ fn skip_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32) -> Result<Option<Strin
             let fixed_elem_size: Option<u64> = match elem_type {
                 0 | 1 | 7 => Some(1),
                 2 | 3 => Some(2),
-                4 | 5 | 6 => Some(4),
-                10 | 11 | 12 => Some(8),
+                4..=6 => Some(4),
+                10..=12 => Some(8),
                 _ => None,
             };
             if let Some(sz) = fixed_elem_size {
@@ -133,7 +133,7 @@ fn skip_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32) -> Result<Option<Strin
             Ok(None)
         }
         // UINT64, INT64, FLOAT64
-        10 | 11 | 12 => {
+        10..=12 => {
             r.seek(SeekFrom::Current(8))?;
             Ok(None)
         }
@@ -358,7 +358,7 @@ pub fn scan_gguf_model(
                     };
                     if key == "general.alignment" && vtype == 4 {
                         if let Ok(a) = read_u32(&mut reader) {
-                            if a >= 1 && a <= 4096 {
+                            if (1..=4096).contains(&a) {
                                 alignment = a as u64;
                             }
                         }

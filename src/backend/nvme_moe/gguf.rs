@@ -129,7 +129,7 @@ impl GgmlType {
             .block_geometry()
             .ok_or_else(|| anyhow!("Unsupported GGML tensor type: {self:?}"))?;
         let ne0 = dims[0];
-        if !ne0.is_multiple_of(blk_el) {
+        if ne0 % blk_el != 0 {
             bail!(
                 "Tensor innermost dim {ne0} is not divisible by block size {blk_el} for {self:?}"
             );
@@ -391,12 +391,14 @@ pub fn discover_gguf_shards(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(vec![target])
 }
 
+type ShardReadResult = (u32, u64, u64, HashMap<String, GgufValue>, Vec<GgufTensorInfo>);
+
 impl GgufIndex {
     fn read_single_shard(
         path: &Path,
         shard_idx: u16,
         keep_kv: bool,
-    ) -> Result<(u32, u64, u64, HashMap<String, GgufValue>, Vec<GgufTensorInfo>)> {
+    ) -> Result<ShardReadResult> {
         let file = File::open(path)
             .with_context(|| format!("gagal membuka file GGUF {}", path.display()))?;
         let file_size_bytes = file.metadata()?.len();
@@ -825,10 +827,10 @@ fn skip_gguf_array<R: Read + Seek>(
         2 | 3 => {
             r.seek_relative((len * 2) as i64)?;
         }
-        4 | 5 | 6 => {
+        4..=6 => {
             r.seek_relative((len * 4) as i64)?;
         }
-        10 | 11 | 12 => {
+        10..=12 => {
             r.seek_relative((len * 8) as i64)?;
         }
         8 => {

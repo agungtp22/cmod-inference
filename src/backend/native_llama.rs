@@ -96,6 +96,7 @@ mod imp {
         }
         #[cfg(all(not(feature = "cuda"), not(feature = "rocm"), feature = "metal"))]
         {
+            #[allow(clippy::needless_return)]
             return "native-metal";
         }
         #[cfg(all(
@@ -429,8 +430,10 @@ mod imp {
         #[cfg(feature = "multimodal")]
         let mut mtmd_ctx = if let Some(ref mmproj) = inner.mmproj_path {
             use llama_cpp_2::mtmd::{MtmdContext, MtmdContextParams};
-            let mut mtmd_params = MtmdContextParams::default();
-            mtmd_params.n_threads = inner.n_threads;
+            let mtmd_params = MtmdContextParams {
+                n_threads: inner.n_threads,
+                ..MtmdContextParams::default()
+            };
             match MtmdContext::init_from_file(mmproj, &inner.model, &mtmd_params) {
                 Ok(m) => {
                     info!(slot_idx, mmproj = %mmproj, "Persistent MtmdContext siap di worker slot");
@@ -586,11 +589,9 @@ mod imp {
         let is_llama3_tmpl = tmpl_str.contains("<|start_header_id|>");
 
         let mut rendered = if let Ok(ref tmpl) = tmpl_res {
-            if let Ok(r) = model.apply_chat_template(tmpl, &chat_msgs, true) {
-                r
-            } else {
-                String::new()
-            }
+            model
+                .apply_chat_template(tmpl, &chat_msgs, true)
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -978,6 +979,7 @@ mod imp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_on_context(
         slot_idx: usize,
         inner: &NativeEngineInner,
@@ -1688,7 +1690,7 @@ mod imp {
             }
         } else if use_ext_draft {
             let ctx = slot.ctx_mut();
-            let d_ctx = draft_ctx_opt.as_deref_mut().unwrap();
+            let d_ctx = draft_ctx_opt.as_mut().unwrap();
             let draft_k = inner.draft_max.min(16);
 
             // First token comes directly from target model

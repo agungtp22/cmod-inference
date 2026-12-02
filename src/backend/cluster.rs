@@ -85,9 +85,11 @@ impl ClusterBackend {
     }
 
     pub fn from_node_configs(default_model: &str, configs: Vec<ClusterNodeConfig>) -> Result<Self> {
-        let mut cfg = BackendConfig::default();
-        cfg.model = default_model.to_string();
-        cfg.cluster_nodes = configs;
+        let cfg = BackendConfig {
+            model: default_model.to_string(),
+            cluster_nodes: configs,
+            ..BackendConfig::default()
+        };
         Self::new(&cfg)
     }
 

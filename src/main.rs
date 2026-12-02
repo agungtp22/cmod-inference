@@ -59,6 +59,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Jalankan server HTTP cmod-inference (OpenAI /v1/chat/completions + Anthropic /v1/messages)
     #[command(after_help = "\

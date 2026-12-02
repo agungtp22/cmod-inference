@@ -3,11 +3,7 @@ use crate::ir::{CanonicalRequest, ContentPart};
 /// Deterministic fast token estimator (~4 chars/token for Latin/Indonesian + image overhead).
 pub fn estimate_text_tokens(text: &str) -> u64 {
     let chars = text.chars().count() as u64;
-    if chars == 0 {
-        0
-    } else {
-        (chars + 3) / 4
-    }
+    chars.div_ceil(4)
 }
 
 pub fn estimate_request_input_tokens(req: &CanonicalRequest) -> u64 {

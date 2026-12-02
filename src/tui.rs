@@ -465,11 +465,10 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
         let (s_txt, s_col) = if let Some(ref tm) = st.telemetry {
             match tm.model_state.as_str() {
                 "reading" => {
-                    let pct = if tm.active_prompt_total > 0 {
-                        (tm.active_prompt_processed * 100 / tm.active_prompt_total).min(100)
-                    } else {
-                        0
-                    };
+                    let pct = (tm.active_prompt_processed * 100)
+                        .checked_div(tm.active_prompt_total)
+                        .unwrap_or(0)
+                        .min(100);
                     (format!("Reading prompt · {pct}%"), th.progress)
                 }
                 "generating" => (
@@ -1012,11 +1011,7 @@ fn draw_bottom_bars(f: &mut Frame, st: &StatusResponse, area: Rect, th: Theme) {
         let kv = &st.kv_cache;
         let total_hits = kv.l1_vram_hits + kv.l2_ram_hits + kv.l3_disk_hits;
         let total_lookups = total_hits + kv.misses;
-        let hit_pct = if total_lookups > 0 {
-            (total_hits * 100) / total_lookups
-        } else {
-            0
-        };
+        let hit_pct = (total_hits * 100).checked_div(total_lookups).unwrap_or(0);
         let l2_mb = kv.l2_ram_used_bytes as f64 / 1_048_576.0;
         let l2_budget = kv.l2_ram_budget_mb.max(1) as f64;
         let l2_ratio = (l2_mb / l2_budget).clamp(0.0, 1.0);
@@ -1228,11 +1223,9 @@ fn draw_serving(f: &mut Frame, app: &TuiApp, area: Rect) {
                 "error" => th.error,
                 _ => th.muted,
             };
-            let ctx_pct = if st.max_model_len > 0 {
-                (s.context_used * 100) / st.max_model_len
-            } else {
-                0
-            };
+            let ctx_pct = (s.context_used * 100)
+                .checked_div(st.max_model_len)
+                .unwrap_or(0);
             slot_rows.push(Row::new(vec![
                 Cell::from(format!("#{}", s.slot)),
                 Cell::from(s.state.clone()).style(Style::default().fg(st_col)),
@@ -1728,7 +1721,7 @@ fn fmt_commas(n: u64) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
             out.push(',');
         }
         out.push(b as char);
