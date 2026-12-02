@@ -246,6 +246,132 @@ pub fn run_nvme_bench(
                 cos_f,
                 if cos_f > 0.99999 { "PASS" } else { "FAIL" }
             );
+        } else if let SlotTensorOffsets::SplitGateUp {
+            gate_offset,
+            gate,
+            up_offset,
+            up,
+            down_offset,
+            down,
+        } = r.offsets
+        {
+            let mut gpu_gate = vec![0.0f32; gate.rows as usize];
+            let mut cpu_gate = vec![0.0f32; gate.rows as usize];
+            metal_dev.matvec_from_slot(
+                r.slot_idx,
+                gate_offset,
+                gate.ggml_type,
+                gate.rows as usize,
+                gate.cols as usize,
+                &test_x,
+                &mut gpu_gate,
+            )?;
+            cache.with_slot_bytes(r.slot_idx, |buf, _| {
+                matvec_cpu_ref(
+                    &buf[gate_offset..gate_offset + gate.byte_len as usize],
+                    gate.ggml_type,
+                    gate.rows as usize,
+                    gate.cols as usize,
+                    &test_x,
+                    &mut cpu_gate,
+                )
+            })?;
+            let (max_err_g, cos_g) = compare_vectors(&gpu_gate, &cpu_gate);
+            println!(
+                "  Layer {:2} gate    ({:?}, {}x{}): max_abs_err={:.2e}  cos_sim={:.7}  {}",
+                layer_id,
+                gate.ggml_type,
+                gate.rows,
+                gate.cols,
+                max_err_g,
+                cos_g,
+                if cos_g > 0.99999 { "PASS" } else { "FAIL" }
+            );
+
+            let mut gpu_up = vec![0.0f32; up.rows as usize];
+            let mut cpu_up = vec![0.0f32; up.rows as usize];
+            metal_dev.matvec_from_slot(
+                r.slot_idx,
+                up_offset,
+                up.ggml_type,
+                up.rows as usize,
+                up.cols as usize,
+                &test_x,
+                &mut gpu_up,
+            )?;
+            cache.with_slot_bytes(r.slot_idx, |buf, _| {
+                matvec_cpu_ref(
+                    &buf[up_offset..up_offset + up.byte_len as usize],
+                    up.ggml_type,
+                    up.rows as usize,
+                    up.cols as usize,
+                    &test_x,
+                    &mut cpu_up,
+                )
+            })?;
+            let (max_err_u, cos_u) = compare_vectors(&gpu_up, &cpu_up);
+            println!(
+                "  Layer {:2} up      ({:?}, {}x{}): max_abs_err={:.2e}  cos_sim={:.7}  {}",
+                layer_id,
+                up.ggml_type,
+                up.rows,
+                up.cols,
+                max_err_u,
+                cos_u,
+                if cos_u > 0.99999 { "PASS" } else { "FAIL" }
+            );
+
+            // `exec_moe_layer_fused` uses GeGLU by default; build matching CPU hidden
+            let mut fused_gu = Vec::with_capacity(cpu_gate.len() + cpu_up.len());
+            fused_gu.extend_from_slice(&cpu_gate);
+            fused_gu.extend_from_slice(&cpu_up);
+            let mut cpu_hidden = vec![0.0f32; cpu_gate.len()];
+            geglu_fused_cpu(&fused_gu, &mut cpu_hidden);
+
+            let mut gpu_dn = vec![0.0f32; down.rows as usize];
+            let mut cpu_dn = vec![0.0f32; down.rows as usize];
+            metal_dev.matvec_from_slot(
+                r.slot_idx,
+                down_offset,
+                down.ggml_type,
+                down.rows as usize,
+                down.cols as usize,
+                &cpu_hidden,
+                &mut gpu_dn,
+            )?;
+            cache.with_slot_bytes(r.slot_idx, |buf, _| {
+                matvec_cpu_ref(
+                    &buf[down_offset..down_offset + down.byte_len as usize],
+                    down.ggml_type,
+                    down.rows as usize,
+                    down.cols as usize,
+                    &cpu_hidden,
+                    &mut cpu_dn,
+                )
+            })?;
+            let (max_err_dn, cos_dn) = compare_vectors(&gpu_dn, &cpu_dn);
+            println!(
+                "  Layer {:2} down    ({:?}, {}x{}): max_abs_err={:.2e}  cos_sim={:.7}  {}",
+                layer_id,
+                down.ggml_type,
+                down.rows,
+                down.cols,
+                max_err_dn,
+                cos_dn,
+                if cos_dn > 0.99999 { "PASS" } else { "FAIL" }
+            );
+
+            let mut gpu_fused = vec![0.0f32; plan.embedding_length];
+            metal_dev.exec_moe_layer_fused(&test_x, &[(r.slot_idx, r.offsets, 0.5)], &mut gpu_fused)?;
+            let cpu_scaled: Vec<f32> = cpu_dn.iter().map(|v| v * 0.5).collect();
+            let (max_err_f, cos_f) = compare_vectors(&gpu_fused, &cpu_scaled);
+            println!(
+                "  Layer {:2} Fused Expert FFN (Split+Accum): max_abs_err={:.2e}  cos_sim={:.7}  {}",
+                layer_id,
+                max_err_f,
+                cos_f,
+                if cos_f > 0.99999 { "PASS" } else { "FAIL" }
+            );
         }
     }
 
