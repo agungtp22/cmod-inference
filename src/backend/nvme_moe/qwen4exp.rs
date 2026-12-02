@@ -820,6 +820,89 @@ mod imp {
         Ok(())
     }
 
+    const PREFILL_CHUNK: usize = 128;
+
+    #[derive(Clone, Copy)]
+    struct TokenIo<'a> {
+        res_hc: &'a Buffer,
+        hc_mixed: &'a Buffer,
+        hc_inject: &'a Buffer,
+        sh_down: &'a Buffer,
+        sh_scalar: &'a Buffer,
+        router_logits: &'a Buffer,
+        ple_emb: &'a Buffer,
+    }
+
+    impl<'a> TokenIo<'a> {
+        fn from_scratch(sc: &'a Qwen4Scratch) -> Self {
+            Self {
+                res_hc: &sc.res_hc,
+                hc_mixed: &sc.hc_mixed,
+                hc_inject: &sc.hc_inject,
+                sh_down: &sc.sh_down,
+                sh_scalar: &sc.sh_scalar,
+                router_logits: &sc.router_logits,
+                ple_emb: &sc.ple_emb,
+            }
+        }
+    }
+
+    struct PrefillBatchScratch {
+        res_hc: Vec<Buffer>,
+        hc_mixed: Vec<Buffer>,
+        hc_inject: Vec<Buffer>,
+        sh_down: Vec<Buffer>,
+        sh_scalar: Vec<Buffer>,
+        router_logits: Vec<Buffer>,
+        ple_emb: Vec<Buffer>,
+    }
+
+    impl PrefillBatchScratch {
+        fn new(inner: &Qwen4EngineInner, len: usize) -> Self {
+            let hp = &inner.hparams;
+            let m = &inner.metal;
+            let embd = hp.n_embd as usize;
+            let hc_dim = (hp.n_embd * hp.hc) as usize;
+            let mut res_hc = Vec::with_capacity(len);
+            let mut hc_mixed = Vec::with_capacity(len);
+            let mut hc_inject = Vec::with_capacity(len);
+            let mut sh_down = Vec::with_capacity(len);
+            let mut sh_scalar = Vec::with_capacity(len);
+            let mut router_logits = Vec::with_capacity(len);
+            let mut ple_emb = Vec::with_capacity(len);
+            for _ in 0..len {
+                res_hc.push(m.alloc_shared_f32(hc_dim));
+                hc_mixed.push(m.alloc_shared_f32(embd));
+                hc_inject.push(m.alloc_shared_f32(hp.hc as usize));
+                sh_down.push(m.alloc_shared_f32(embd));
+                sh_scalar.push(m.alloc_shared_f32(16));
+                router_logits.push(m.alloc_shared_f32(hp.n_expert));
+                ple_emb.push(m.alloc_shared_f32(embd));
+            }
+            Self {
+                res_hc,
+                hc_mixed,
+                hc_inject,
+                sh_down,
+                sh_scalar,
+                router_logits,
+                ple_emb,
+            }
+        }
+
+        fn io(&self, idx: usize) -> TokenIo<'_> {
+            TokenIo {
+                res_hc: &self.res_hc[idx],
+                hc_mixed: &self.hc_mixed[idx],
+                hc_inject: &self.hc_inject[idx],
+                sh_down: &self.sh_down[idx],
+                sh_scalar: &self.sh_scalar[idx],
+                router_logits: &self.router_logits[idx],
+                ple_emb: &self.ple_emb[idx],
+            }
+        }
+    }
+
     fn encode_hc_mix(
         m: &MetalMoeDevice,
         enc: &metal::ComputeCommandEncoderRef,
@@ -827,10 +910,11 @@ mod imp {
         w_buf: &Buffer,
         hc_ref: &HcRefs,
         sc: &Qwen4Scratch,
+        io: &TokenIo<'_>,
     ) -> Result<()> {
         m.encode_rmsnorm_grouped(
             enc,
-            &sc.res_hc,
+            io.res_hc,
             w_buf,
             hc_ref.norm.offset,
             &sc.hc_xn,
@@ -859,7 +943,7 @@ mod imp {
             &sc.hc_lo,
             &sc.hc_gate,
         )?;
-        m.encode_hc_mix(enc, &sc.hc_xn, &sc.hc_gate, &sc.hc_mixed, hp.n_embd, hp.hc);
+        m.encode_hc_mix(enc, &sc.hc_xn, &sc.hc_gate, io.hc_mixed, hp.n_embd, hp.hc);
         if let Some(inj) = hc_ref.inject {
             m.encode_matvec(
                 enc,
@@ -869,7 +953,7 @@ mod imp {
                 inj.rows,
                 inj.cols,
                 &sc.hc_xn,
-                &sc.hc_inject,
+                io.hc_inject,
             )?;
         }
         Ok(())
@@ -882,6 +966,7 @@ mod imp {
         rt: &LayerRuntimeState,
         ple_conv_state: &Option<Buffer>,
         sc: &Qwen4Scratch,
+        io: &TokenIo<'_>,
         pos: u32,
     ) -> Result<()> {
         let m = &inner.metal;
@@ -897,7 +982,7 @@ mod imp {
                 ple.key.ggml_type,
                 ple.key.rows,
                 ple.key.cols,
-                &sc.ple_emb,
+                io.ple_emb,
                 &sc.ple_key,
             )?;
             m.encode_matvec(
@@ -907,7 +992,7 @@ mod imp {
                 ple.value.ggml_type,
                 ple.value.rows,
                 ple.value.cols,
-                &sc.ple_emb,
+                io.ple_emb,
                 &sc.ple_val,
             )?;
             m.encode_rmsnorm_grouped(
@@ -922,7 +1007,7 @@ mod imp {
             );
             m.encode_rmsnorm_grouped(
                 enc,
-                &sc.res_hc,
+                io.res_hc,
                 &layer.buf,
                 ple.norm_query.offset,
                 &sc.ple_q_n,
@@ -955,11 +1040,11 @@ mod imp {
                 hist,
                 true,
             );
-            m.encode_add_three_inplace(enc, &sc.res_hc, &sc.ple_gated, &sc.ple_conv_out, hc_dim);
+            m.encode_add_three_inplace(enc, io.res_hc, &sc.ple_gated, &sc.ple_conv_out, hc_dim);
         }
 
         // 1. Pre-Attention Hyper-Connection mix
-        encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_attn, sc)?;
+        encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_attn, sc, io)?;
 
         // 2. Attention block (Gated DeltaNet OR Qwen Sparse Attention)
         match (&layer.attn, rt) {
@@ -980,10 +1065,10 @@ mod imp {
                     ssm_state,
                 },
             ) => {
-                m.encode_matvec(enc, &layer.buf, wqkv.offset, wqkv.ggml_type, wqkv.rows, wqkv.cols, &sc.hc_mixed, &sc.gdn_qkv)?;
-                m.encode_matvec(enc, &layer.buf, wqkv_gate.offset, wqkv_gate.ggml_type, wqkv_gate.rows, wqkv_gate.cols, &sc.hc_mixed, &sc.gdn_z)?;
-                m.encode_matvec(enc, &layer.buf, ssm_beta.offset, ssm_beta.ggml_type, ssm_beta.rows, ssm_beta.cols, &sc.hc_mixed, &sc.gdn_beta)?;
-                m.encode_matvec(enc, &layer.buf, ssm_alpha.offset, ssm_alpha.ggml_type, ssm_alpha.rows, ssm_alpha.cols, &sc.hc_mixed, &sc.gdn_alpha)?;
+                m.encode_matvec(enc, &layer.buf, wqkv.offset, wqkv.ggml_type, wqkv.rows, wqkv.cols, io.hc_mixed, &sc.gdn_qkv)?;
+                m.encode_matvec(enc, &layer.buf, wqkv_gate.offset, wqkv_gate.ggml_type, wqkv_gate.rows, wqkv_gate.cols, io.hc_mixed, &sc.gdn_z)?;
+                m.encode_matvec(enc, &layer.buf, ssm_beta.offset, ssm_beta.ggml_type, ssm_beta.rows, ssm_beta.cols, io.hc_mixed, &sc.gdn_beta)?;
+                m.encode_matvec(enc, &layer.buf, ssm_alpha.offset, ssm_alpha.ggml_type, ssm_alpha.rows, ssm_alpha.cols, io.hc_mixed, &sc.gdn_alpha)?;
                 m.encode_gdn_beta_gate_prep(
                     enc,
                     &sc.gdn_beta,
@@ -1051,7 +1136,7 @@ mod imp {
                     max_seq,
                 },
             ) => {
-                m.encode_matvec(enc, &layer.buf, wq.offset, wq.ggml_type, wq.rows, wq.cols, &sc.hc_mixed, &sc.qsa_q_full)?;
+                m.encode_matvec(enc, &layer.buf, wq.offset, wq.ggml_type, wq.rows, wq.cols, io.hc_mixed, &sc.qsa_q_full)?;
                 m.encode_qsa_split_q_gate_norm_rope(
                     enc,
                     &sc.qsa_q_full,
@@ -1066,8 +1151,8 @@ mod imp {
                     hp.rope_base,
                     hp.rms_eps,
                 );
-                m.encode_matvec(enc, &layer.buf, wk.offset, wk.ggml_type, wk.rows, wk.cols, &sc.hc_mixed, &sc.qsa_k)?;
-                m.encode_matvec(enc, &layer.buf, wv.offset, wv.ggml_type, wv.rows, wv.cols, &sc.hc_mixed, &sc.qsa_v)?;
+                m.encode_matvec(enc, &layer.buf, wk.offset, wk.ggml_type, wk.rows, wk.cols, io.hc_mixed, &sc.qsa_k)?;
+                m.encode_matvec(enc, &layer.buf, wv.offset, wv.ggml_type, wv.rows, wv.cols, io.hc_mixed, &sc.qsa_v)?;
                 m.encode_head_norm_rope_partial(
                     enc,
                     &sc.qsa_k,
@@ -1116,10 +1201,10 @@ mod imp {
         }
 
         // 3. Post-Attention Hyper-Connection combine
-        m.encode_hc_combine(enc, &sc.res_hc, &sc.blk_out, &sc.hc_inject, hp.n_embd, hp.hc);
+        m.encode_hc_combine(enc, io.res_hc, &sc.blk_out, io.hc_inject, hp.n_embd, hp.hc);
 
         // 4. Pre-FFN Hyper-Connection mix
-        encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_ffn, sc)?;
+        encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_ffn, sc, io)?;
 
         // 5. MoE Router logits (512 experts)
         m.encode_matvec(
@@ -1129,8 +1214,8 @@ mod imp {
             layer.router_weight.ggml_type,
             layer.router_weight.rows,
             layer.router_weight.cols,
-            &sc.hc_mixed,
-            &sc.router_logits,
+            io.hc_mixed,
+            io.router_logits,
         )?;
 
         // 6. Resident Shared Expert FFN (computed while router runs; added after MoE)
@@ -1140,11 +1225,11 @@ mod imp {
             layer.shexp_up,
             layer.shexp_down,
         ) {
-            m.encode_matvec(enc, &layer.buf, sg.offset, sg.ggml_type, sg.rows, sg.cols, &sc.hc_mixed, &sc.sh_gate)?;
-            m.encode_matvec(enc, &layer.buf, su.offset, su.ggml_type, su.rows, su.cols, &sc.hc_mixed, &sc.sh_up)?;
+            m.encode_matvec(enc, &layer.buf, sg.offset, sg.ggml_type, sg.rows, sg.cols, io.hc_mixed, &sc.sh_gate)?;
+            m.encode_matvec(enc, &layer.buf, su.offset, su.ggml_type, su.rows, su.cols, io.hc_mixed, &sc.sh_up)?;
             m.encode_swiglu_separate(enc, &sc.sh_gate, &sc.sh_up, &sc.sh_mid, hp.n_ff_shared, 0.0);
-            m.encode_matvec(enc, &layer.buf, sd.offset, sd.ggml_type, sd.rows, sd.cols, &sc.sh_mid, &sc.sh_down)?;
-            m.encode_matvec(enc, &layer.buf, sg_inp.offset, sg_inp.ggml_type, sg_inp.rows, sg_inp.cols, &sc.hc_mixed, &sc.sh_scalar)?;
+            m.encode_matvec(enc, &layer.buf, sd.offset, sd.ggml_type, sd.rows, sd.cols, &sc.sh_mid, io.sh_down)?;
+            m.encode_matvec(enc, &layer.buf, sg_inp.offset, sg_inp.ggml_type, sg_inp.rows, sg_inp.cols, io.hc_mixed, io.sh_scalar)?;
         }
 
         Ok(())
@@ -1155,21 +1240,22 @@ mod imp {
         enc: &metal::ComputeCommandEncoderRef,
         layer: &Qwen4LayerResident,
         sc: &Qwen4Scratch,
+        io: &TokenIo<'_>,
         experts: &[(usize, SlotTensorOffsets, f32)],
     ) -> Result<()> {
         let m = &inner.metal;
         let hp = &inner.hparams;
 
         // 1. Zero-Copy NVMe 10-Expert MoE (SwiGLU)
-        m.encode_moe_experts_with_act(enc, &sc.hc_mixed, experts, &sc.moe_out, hp.n_embd, true, 0.0)?;
+        m.encode_moe_experts_with_act(enc, io.hc_mixed, experts, &sc.moe_out, hp.n_embd, true, 0.0)?;
 
         // 2. Add gated shared expert: moe_out += sh_down * sigmoid(sh_scalar[0])
         if layer.shexp_gate_inp.is_some() {
-            m.encode_add_sigmoid_scalar_mul(enc, &sc.moe_out, &sc.sh_down, &sc.sh_scalar, hp.n_embd);
+            m.encode_add_sigmoid_scalar_mul(enc, &sc.moe_out, io.sh_down, io.sh_scalar, hp.n_embd);
         }
 
         // 3. Post-FFN Hyper-Connection combine
-        m.encode_hc_combine(enc, &sc.res_hc, &sc.moe_out, &sc.hc_inject, hp.n_embd, hp.hc);
+        m.encode_hc_combine(enc, io.res_hc, &sc.moe_out, io.hc_inject, hp.n_embd, hp.hc);
         Ok(())
     }
 
@@ -1210,17 +1296,18 @@ mod imp {
         let m = &inner.metal;
         let hp = &inner.hparams;
         let n_layer = inner.layers.len();
+        let io = TokenIo::from_scratch(sc);
 
         // Pre-fetch 1.44 KB PLE n-gram embedding for this token from the 51B lazy table
-        load_ple_embedding_for_token(inner, token_history, &sc.ple_emb)?;
+        load_ple_embedding_for_token(inner, token_history, io.ple_emb)?;
 
         // Kick off: Embed token (scale=1.0) -> HC repeat (4x) -> Layer 0 pre-MoE
         {
             let cmd = m.new_command_buffer();
             let enc = cmd.new_compute_command_encoder();
             m.encode_embed_q8_0(enc, &inner.tok_embd_buf, &sc.tok_x, tok_id, hp.n_embd, 1.0);
-            m.encode_hc_init(enc, &sc.tok_x, &sc.res_hc, hp.n_embd, hp.hc);
-            encode_layer_pre_moe(inner, enc, &inner.layers[0], &states[0], ple_conv_state, sc, pos)?;
+            m.encode_hc_init(enc, &sc.tok_x, io.res_hc, hp.n_embd, hp.hc);
+            encode_layer_pre_moe(inner, enc, &inner.layers[0], &states[0], ple_conv_state, sc, &io, pos)?;
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
@@ -1229,7 +1316,7 @@ mod imp {
         for l in 0..n_layer {
             let layer = &inner.layers[l];
             let logits_slice = unsafe {
-                std::slice::from_raw_parts(sc.router_logits.contents() as *const f32, hp.n_expert)
+                std::slice::from_raw_parts(io.router_logits.contents() as *const f32, hp.n_expert)
             };
             let selected = select_topk_softmax(logits_slice, hp.n_expert_used);
             let keys: Vec<ExpertKey> = selected
@@ -1253,7 +1340,7 @@ mod imp {
 
             let cmd = m.new_command_buffer();
             let enc = cmd.new_compute_command_encoder();
-            encode_layer_post_moe(inner, enc, layer, sc, &dispatch)?;
+            encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
 
             if l + 1 < n_layer {
                 encode_layer_pre_moe(
@@ -1263,10 +1350,11 @@ mod imp {
                     &states[l + 1],
                     ple_conv_state,
                     sc,
+                    &io,
                     pos,
                 )?;
             } else if compute_logits {
-                encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc)?;
+                encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &io)?;
                 m.encode_matvec(
                     enc,
                     &inner.output_buf,
@@ -1274,13 +1362,272 @@ mod imp {
                     inner.output_type,
                     hp.n_vocab,
                     hp.n_embd,
-                    &sc.hc_mixed,
+                    io.hc_mixed,
                     &sc.logits,
                 )?;
             }
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
+        }
+
+        Ok(())
+    }
+
+    /// Layer-by-layer batched prefill with cross-token expert deduplication.
+    ///
+    /// Processes `chunk_tokens` (`1..=PREFILL_CHUNK`) one layer at a time:
+    /// 1. Encodes all tokens' Pre-MoE (PLE + causal GDN/QSA + HC + Router + Shared Expert)
+    ///    in a single Metal command buffer.
+    /// 2. Deduplicates all top-k MoE experts across the entire chunk for layer `l`, fetching
+    ///    every unique expert at most once in a single parallel NVMe burst (eliminating
+    ///    48-layer cyclic LRU thrashing).
+    /// 3. Pipelines layer `l` Post-MoE + layer `l+1` Pre-MoE for all tokens in one command
+    ///    buffer (1 GPU sync per layer instead of `chunk_len` syncs per layer).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefill_chunk(
+        inner: &Qwen4EngineInner,
+        states: &[LayerRuntimeState],
+        ple_conv_state: &Option<Buffer>,
+        sc: &Qwen4Scratch,
+        batch: &PrefillBatchScratch,
+        token_history_before: &[i64],
+        chunk_tokens: &[u32],
+        start_pos: u32,
+        compute_logits: bool,
+        prefill_t0: Instant,
+    ) -> Result<()> {
+        let b = chunk_tokens.len();
+        if b == 0 {
+            return Ok(());
+        }
+        let m = &inner.metal;
+        let hp = &inner.hparams;
+        let n_layer = inner.layers.len();
+        let cache_cap = inner.expert_cache.capacity();
+
+        // 1. Pre-load PLE 51B n-gram embeddings for every token in this chunk (1.44 KB/tok)
+        if inner.ple_table_info.is_some() {
+            let mut hist = Vec::with_capacity(token_history_before.len() + b);
+            hist.extend_from_slice(token_history_before);
+            for (t, &tok_id) in chunk_tokens.iter().enumerate() {
+                hist.push(tok_id as i64);
+                load_ple_embedding_for_token(inner, &hist, &batch.ple_emb[t])?;
+            }
+        }
+
+        // 2. Kick off: Embed + HC repeat + Layer 0 Pre-MoE for all B tokens in 1 command buffer
+        {
+            let cmd = m.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            for (t, &tok_id) in chunk_tokens.iter().enumerate() {
+                m.encode_embed_q8_0(enc, &inner.tok_embd_buf, &sc.tok_x, tok_id, hp.n_embd, 1.0);
+                m.encode_hc_init(enc, &sc.tok_x, &batch.res_hc[t], hp.n_embd, hp.hc);
+            }
+            for t in 0..b {
+                let io = batch.io(t);
+                encode_layer_pre_moe(
+                    inner,
+                    enc,
+                    &inner.layers[0],
+                    &states[0],
+                    ple_conv_state,
+                    sc,
+                    &io,
+                    start_pos + t as u32,
+                )?;
+            }
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+
+        // 3. Layer-by-layer deduplicated MoE + pipelined next-layer Pre-MoE
+        let mut selected_per_tok: Vec<Vec<(usize, f32)>> = Vec::with_capacity(b);
+        let mut seen_exp = vec![false; hp.n_expert];
+        let mut unique_keys: Vec<ExpertKey> = Vec::with_capacity(hp.n_expert);
+        let mut slot_lut: Vec<Option<(usize, SlotTensorOffsets)>> = vec![None; hp.n_expert];
+        let mut dispatch: Vec<(usize, SlotTensorOffsets, f32)> = Vec::with_capacity(hp.n_expert_used);
+
+        for l in 0..n_layer {
+            let layer = &inner.layers[l];
+            selected_per_tok.clear();
+            seen_exp.fill(false);
+            unique_keys.clear();
+
+            for t in 0..b {
+                let logits_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.router_logits[t].contents() as *const f32,
+                        hp.n_expert,
+                    )
+                };
+                let sel = select_topk_softmax(logits_slice, hp.n_expert_used);
+                for &(e, _) in &sel {
+                    if !seen_exp[e] {
+                        seen_exp[e] = true;
+                        unique_keys.push(ExpertKey {
+                            layer: layer.layer_idx as u16,
+                            expert: e as u16,
+                        });
+                    }
+                }
+                selected_per_tok.push(sel);
+            }
+
+            if unique_keys.len() <= cache_cap {
+                // Fast path (always taken when VRAM cache >= 2 GB since n_expert == 512):
+                // 1 parallel NVMe burst + 1 pipelined Metal command buffer for the entire layer!
+                let resolved = inner.expert_cache.fetch_experts_batch(&unique_keys)?;
+                slot_lut.fill(None);
+                for r in &resolved {
+                    slot_lut[r.key.expert as usize] = Some((r.slot_idx, r.offsets));
+                }
+
+                let cmd = m.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                for t in 0..b {
+                    dispatch.clear();
+                    for &(e, w) in &selected_per_tok[t] {
+                        if let Some((slot_idx, offsets)) = slot_lut[e] {
+                            dispatch.push((slot_idx, offsets, w));
+                        }
+                    }
+                    let io = batch.io(t);
+                    encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
+                }
+
+                if l + 1 < n_layer {
+                    for t in 0..b {
+                        let io = batch.io(t);
+                        encode_layer_pre_moe(
+                            inner,
+                            enc,
+                            &inner.layers[l + 1],
+                            &states[l + 1],
+                            ple_conv_state,
+                            sc,
+                            &io,
+                            start_pos + t as u32,
+                        )?;
+                    }
+                } else if compute_logits {
+                    let last_io = batch.io(b - 1);
+                    encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &last_io)?;
+                    m.encode_matvec(
+                        enc,
+                        &inner.output_buf,
+                        0,
+                        inner.output_type,
+                        hp.n_vocab,
+                        hp.n_embd,
+                        last_io.hc_mixed,
+                        &sc.logits,
+                    )?;
+                }
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+            } else {
+                // Sub-batch fallback for very small VRAM cache budgets (< 2 GB)
+                let mut sub_start = 0usize;
+                while sub_start < b {
+                    seen_exp.fill(false);
+                    unique_keys.clear();
+                    let mut sub_end = sub_start;
+                    while sub_end < b {
+                        let mut added = 0usize;
+                        for &(e, _) in &selected_per_tok[sub_end] {
+                            if !seen_exp[e] {
+                                added += 1;
+                            }
+                        }
+                        if sub_end > sub_start && unique_keys.len() + added > cache_cap {
+                            break;
+                        }
+                        for &(e, _) in &selected_per_tok[sub_end] {
+                            if !seen_exp[e] {
+                                seen_exp[e] = true;
+                                unique_keys.push(ExpertKey {
+                                    layer: layer.layer_idx as u16,
+                                    expert: e as u16,
+                                });
+                            }
+                        }
+                        sub_end += 1;
+                    }
+
+                    let resolved = inner.expert_cache.fetch_experts_batch(&unique_keys)?;
+                    slot_lut.fill(None);
+                    for r in &resolved {
+                        slot_lut[r.key.expert as usize] = Some((r.slot_idx, r.offsets));
+                    }
+
+                    let cmd = m.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    for t in sub_start..sub_end {
+                        dispatch.clear();
+                        for &(e, w) in &selected_per_tok[t] {
+                            if let Some((slot_idx, offsets)) = slot_lut[e] {
+                                dispatch.push((slot_idx, offsets, w));
+                            }
+                        }
+                        let io = batch.io(t);
+                        encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
+                    }
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    sub_start = sub_end;
+                }
+
+                // After all sub-batches finish Post-MoE for layer l, run next layer Pre-MoE or logits
+                if l + 1 < n_layer || compute_logits {
+                    let cmd = m.new_command_buffer();
+                    let enc = cmd.new_compute_command_encoder();
+                    if l + 1 < n_layer {
+                        for t in 0..b {
+                            let io = batch.io(t);
+                            encode_layer_pre_moe(
+                                inner,
+                                enc,
+                                &inner.layers[l + 1],
+                                &states[l + 1],
+                                ple_conv_state,
+                                sc,
+                                &io,
+                                start_pos + t as u32,
+                            )?;
+                        }
+                    } else if compute_logits {
+                        let last_io = batch.io(b - 1);
+                        encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &last_io)?;
+                        m.encode_matvec(
+                            enc,
+                            &inner.output_buf,
+                            0,
+                            inner.output_type,
+                            hp.n_vocab,
+                            hp.n_embd,
+                            last_io.hc_mixed,
+                            &sc.logits,
+                        )?;
+                    }
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                }
+            }
+
+            let approx_done = start_pos as u64
+                + ((((l + 1) * b) as u64) / (n_layer as u64)).max(1).min(b as u64);
+            let secs = prefill_t0.elapsed().as_secs_f64().max(0.001);
+            inner
+                .telemetry
+                .update_slot_prefill(0, approx_done, approx_done as f64 / secs);
+            if l % 4 == 0 || l + 1 == n_layer {
+                inner.telemetry.update_expert_cache(inner.expert_cache.stats());
+            }
         }
 
         Ok(())
@@ -1453,9 +1800,9 @@ mod imp {
 
         let mut token_history: Vec<i64> = Vec::with_capacity(prompt_tokens.len() + max_new);
         let prefill_t0 = Instant::now();
-        for (pos, &tok) in prompt_tokens.iter().enumerate() {
+        if prompt_tokens.len() == 1 {
+            let tok = prompt_tokens[0];
             token_history.push(tok.0 as i64);
-            let is_last = pos + 1 == prompt_tokens.len();
             forward_token(
                 inner,
                 states,
@@ -1463,15 +1810,42 @@ mod imp {
                 sc,
                 &token_history,
                 tok.0 as u32,
-                pos as u32,
-                is_last,
+                0,
+                true,
             )?;
-            let done = (pos + 1) as u64;
+            let secs = prefill_t0.elapsed().as_secs_f64().max(0.001);
+            inner.telemetry.update_slot_prefill(0, 1, 1.0 / secs);
+            inner.telemetry.update_expert_cache(inner.expert_cache.stats());
+        } else {
+            let prompt_u32: Vec<u32> = prompt_tokens.iter().map(|t| t.0 as u32).collect();
+            let batch_len = prompt_u32.len().min(PREFILL_CHUNK);
+            let batch = PrefillBatchScratch::new(inner, batch_len);
+            let mut start_pos = 0usize;
+            while start_pos < prompt_u32.len() {
+                let end_pos = (start_pos + PREFILL_CHUNK).min(prompt_u32.len());
+                let chunk = &prompt_u32[start_pos..end_pos];
+                let is_last_chunk = end_pos == prompt_u32.len();
+                forward_prefill_chunk(
+                    inner,
+                    states,
+                    ple_conv_state,
+                    sc,
+                    &batch,
+                    &token_history,
+                    chunk,
+                    start_pos as u32,
+                    is_last_chunk,
+                    prefill_t0,
+                )?;
+                for &tok_id in chunk {
+                    token_history.push(tok_id as i64);
+                }
+                start_pos = end_pos;
+            }
+            let done = prompt_u32.len() as u64;
             let secs = prefill_t0.elapsed().as_secs_f64().max(0.001);
             inner.telemetry.update_slot_prefill(0, done, done as f64 / secs);
-            if pos % 4 == 0 || is_last {
-                inner.telemetry.update_expert_cache(inner.expert_cache.stats());
-            }
+            inner.telemetry.update_expert_cache(inner.expert_cache.stats());
         }
         let prefill_ms = req_started.elapsed().as_millis() as u64;
 
