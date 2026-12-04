@@ -122,6 +122,12 @@ pub struct BackendConfig {
     pub moe_cpu_offload: bool,
     /// VRAM budget (MB) for the Direct I/O NVMe-MoE LRU Expert Cache (`--vram-cache-mb`, default: 4096)
     pub vram_cache_mb: usize,
+    /// NVMe-MoE on CUDA: GPUs to use, "all" or ordinals like "0,1" (`--gpus`)
+    pub gpus: String,
+    /// NVMe-MoE on CUDA: pipeline layer split, "auto" (by free VRAM) or first layer of GPU #2.. like "24,36"
+    pub layer_split: String,
+    /// NVMe-MoE on CUDA: "auto" (fastest GPU last) or "as-given"
+    pub gpu_order: String,
     /// Multi-GPU split mode: "layer" (default), "row", "tensor", or "none" (single GPU)
     pub split_mode: String,
     /// Optional relative VRAM ratio per GPU (e.g. [0.65, 0.35] or [24.0, 12.0])
@@ -162,6 +168,9 @@ impl Default for BackendConfig {
             parallel_slots: 4,
             moe_cpu_offload: false,
             vram_cache_mb: 4096,
+            gpus: "all".to_string(),
+            layer_split: "auto".to_string(),
+            gpu_order: "auto".to_string(),
             split_mode: "layer".to_string(),
             tensor_split: Vec::new(),
             main_gpu: 0,

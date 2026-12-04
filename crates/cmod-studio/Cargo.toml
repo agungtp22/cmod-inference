@@ -1,0 +1,50 @@
+[package]
+name = "cmod-studio"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.85"
+description = "cmod Studio: web chat UI, SQLite chat history and offline artifact libraries for cmod-inference"
+license = "MIT"
+publish = false
+
+[lib]
+name = "cmod_studio"
+path = "src/lib.rs"
+
+# Separate process that proxies the engine API: cargo run -p cmod-studio --features standalone
+[[bin]]
+name = "cmod-studio"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[features]
+default = []
+standalone = [
+    "dep:clap",
+    "dep:reqwest",
+    "dep:tracing-subscriber",
+    "tokio/rt-multi-thread",
+    "tokio/macros",
+    "tokio/net",
+    "tokio/signal",
+]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["json"] }
+cmod-auth = { path = "../cmod-auth" }
+# `bundled` compiles SQLite from source (FTS5 and JSON1 included); no system libsqlite3 needed.
+# 0.40 is the newest line without a rust-version above this workspace's MSRV (1.85).
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
+
+clap = { version = "4", features = ["derive", "env"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }

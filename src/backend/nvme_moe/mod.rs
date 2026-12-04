@@ -1,9 +1,25 @@
 pub mod cache;
+#[cfg(feature = "nvme-cuda")]
+pub mod cuda;
+#[cfg(all(test, feature = "nvme-cuda"))]
+mod cuda_tests;
+pub mod deepseek41_common;
+#[cfg(feature = "nvme-cuda")]
+pub mod deepseek41_cuda;
+#[cfg(all(test, feature = "nvme-cuda"))]
+mod deepseek41_cuda_tests;
+#[cfg(feature = "nvme-cuda")]
+pub mod deepseek41_serve;
+pub mod deepseek41_tables;
 pub mod gemma4;
 pub mod gguf;
 pub mod metal;
+pub mod placement;
 pub mod quant;
 pub mod qwen4exp;
+pub mod qwen4exp_common;
+#[cfg(feature = "nvme-cuda")]
+pub mod qwen4exp_cuda;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -42,10 +58,217 @@ pub fn load_nvme_moe_backend(
     }
 }
 
-use crate::backend::nvme_moe::cache::{ExpertKey, NvmeExpertCache, SlotTensorOffsets};
+#[cfg(all(not(target_os = "macos"), feature = "nvme-cuda", feature = "native"))]
+pub fn load_nvme_moe_backend(
+    cfg: &crate::config::BackendConfig,
+    telemetry: Arc<crate::telemetry::TelemetryStore>,
+    vram_cache_mb: usize,
+) -> Result<Arc<dyn crate::backend::InferenceBackend>> {
+    let path = Path::new(cfg.model_path.trim());
+    let idx = gguf::GgufIndex::open(path)?;
+    let arch = idx
+        .kv
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    match arch {
+        "qwen4exp" => Ok(Arc::new(qwen4exp_cuda::Qwen4ExpCudaBackend::load(
+            cfg,
+            telemetry,
+            vram_cache_mb,
+        )?)),
+        "deepseek41" => Ok(Arc::new(deepseek41_serve::Ds41CudaBackend::load(
+            cfg,
+            telemetry,
+            vram_cache_mb,
+        )?)),
+        "gemma4" => bail!(
+            "Arsitektur 'gemma4' belum didukung pada CUDA (baru qwen4exp); gunakan Metal di macOS."
+        ),
+        other => bail!(
+            "Arsitektur NVMe-MoE '{}' belum didukung (CUDA: qwen4exp, deepseek41).",
+            other
+        ),
+    }
+}
+
+use crate::backend::nvme_moe::cache::{ExpertKey, NvmeExpertCache, ResolvedExpert, SlotTensorOffsets};
 use crate::backend::nvme_moe::gguf::GgufIndex;
-use crate::backend::nvme_moe::metal::MetalMoeDevice;
+use crate::backend::nvme_moe::gguf::{GgmlType, MoeModelPlan};
 use crate::backend::nvme_moe::quant::{geglu_fused_cpu, matvec_cpu_ref};
+
+/// Compute device abstraction used by `run_nvme_bench` (Metal on macOS, CUDA elsewhere).
+trait BenchDevice {
+    fn describe(&self) -> String;
+    /// Make freshly streamed experts visible to the GPU (no-op for zero-copy Metal; H2D for CUDA).
+    fn sync(&self, cache: &NvmeExpertCache, resolved: &[ResolvedExpert]) -> Result<u64>;
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_from_slot(
+        &self,
+        slot_idx: usize,
+        off: usize,
+        t: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()>;
+    fn exec_moe_layer_fused(
+        &self,
+        x: &[f32],
+        experts: &[(usize, SlotTensorOffsets, f32)],
+        out: &mut [f32],
+    ) -> Result<()>;
+}
+
+#[cfg(target_os = "macos")]
+impl BenchDevice for crate::backend::nvme_moe::metal::MetalMoeDevice {
+    fn describe(&self) -> String {
+        format!(
+            "{} (Metal, zero-copy, {} pre-wrapped StorageModeShared buffers)",
+            self.device_name(),
+            self.zero_copy_slot_count()
+        )
+    }
+    fn sync(&self, _c: &NvmeExpertCache, _r: &[ResolvedExpert]) -> Result<u64> {
+        Ok(0)
+    }
+    fn matvec_from_slot(&self, s: usize, o: usize, t: GgmlType, r: usize, c: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
+        crate::backend::nvme_moe::metal::MetalMoeDevice::matvec_from_slot(self, s, o, t, r, c, x, out)
+    }
+    fn exec_moe_layer_fused(&self, x: &[f32], e: &[(usize, SlotTensorOffsets, f32)], out: &mut [f32]) -> Result<()> {
+        crate::backend::nvme_moe::metal::MetalMoeDevice::exec_moe_layer_fused(self, x, e, out)
+    }
+}
+
+#[cfg(feature = "nvme-cuda")]
+impl BenchDevice for cuda::CudaMoeDevice {
+    fn describe(&self) -> String {
+        format!(
+            "{} (CUDA, {} device slots x {:.2} MB, H2D on miss)",
+            self.device_name(),
+            self.slot_count(),
+            self.slot_bytes() as f64 / 1_048_576.0
+        )
+    }
+    fn sync(&self, c: &NvmeExpertCache, r: &[ResolvedExpert]) -> Result<u64> {
+        self.sync_resolved(c, r)
+    }
+    fn matvec_from_slot(&self, s: usize, o: usize, t: GgmlType, r: usize, c: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
+        cuda::CudaMoeDevice::matvec_from_slot(self, s, o, t, r, c, x, out)
+    }
+    fn exec_moe_layer_fused(&self, x: &[f32], e: &[(usize, SlotTensorOffsets, f32)], out: &mut [f32]) -> Result<()> {
+        cuda::CudaMoeDevice::exec_moe_layer_fused(self, x, e, out)
+    }
+}
+
+#[allow(unused_variables)]
+fn make_bench_device(cache: &NvmeExpertCache, plan: &MoeModelPlan, ordinal: usize) -> Result<Box<dyn BenchDevice>> {
+    let max_embd = plan.embedding_length.max(256);
+    let max_ff = plan.expert_ffn_length.max(plan.shared_ffn_length).max(256);
+    #[cfg(target_os = "macos")]
+    {
+        let regions = cache.slot_raw_regions();
+        return Ok(Box::new(
+            crate::backend::nvme_moe::metal::MetalMoeDevice::new_with_zero_copy_slots(&regions, max_embd, max_ff)?,
+        ));
+    }
+    #[cfg(all(not(target_os = "macos"), feature = "nvme-cuda"))]
+    {
+        Ok(Box::new(cuda::CudaMoeDevice::from_cache(ordinal, cache, max_embd, max_ff)?))
+    }
+    #[cfg(all(not(target_os = "macos"), not(feature = "nvme-cuda")))]
+    {
+        bail!("nvme-bench memerlukan macOS (Metal) atau build dengan --features nvme-cuda")
+    }
+}
+
+/// VRAM kept free on every GPU for the CUDA context, kernels and scratch buffers.
+pub(crate) const GPU_RESERVE_MB: usize = 1536;
+
+/// GPU selection for `run_nvme_bench`.
+#[derive(Debug, Clone)]
+pub struct BenchGpuOptions {
+    /// Raw `--gpus` spec (`all` or `0,1`). `None` = flag not given: use env `CMOD_CUDA_DEVICE`
+    /// when set, otherwise every visible GPU.
+    pub gpus: Option<String>,
+    /// `auto` or first-layer ids of GPU #2.. (e.g. `24,36`).
+    pub layer_split: String,
+    /// `auto` (fastest card last) or `as-given`.
+    pub gpu_order: String,
+}
+
+impl Default for BenchGpuOptions {
+    fn default() -> Self {
+        Self { gpus: None, layer_split: "auto".into(), gpu_order: "auto".into() }
+    }
+}
+
+/// Parses `--gpus` (`all` or `0,1,2`).
+pub fn parse_gpu_list(s: &str) -> Result<Option<Vec<usize>>> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
+    let mut v = Vec::new();
+    for p in t.split(',') {
+        let n: usize = p.trim().parse().map_err(|_| anyhow::anyhow!("--gpus tidak valid: '{t}' (contoh: all atau 0,1)"))?;
+        if !v.contains(&n) {
+            v.push(n);
+        }
+    }
+    Ok(Some(v))
+}
+
+#[allow(unused_variables)]
+pub(crate) fn resolve_candidates(opts: &BenchGpuOptions) -> Result<Vec<placement::GpuCandidate>> {
+    #[cfg(target_os = "macos")]
+    {
+        // Apple Silicon: a single unified-memory GPU.
+        return Ok(vec![placement::GpuCandidate {
+            ordinal: 0,
+            name: "Apple GPU".into(),
+            free_bytes: 1usize << 40,
+            speed: 1.0,
+        }]);
+    }
+    #[cfg(all(not(target_os = "macos"), feature = "nvme-cuda"))]
+    {
+        let wanted: Option<Vec<usize>> = match &opts.gpus {
+            Some(spec) => parse_gpu_list(spec)?,
+            None => match std::env::var("CMOD_CUDA_DEVICE") {
+                Ok(v) => parse_gpu_list(&v)
+                    .map_err(|_| anyhow::anyhow!("CMOD_CUDA_DEVICE tidak valid: '{v}' (contoh: all atau 0,1)"))?,
+                Err(_) => None,
+            },
+        };
+        // Probe only the requested cards, so a broken or busy GPU outside the selection
+        // cannot block startup.
+        let out = cuda::probe_gpus(wanted.as_deref())?;
+        if out.is_empty() {
+            bail!("Tidak ada GPU CUDA yang bisa dipakai");
+        }
+        Ok(out
+            .into_iter()
+            .map(|g| placement::GpuCandidate {
+                ordinal: g.ordinal,
+                speed: g.speed(),
+                name: g.name,
+                free_bytes: g.free_bytes,
+            })
+            .collect())
+    }
+    #[cfg(all(not(target_os = "macos"), not(feature = "nvme-cuda")))]
+    {
+        bail!("nvme-bench memerlukan macOS (Metal) atau build dengan --features nvme-cuda")
+    }
+}
+
+struct Shard {
+    a: placement::Assignment,
+    cache: NvmeExpertCache,
+    dev: Box<dyn BenchDevice>,
+}
 
 /// Runs M1+M2 verification & live benchmark on any MoE `.gguf` file (zero disk duplication):
 /// 1. Parses GGUF header & prints resident VRAM vs streamable NVMe expert layout
@@ -58,6 +281,7 @@ pub fn run_nvme_bench(
     sim_tokens: usize,
     direct_io: bool,
     io_threads: usize,
+    gpu_opts: &BenchGpuOptions,
 ) -> Result<()> {
     let t_idx = Instant::now();
     let idx = GgufIndex::open(model_path)?;
@@ -111,40 +335,58 @@ pub fn run_nvme_bench(
     );
     println!("  Quant Types   : {:?}", plan.quant_histogram);
 
-    let cache = NvmeExpertCache::new(plan.clone(), vram_cache_mb, direct_io, io_threads)?;
-    let regions = cache.slot_raw_regions();
-    let metal_dev = MetalMoeDevice::new_with_zero_copy_slots(
-        &regions,
-        plan.embedding_length.max(256),
-        plan.expert_ffn_length.max(plan.shared_ffn_length).max(256),
+    let cands = resolve_candidates(gpu_opts)?;
+    let layer_ids: Vec<usize> = plan.layers.iter().map(|l| l.layer).collect();
+    let assignments = placement::place(
+        &cands,
+        placement::GpuOrder::parse(&gpu_opts.gpu_order)?,
+        &placement::LayerSplit::parse(&gpu_opts.layer_split)?,
+        &layer_ids,
+        vram_cache_mb,
+        GPU_RESERVE_MB,
+        NvmeExpertCache::min_budget_mb(&plan),
     )?;
 
-    println!(
-        "\n=== Zero-Copy Unified Memory Pool & Metal GPU ==="
-    );
-    println!("  GPU Device    : {}", metal_dev.device_name());
-    println!(
-        "  VRAM Cache    : {} slots x {:.2} MB = {:.2} GB  (Direct I/O F_NOCACHE={})",
-        cache.capacity(),
-        cache.slot_bytes() as f64 / 1_048_576.0,
-        (cache.capacity() * cache.slot_bytes()) as f64 / 1_073_741_824.0,
-        cache.direct_io_enabled()
-    );
-    println!(
-        "  Zero-Copy MTL : {} pre-wrapped StorageModeShared buffers",
-        metal_dev.zero_copy_slot_count()
-    );
+    println!("\n=== GPU Placement (pipeline layer split, {} GPU) ===", assignments.len());
+    let mut shards: Vec<Shard> = Vec::with_capacity(assignments.len());
+    for a in assignments {
+        let cache = NvmeExpertCache::new(plan.clone(), a.cache_mb, direct_io, io_threads)?;
+        let dev = make_bench_device(&cache, &plan, a.ordinal)?;
+        let last = if a.end_layer == usize::MAX { "end".to_string() } else { (a.end_layer - 1).to_string() };
+        println!(
+            "  GPU {}: layers {}..{} ({} layers)  |  {}",
+            a.ordinal,
+            a.first_layer,
+            last,
+            a.n_layers,
+            dev.describe()
+        );
+        println!(
+            "         expert cache {} slots x {:.2} MB = {:.2} GB  (budget {} MB, Direct I/O={})",
+            cache.capacity(),
+            cache.slot_bytes() as f64 / 1_048_576.0,
+            (cache.capacity() * cache.slot_bytes()) as f64 / 1_073_741_824.0,
+            a.cache_mb,
+            cache.direct_io_enabled()
+        );
+        shards.push(Shard { a, cache, dev });
+    }
 
     // --- 1. Bit-Exact Kernel Verification (Metal GPU vs CPU Reference) ---
-    println!("\n=== Metal GPU vs CPU Golden Kernel Verification ===");
+    println!("\n=== GPU vs CPU Golden Kernel Verification ===");
     let test_x: Vec<f32> = (0..plan.embedding_length)
         .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.01)
         .collect();
 
-    // Verify Layer 0 Expert 0 (typically IQ3_S + IQ4_NL) AND last layer if different quant (e.g. Q8_0)
-    let mut verify_layers = vec![plan.layers[0].layer];
-    if let Some(alt) = plan.layers.iter().find(|l| {
-        l.gate_up_type != plan.layers[0].gate_up_type || l.down_type != plan.layers[0].down_type
+    for shard in &shards {
+    let cache = &shard.cache;
+    let dev = &*shard.dev;
+    let mine: Vec<_> = plan.layers.iter().filter(|l| shard.a.owns(l.layer)).collect();
+    println!("  -- GPU {} ({} layers) --", shard.a.ordinal, mine.len());
+    // Verify the first owned layer AND the first layer with a different quant (e.g. Q8_0)
+    let mut verify_layers = vec![mine[0].layer];
+    if let Some(alt) = mine.iter().find(|l| {
+        l.gate_up_type != mine[0].gate_up_type || l.down_type != mine[0].down_type
     }) {
         verify_layers.push(alt.layer);
     }
@@ -155,6 +397,7 @@ pub fn run_nvme_bench(
             expert: 0,
         };
         let loaded = cache.fetch_experts_batch(&[key])?;
+        dev.sync(cache, &loaded)?;
         let r = loaded[0];
         if let SlotTensorOffsets::FusedGateUp {
             gate_up_offset,
@@ -166,7 +409,7 @@ pub fn run_nvme_bench(
             let mut gpu_gu = vec![0.0f32; gate_up.rows as usize];
             let mut cpu_gu = vec![0.0f32; gate_up.rows as usize];
 
-            metal_dev.matvec_from_slot(
+            dev.matvec_from_slot(
                 r.slot_idx,
                 gate_up_offset,
                 gate_up.ggml_type,
@@ -203,7 +446,7 @@ pub fn run_nvme_bench(
 
             let mut gpu_dn = vec![0.0f32; down.rows as usize];
             let mut cpu_dn = vec![0.0f32; down.rows as usize];
-            metal_dev.matvec_from_slot(
+            dev.matvec_from_slot(
                 r.slot_idx,
                 down_offset,
                 down.ggml_type,
@@ -236,7 +479,7 @@ pub fn run_nvme_bench(
 
             // Also verify full fused Metal command buffer (gate_up -> GeGLU -> down -> accum)
             let mut gpu_fused = vec![0.0f32; plan.embedding_length];
-            metal_dev.exec_moe_layer_fused(&test_x, &[(r.slot_idx, r.offsets, 0.5)], &mut gpu_fused)?;
+            dev.exec_moe_layer_fused(&test_x, &[(r.slot_idx, r.offsets, 0.5)], &mut gpu_fused)?;
             let cpu_scaled: Vec<f32> = cpu_dn.iter().map(|v| v * 0.5).collect();
             let (max_err_f, cos_f) = compare_vectors(&gpu_fused, &cpu_scaled);
             println!(
@@ -257,7 +500,7 @@ pub fn run_nvme_bench(
         {
             let mut gpu_gate = vec![0.0f32; gate.rows as usize];
             let mut cpu_gate = vec![0.0f32; gate.rows as usize];
-            metal_dev.matvec_from_slot(
+            dev.matvec_from_slot(
                 r.slot_idx,
                 gate_offset,
                 gate.ggml_type,
@@ -290,7 +533,7 @@ pub fn run_nvme_bench(
 
             let mut gpu_up = vec![0.0f32; up.rows as usize];
             let mut cpu_up = vec![0.0f32; up.rows as usize];
-            metal_dev.matvec_from_slot(
+            dev.matvec_from_slot(
                 r.slot_idx,
                 up_offset,
                 up.ggml_type,
@@ -330,7 +573,7 @@ pub fn run_nvme_bench(
 
             let mut gpu_dn = vec![0.0f32; down.rows as usize];
             let mut cpu_dn = vec![0.0f32; down.rows as usize];
-            metal_dev.matvec_from_slot(
+            dev.matvec_from_slot(
                 r.slot_idx,
                 down_offset,
                 down.ggml_type,
@@ -362,7 +605,7 @@ pub fn run_nvme_bench(
             );
 
             let mut gpu_fused = vec![0.0f32; plan.embedding_length];
-            metal_dev.exec_moe_layer_fused(&test_x, &[(r.slot_idx, r.offsets, 0.5)], &mut gpu_fused)?;
+            dev.exec_moe_layer_fused(&test_x, &[(r.slot_idx, r.offsets, 0.5)], &mut gpu_fused)?;
             let cpu_scaled: Vec<f32> = cpu_dn.iter().map(|v| v * 0.5).collect();
             let (max_err_f, cos_f) = compare_vectors(&gpu_fused, &cpu_scaled);
             println!(
@@ -373,6 +616,7 @@ pub fn run_nvme_bench(
                 if cos_f > 0.99999 { "PASS" } else { "FAIL" }
             );
         }
+    }
     }
 
     // --- 2. Realistic Zipf MoE Multi-Token Streaming + Metal Compute Benchmark ---
@@ -409,12 +653,14 @@ pub fn run_nvme_bench(
     };
 
     println!(
-        "\n=== Live NVMe Streaming + Metal Compute Benchmark ({tokens} tokens x {} layers x top-{top_k}) ===",
+        "\n=== Live NVMe Streaming + GPU Compute Benchmark ({tokens} tokens x {} layers x top-{top_k}) ===",
         plan.layers.len()
     );
 
-    let mut total_io_secs = 0.0f64;
-    let mut total_gpu_secs = 0.0f64;
+    let n_sh = shards.len();
+    let mut io_secs = vec![0.0f64; n_sh];
+    let mut gpu_secs = vec![0.0f64; n_sh];
+    let mut hops = 0u64;
     let mut layer_out = vec![0.0f32; plan.embedding_length];
     let bench_start = Instant::now();
 
@@ -422,69 +668,108 @@ pub fn run_nvme_bench(
         let tok_t0 = Instant::now();
         let mut tok_io = 0.0;
         let mut tok_gpu = 0.0;
+        let mut prev: Option<usize> = None;
         for l in &plan.layers {
+            let si = shards.iter().position(|s| s.a.owns(l.layer)).unwrap_or(n_sh - 1);
+            if prev.is_some() && prev != Some(si) {
+                hops += 1; // activation crosses GPUs here (embd floats, via host in this bench)
+            }
+            prev = Some(si);
+            let sh = &shards[si];
             let keys = pick_experts(l.layer);
             let t_io = Instant::now();
-            let resolved = cache.fetch_experts_batch(&keys)?;
-            tok_io += t_io.elapsed().as_secs_f64();
+            let resolved = sh.cache.fetch_experts_batch(&keys)?;
+            sh.dev.sync(&sh.cache, &resolved)?; // H2D upload is counted as I/O time
+            let io = t_io.elapsed().as_secs_f64();
+            io_secs[si] += io;
+            tok_io += io;
 
             let dispatch_list: Vec<(usize, SlotTensorOffsets, f32)> = resolved
                 .iter()
                 .map(|r| (r.slot_idx, r.offsets, 1.0 / top_k as f32))
                 .collect();
             let t_gpu = Instant::now();
-            metal_dev.exec_moe_layer_fused(&test_x, &dispatch_list, &mut layer_out)?;
-            tok_gpu += t_gpu.elapsed().as_secs_f64();
+            sh.dev.exec_moe_layer_fused(&test_x, &dispatch_list, &mut layer_out)?;
+            let g = t_gpu.elapsed().as_secs_f64();
+            gpu_secs[si] += g;
+            tok_gpu += g;
         }
-        total_io_secs += tok_io;
-        total_gpu_secs += tok_gpu;
         let tok_ms = tok_t0.elapsed().as_secs_f64() * 1000.0;
         if tok < 3 || tok + 1 == tokens {
-            let st = cache.stats();
+            let (mut cached, mut cap, mut hits, mut misses) = (0usize, 0usize, 0u64, 0u64);
+            for s in &shards {
+                let st = s.cache.stats();
+                cached += st.cached_experts;
+                cap += st.capacity_experts;
+                hits += st.hits;
+                misses += st.misses;
+            }
+            let hit_pct = if hits + misses > 0 { hits as f64 * 100.0 / (hits + misses) as f64 } else { 0.0 };
             println!(
-                "  Token {:2}/{}: {:.1} ms  (NVMe IO {:.1} ms | Metal GPU {:.1} ms)  |  Cache {}/{} ({:.1}% hit)",
+                "  Token {:2}/{}: {:.1} ms  (NVMe IO {:.1} ms | GPU {:.1} ms)  |  Cache {}/{} ({:.1}% hit)",
                 tok + 1,
                 tokens,
                 tok_ms,
                 tok_io * 1000.0,
                 tok_gpu * 1000.0,
-                st.cached_experts,
-                st.capacity_experts,
-                st.hit_rate_pct
+                cached,
+                cap,
+                hit_pct
             );
         }
     }
 
     let total_secs = bench_start.elapsed().as_secs_f64().max(0.001);
-    let st = cache.stats();
-    let nvme_gb = st.nvme_bytes_read as f64 / 1_073_741_824.0;
-    let effective_nvme_gbs = if total_io_secs > 0.001 {
-        nvme_gb / total_io_secs
-    } else {
-        0.0
-    };
+    let total_io: f64 = io_secs.iter().sum();
+    let total_gpu: f64 = gpu_secs.iter().sum();
     let expert_tps = tokens as f64 / total_secs;
 
     println!("\n=== Ringkasan Benchmark ===");
+    let (mut all_hits, mut all_misses, mut all_bytes) = (0u64, 0u64, 0u64);
+    for (i, s) in shards.iter().enumerate() {
+        let st = s.cache.stats();
+        all_hits += st.hits;
+        all_misses += st.misses;
+        all_bytes += st.nvme_bytes_read;
+        let gb = st.nvme_bytes_read as f64 / 1_073_741_824.0;
+        println!(
+            "  GPU {} (layers {}, cache {}/{} experts, {:.2}/{:.2} GB)",
+            s.a.ordinal,
+            s.a.n_layers,
+            st.cached_experts,
+            st.capacity_experts,
+            st.vram_used_mb / 1024.0,
+            st.vram_budget_mb / 1024.0
+        );
+        println!(
+            "      hit {:.1}% (hits={}, misses={}, avg miss={} us)  |  NVMe {:.2} GB @ {:.2} GB/s  |  IO {:.1} ms/tok  GPU {:.1} ms/tok",
+            st.hit_rate_pct,
+            st.hits,
+            st.misses,
+            st.avg_miss_us,
+            gb,
+            if io_secs[i] > 0.001 { gb / io_secs[i] } else { 0.0 },
+            io_secs[i] / tokens as f64 * 1000.0,
+            gpu_secs[i] / tokens as f64 * 1000.0
+        );
+    }
+    let hit_pct = if all_hits + all_misses > 0 {
+        all_hits as f64 * 100.0 / (all_hits + all_misses) as f64
+    } else {
+        0.0
+    };
+    let nvme_gb = all_bytes as f64 / 1_073_741_824.0;
     println!(
-        "  VRAM Experts Cached : {}/{} ({:.2} GB / {:.2} GB budget)",
-        st.cached_experts,
-        st.capacity_experts,
-        st.vram_used_mb / 1024.0,
-        st.vram_budget_mb / 1024.0
+        "  Total Cache Hit Rate: {:.1}%  |  NVMe Direct I/O {:.2} GB read ({:.2} GB/s over IO time)",
+        hit_pct,
+        nvme_gb,
+        if total_io > 0.001 { nvme_gb / total_io } else { 0.0 }
     );
     println!(
-        "  Cache Hit Rate      : {:.1}%  (hits={}, misses={}, avg miss={} us)",
-        st.hit_rate_pct, st.hits, st.misses, st.avg_miss_us
-    );
-    println!(
-        "  NVMe Direct I/O     : {:.2} GB read  |  {:.2} GB/s sustained read bandwidth",
-        nvme_gb, effective_nvme_gbs
-    );
-    println!(
-        "  Time Split          : NVMe IO {:.1} ms/tok  |  Metal GPU FFN {:.1} ms/tok",
-        (total_io_secs / tokens as f64) * 1000.0,
-        (total_gpu_secs / tokens as f64) * 1000.0
+        "  Time Split          : NVMe IO {:.1} ms/tok  |  GPU FFN {:.1} ms/tok  |  GPU hops {:.0}/tok",
+        total_io / tokens as f64 * 1000.0,
+        total_gpu / tokens as f64 * 1000.0,
+        hops as f64 / tokens as f64
     );
     println!(
         "  MoE Expert Ceiling  : {:.2} tok/s  (belum termasuk resident attention ~3-5 ms/tok)",
@@ -504,10 +789,11 @@ fn compare_vectors(a: &[f32], b: &[f32]) -> (f32, f64) {
         na += (x as f64) * (x as f64);
         nb += (y as f64) * (y as f64);
     }
+    // An all-zero output on either side verifies nothing, so it must not count as a PASS.
     let cos = if na > 0.0 && nb > 0.0 {
         dot / (na.sqrt() * nb.sqrt())
     } else {
-        1.0
+        0.0
     };
     (max_err, cos)
 }

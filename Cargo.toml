@@ -6,6 +6,10 @@ rust-version = "1.85"
 description = "Standalone multi-GPU Local Document Intelligence inference gateway & supervisor for cmod with native OpenAI and Anthropic APIs"
 license = "MIT"
 
+[workspace]
+members = [".", "crates/cmod-auth", "crates/cmod-studio"]
+resolver = "2"
+
 [[bin]]
 name = "cmod-inference"
 path = "src/main.rs"
@@ -15,12 +19,18 @@ name = "cmod_inference"
 path = "src/lib.rs"
 
 [features]
-default = []
+# `studio` = built-in web UI + SQLite chat history (crates/cmod-studio). Engine-only: --no-default-features.
+default = ["studio"]
+studio = ["dep:cmod-studio"]
 native = ["dep:llama-cpp-2"]
 grammar = ["native", "llama-cpp-2/llguidance", "dep:llguidance", "dep:toktrie"]
 multimodal = ["native", "llama-cpp-2/mtmd"]
 metal = ["native", "grammar", "llama-cpp-2/metal"]
 cuda = ["native", "grammar", "llama-cpp-2/cuda"]
+# CUDA backend for NVMe-MoE only (cudarc + NVRTC, no llama.cpp build required).
+# Separate from `cuda` so a llama.cpp CUDA build does not pull in cudarc; combine: --features "cuda nvme-cuda".
+# cudarc is pinned to the CUDA 13.1 API (`cuda-13010`); with dynamic-loading it only needs a driver at runtime.
+nvme-cuda = ["dep:cudarc"]
 rocm = ["native", "grammar", "llama-cpp-2/rocm"]
 vulkan = ["native", "grammar", "llama-cpp-2/vulkan"]
 
@@ -31,10 +41,13 @@ axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["clock"] }
+cmod-auth = { path = "crates/cmod-auth" }
+cmod-studio = { path = "crates/cmod-studio", optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.28"
 futures = "0.3"
 half = "2"
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
 libc = "0.2"
 llama-cpp-2 = { version = "0.1.161", optional = true }
 llguidance = { version = "1.7.5", optional = true }
@@ -42,7 +55,7 @@ ratatui = "0.29"
 toktrie = { version = "1.7.5", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 sysinfo = "0.38"
 thiserror = "2"
@@ -65,3 +78,7 @@ tokio = { version = "1", features = ["full"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Bundled llama.cpp lacks the Qwen4 pre-tokenizer; see third_party/llama-cpp-sys-2/CMOD_PATCHES.md.
+[patch.crates-io]
+llama-cpp-sys-2 = { path = "third_party/llama-cpp-sys-2" }

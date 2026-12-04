@@ -12,7 +12,6 @@ pub mod scanner;
 pub mod scheduler;
 pub mod telemetry;
 pub mod tui;
-pub mod ui;
 
 use std::sync::Arc;
 
@@ -65,11 +64,14 @@ fn build_cors_layer(cfg: &ServerConfig) -> CorsLayer {
     }
 }
 
+/// The engine's own routes. The web UI is not part of the engine: with the `studio` feature,
+/// `main` merges `cmod_studio::router` (which owns `/`) into this router.
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config.server);
-    Router::new()
-        // Built-in Web GUI (Chat Playground + Live Monitor + Model Manager + Setup)
-        .route("/", get(ui::index))
+    let router = Router::new();
+    #[cfg(not(feature = "studio"))]
+    let router = router.route("/", get(engine_only_index));
+    router
         // OpenAI-compatible API
         .route("/v1/chat/completions", post(protocol::openai::chat_completions))
         .route("/v1/embeddings", post(protocol::openai::embeddings))
@@ -93,4 +95,10 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(not(feature = "studio"))]
+async fn engine_only_index() -> &'static str {
+    "cmod-inference engine. The web UI is not built in (cargo feature `studio`); \
+     run `cmod-studio --engine <this URL>` or use the API at /v1.\n"
 }

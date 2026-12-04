@@ -20,7 +20,9 @@ mod imp {
     use crate::backend::nvme_moe::cache::{ExpertKey, NvmeExpertCache, SlotTensorOffsets};
     use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan};
     use crate::backend::nvme_moe::metal::MetalMoeDevice;
-    use crate::backend::nvme_moe::quant::dequant_row_iq4_nl;
+    use crate::backend::nvme_moe::qwen4exp_common::{
+        dequant_ple_row, format_qwen4, is_qwen4_template, pick_pair, IndexerParams, IndexerState, LayerPack,
+    };
     use crate::backend::parser::NativeOutputParser;
     use crate::backend::{BackendHealth, EventStream, InferenceBackend};
     use crate::config::BackendConfig;
@@ -79,7 +81,16 @@ mod imp {
             wo: TensorRef,
             q_norm: TensorRef,
             k_norm: TensorRef,
+            indexer: Option<QsaIndexerRefs>,
         },
+    }
+
+    /// Lightning-indexer weights of one QSA layer (`k_norm` is applied on the host when pooling).
+    struct QsaIndexerRefs {
+        q_proj: TensorRef,
+        k_proj: TensorRef,
+        q_norm: TensorRef,
+        k_norm_host: Vec<f32>,
     }
 
     struct Qwen4LayerResident {
@@ -138,6 +149,10 @@ mod imp {
         ple_layer_multipliers: Vec<u64>,
         ple_head_vocab_sizes: Vec<u64>,
         ple_head_offsets: Vec<u64>,
+        /// GGUF ships the Qwen4 chat template (reasoning-effort system line, `<think>` opener).
+        qwen4_template: bool,
+        /// QSA lightning indexer (models with `indexer.*` tensors); `None` = dense attention.
+        indexer: Option<IndexerParams>,
     }
 
     struct Qwen4Scratch {
@@ -172,6 +187,10 @@ mod imp {
         qsa_k: Buffer,
         qsa_v: Buffer,
         qsa_attn_tmp: Buffer,
+        // Lightning indexer: query (n_head x head_dim) and the selected cells (u32)
+        idx_q: Buffer,
+        idx_k: Buffer,
+        idx_sel: Buffer,
         // Shared block out / MoE / LM Head
         blk_out: Buffer,
         router_logits: Buffer,
@@ -194,6 +213,7 @@ mod imp {
         expert_cache: Arc<NvmeExpertCache>,
         metal: MetalMoeDevice,
         tok_embd_buf: Buffer,
+        tok_embd_type: GgmlType,
         output_buf: Buffer,
         output_type: GgmlType,
         hc_head_buf: Buffer,
@@ -301,12 +321,19 @@ mod imp {
             let ssm_d_state = get_u32("qwen4exp.ssm.state_size", 128);
             let ssm_n_group = get_u32("qwen4exp.ssm.group_count", 16);
             let ssm_dt_rank = get_u32("qwen4exp.ssm.time_step_rank", 48);
+            // GDN in-projection rows: q and k (state * groups each) plus v (inner).
+            let gdn_qkv_rows = ssm_d_state * ssm_n_group * 2 + ssm_d_inner;
 
             let ple_ngram_size = get_u32("qwen4exp.ple.ngram_size", 3) as usize;
             let ple_heads_per_ngram = get_u32("qwen4exp.ple.heads_per_ngram", 8) as usize;
             let ple_head_dim = get_u32("qwen4exp.embedding_length_per_layer_input", 160) as usize;
             let ple_conv_kernel = get_u32("qwen4exp.ple.conv_kernel", 4);
             let ple_eos_token_id = get_u32("qwen4exp.ple.eos_token_id", 248044) as i64;
+            let qwen4_template = idx
+                .kv
+                .get("tokenizer.chat_template")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_qwen4_template);
             let ple_layer_multipliers = idx
                 .kv
                 .get("qwen4exp.ple.layer_multipliers")
@@ -334,6 +361,48 @@ mod imp {
             let n_vocab = output_info.dims[1] as u32;
             let output_type = output_info.ggml_type;
             let max_ctx = cfg.max_model_len.clamp(512, 32_768);
+            // QSA lightning indexer: every QSA layer pools its indexer keys in blocks of one shared
+            // compress ratio and attends to the `top_k` best cells plus the incomplete tail.
+            let has_indexer = plan.tensors.keys().any(|k| k.ends_with(".indexer.k_proj.weight"));
+            let indexer = if has_indexer {
+                let ratios = idx
+                    .kv
+                    .get("qwen4exp.attention.compress_ratios")
+                    .and_then(|v| v.as_u64_vec())
+                    .unwrap_or_default();
+                let mut kpool = 0u64;
+                for &r in ratios.iter().filter(|&&r| r > 0) {
+                    if kpool != 0 && r != kpool {
+                        bail!("Layer QSA harus memakai satu compress ratio, dapat {kpool} dan {r}");
+                    }
+                    kpool = r;
+                }
+                let p = IndexerParams {
+                    n_head: get_u32("qwen4exp.attention.indexer.head_count", 0) as usize,
+                    head_dim: get_u32("qwen4exp.attention.indexer.key_length", 0) as usize,
+                    top_k: get_u32("qwen4exp.attention.indexer.top_k", 0) as usize,
+                    kpool: kpool as usize,
+                    n_rot,
+                    rope_base,
+                    eps: rms_eps,
+                };
+                if p.n_head == 0 || p.head_dim == 0 || p.head_dim > 512 || p.top_k == 0 {
+                    bail!("Hparam indexer tidak valid: {p:?}");
+                }
+                if p.kpool < 2 || p.top_k % p.kpool != 0 {
+                    bail!("Indexer QSA butuh compress ratio > 1 yang membagi top_k, dapat {} dan {}", p.kpool, p.top_k);
+                }
+                Some(p)
+            } else {
+                None
+            };
+            let tok_embd_type = tok_embd_info.ggml_type;
+            if !matches!(tok_embd_type, GgmlType::Q8_0 | GgmlType::Q6K) {
+                bail!("token_embd.weight bertipe {tok_embd_type:?}; engine qwen4exp Metal mendukung Q8_0 atau Q6_K");
+            }
+            if tok_embd_type == GgmlType::Q6K && tok_embd_info.dims[0] % 256 != 0 {
+                bail!("token_embd.weight Q6_K butuh n_embd kelipatan 256");
+            }
 
             let hparams = Qwen4Hparams {
                 n_embd,
@@ -363,6 +432,8 @@ mod imp {
                 ple_layer_multipliers,
                 ple_head_vocab_sizes,
                 ple_head_offsets,
+                qwen4_template,
+                indexer,
             };
 
             info!(
@@ -422,12 +493,6 @@ mod imp {
                 Ok(buf)
             };
 
-            if tok_embd_info.ggml_type != GgmlType::Q8_0 {
-                bail!(
-                    "token_embd.weight bertipe {:?}; saat ini engine qwen4exp NVMe-MoE membutuhkan Q8_0 (mis. UD-Q4_K_XL)",
-                    tok_embd_info.ggml_type
-                );
-            }
             let tok_embd_buf = read_raw_buf(tok_embd_info)?;
             let output_buf = read_raw_buf(output_info)?;
 
@@ -497,71 +562,91 @@ mod imp {
                     plan.tensors.get(&format!("blk.{l}.{suffix}"))
                 };
 
-                let mut list: Vec<&GgufTensorInfo> = vec![
-                    req_t("hc_attn_norm.weight")?,
-                    req_t("hc_attn_down.weight")?,
-                    req_t("hc_attn_up.weight")?,
-                    req_t("hc_attn_inject.weight")?,
-                    req_t("hc_ffn_norm.weight")?,
-                    req_t("hc_ffn_down.weight")?,
-                    req_t("hc_ffn_up.weight")?,
-                    req_t("hc_ffn_inject.weight")?,
-                    req_t("ffn_gate_inp.weight")?,
-                ];
+                // Merged `[a | b]` weight if the converter wrote one, else the two separate tensors.
+                let mut pk = LayerPack::default();
+                let pick = |merged: &str, a: &str, b: &str| pick_pair(|n| plan.tensors.get(n), l, merged, a, b);
+                pk.one(req_t("hc_attn_norm.weight")?);
+                pk.pair(pick("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight")?, hc_lr, hc)?;
+                pk.one(req_t("hc_attn_up.weight")?);
+                pk.one(req_t("hc_ffn_norm.weight")?);
+                pk.pair(pick("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight")?, hc_lr, hc)?;
+                pk.one(req_t("hc_ffn_up.weight")?);
+                pk.one(req_t("ffn_gate_inp.weight")?);
 
                 let has_ple = opt_t("ple_key.weight").is_some();
-                let ple_start = list.len();
+                let ple_start = pk.len();
                 if has_ple {
-                    list.push(req_t("ple_key.weight")?);
-                    list.push(req_t("ple_value.weight")?);
-                    list.push(req_t("ple_norm_key.weight")?);
-                    list.push(req_t("ple_norm_query.weight")?);
-                    list.push(req_t("ple_norm_conv.weight")?);
-                    list.push(req_t("ple_conv1d.weight")?);
+                    pk.one(req_t("ple_key.weight")?);
+                    pk.one(req_t("ple_value.weight")?);
+                    pk.one(req_t("ple_norm_key.weight")?);
+                    pk.one(req_t("ple_norm_query.weight")?);
+                    pk.one(req_t("ple_norm_conv.weight")?);
+                    pk.one(req_t("ple_conv1d.weight")?);
                 }
 
-                let is_gdn = opt_t("attn_qkv.weight").is_some();
-                let attn_start = list.len();
+                // Recurrent (GDN) layers are the ones with SSM tensors; full-attention (QSA) the rest.
+                let is_gdn = opt_t("ssm_a").is_some();
+                let attn_start = pk.len();
                 if is_gdn {
-                    list.push(req_t("attn_qkv.weight")?);
-                    list.push(req_t("attn_gate.weight")?);
-                    list.push(req_t("ssm_conv1d.weight")?);
-                    list.push(req_t("ssm_dt.bias")?);
-                    list.push(req_t("ssm_a")?);
-                    list.push(req_t("ssm_beta.weight")?);
-                    list.push(req_t("ssm_alpha.weight")?);
-                    list.push(req_t("ssm_norm.weight")?);
-                    list.push(req_t("ssm_out.weight")?);
+                    pk.pair(pick("attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight")?, gdn_qkv_rows, ssm_d_inner)?;
+                    pk.one(req_t("ssm_conv1d.weight")?);
+                    pk.one(req_t("ssm_dt.bias")?);
+                    pk.one(req_t("ssm_a")?);
+                    pk.pair(pick("ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight")?, ssm_dt_rank, ssm_dt_rank)?;
+                    pk.one(req_t("ssm_norm.weight")?);
+                    pk.one(req_t("ssm_out.weight")?);
                 } else {
-                    list.push(req_t("attn_q.weight")?);
-                    list.push(req_t("attn_k.weight")?);
-                    list.push(req_t("attn_v.weight")?);
-                    list.push(req_t("attn_output.weight")?);
-                    list.push(req_t("attn_q_norm.weight")?);
-                    list.push(req_t("attn_k_norm.weight")?);
+                    pk.one(req_t("attn_q.weight")?);
+                    pk.one(req_t("attn_k.weight")?);
+                    pk.one(req_t("attn_v.weight")?);
+                    pk.one(req_t("attn_output.weight")?);
+                    pk.one(req_t("attn_q_norm.weight")?);
+                    pk.one(req_t("attn_k_norm.weight")?);
                 }
+                let idx_start = pk.len();
+                let idx_k_norm = if !is_gdn && hparams.indexer.is_some() {
+                    pk.one(req_t("indexer.q_proj.weight")?);
+                    pk.one(req_t("indexer.k_proj.weight")?);
+                    pk.one(req_t("indexer.q_norm.weight")?);
+                    let raw = read_tensor_as_f32_bytes(&shard_files, req_t("indexer.k_norm.weight")?)?;
+                    Some(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>())
+                } else {
+                    None
+                };
 
                 let has_shexp = opt_t("ffn_up_shexp.weight").is_some();
-                let shexp_start = list.len();
+                let shexp_start = pk.len();
                 if has_shexp {
-                    list.push(req_t("ffn_gate_inp_shexp.weight")?);
-                    list.push(req_t("ffn_gate_shexp.weight")?);
-                    list.push(req_t("ffn_up_shexp.weight")?);
-                    list.push(req_t("ffn_down_shexp.weight")?);
+                    pk.one(req_t("ffn_gate_inp_shexp.weight")?);
+                    pk.one(req_t("ffn_gate_shexp.weight")?);
+                    pk.one(req_t("ffn_up_shexp.weight")?);
+                    pk.one(req_t("ffn_down_shexp.weight")?);
                 }
 
-                let (buf, refs) = pack_tensors(&list)?;
+                let (buf, packed_refs) = pack_tensors(&pk.list)?;
+                let refs = pk
+                    .want
+                    .iter()
+                    .map(|&(i, sub)| -> Result<TensorRef> {
+                        let t = packed_refs[i];
+                        Ok(match sub {
+                            None => t,
+                            Some((first, n)) => TensorRef { offset: t.offset + pk.row_offset(i, first)?, rows: n, ..t },
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // order pushed above: norm, down, inject, up (x2), router
                 let hc_attn = HcRefs {
                     norm: refs[0],
                     down: refs[1],
-                    up: refs[2],
-                    inject: Some(refs[3]),
+                    up: refs[3],
+                    inject: Some(refs[2]),
                 };
                 let hc_ffn = HcRefs {
                     norm: refs[4],
                     down: refs[5],
-                    up: refs[6],
-                    inject: Some(refs[7]),
+                    up: refs[7],
+                    inject: Some(refs[6]),
                 };
                 let router_weight = refs[8];
                 let ple = if has_ple {
@@ -596,6 +681,12 @@ mod imp {
                         wo: refs[attn_start + 3],
                         q_norm: refs[attn_start + 4],
                         k_norm: refs[attn_start + 5],
+                        indexer: idx_k_norm.map(|k_norm_host| QsaIndexerRefs {
+                            q_proj: refs[idx_start],
+                            k_proj: refs[idx_start + 1],
+                            q_norm: refs[idx_start + 2],
+                            k_norm_host,
+                        }),
                     }
                 };
                 let (shexp_gate_inp, shexp_gate, shexp_up, shexp_down) = if has_shexp {
@@ -648,6 +739,7 @@ mod imp {
                 expert_cache,
                 metal,
                 tok_embd_buf,
+                tok_embd_type,
                 output_buf,
                 output_type,
                 hc_head_buf,
@@ -759,6 +851,9 @@ mod imp {
             qsa_k: m.alloc_shared_f32(qsa_kv),
             qsa_v: m.alloc_shared_f32(qsa_kv),
             qsa_attn_tmp: m.alloc_shared_f32(qsa_q),
+            idx_q: m.alloc_shared_f32(hp.indexer.map_or(1, |p| p.n_head * p.head_dim)),
+            idx_k: m.alloc_shared_f32(hp.indexer.map_or(1, |p| p.head_dim)),
+            idx_sel: m.alloc_shared_bytes(4 * hp.indexer.map_or(1, |p| p.max_selected())),
             blk_out: m.alloc_shared_f32(embd),
             router_logits: m.alloc_shared_f32(hp.n_expert),
             moe_out: m.alloc_shared_f32(embd),
@@ -817,15 +912,7 @@ mod imp {
                 let row = (mixed % hp.ple_head_vocab_sizes[h_i]) + hp.ple_head_offsets[h_i];
                 inner.expert_cache.read_lazy_row(table, row, &mut raw_row)?;
                 let dst = &mut out_slice[h_i * head_dim..(h_i + 1) * head_dim];
-                match table.ggml_type {
-                    GgmlType::IQ4NL => dequant_row_iq4_nl(&raw_row, dst),
-                    GgmlType::F32 => {
-                        for (i, c) in raw_row.chunks_exact(4).enumerate() {
-                            dst[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        }
-                    }
-                    other => bail!("Tipe PLE table {:?} belum didukung", other),
-                }
+                dequant_ple_row(table.ggml_type, &raw_row, dst)?;
             }
         }
         Ok(())
@@ -842,6 +929,8 @@ mod imp {
         sh_scalar: &'a Buffer,
         router_logits: &'a Buffer,
         ple_emb: &'a Buffer,
+        /// This token's raw lightning-indexer key (read back on the host after the layer).
+        idx_k: &'a Buffer,
     }
 
     impl<'a> TokenIo<'a> {
@@ -854,6 +943,7 @@ mod imp {
                 sh_scalar: &sc.sh_scalar,
                 router_logits: &sc.router_logits,
                 ple_emb: &sc.ple_emb,
+                idx_k: &sc.idx_k,
             }
         }
     }
@@ -866,6 +956,7 @@ mod imp {
         sh_scalar: Vec<Buffer>,
         router_logits: Vec<Buffer>,
         ple_emb: Vec<Buffer>,
+        idx_k: Vec<Buffer>,
     }
 
     impl PrefillBatchScratch {
@@ -881,6 +972,8 @@ mod imp {
             let mut sh_scalar = Vec::with_capacity(len);
             let mut router_logits = Vec::with_capacity(len);
             let mut ple_emb = Vec::with_capacity(len);
+            let mut idx_k = Vec::with_capacity(len);
+            let idx_k_len = hp.indexer.map_or(1, |p| p.head_dim);
             for _ in 0..len {
                 res_hc.push(m.alloc_shared_f32(hc_dim));
                 hc_mixed.push(m.alloc_shared_f32(embd));
@@ -889,6 +982,7 @@ mod imp {
                 sh_scalar.push(m.alloc_shared_f32(16));
                 router_logits.push(m.alloc_shared_f32(hp.n_expert));
                 ple_emb.push(m.alloc_shared_f32(embd));
+                idx_k.push(m.alloc_shared_f32(idx_k_len));
             }
             Self {
                 res_hc,
@@ -898,6 +992,7 @@ mod imp {
                 sh_scalar,
                 router_logits,
                 ple_emb,
+                idx_k,
             }
         }
 
@@ -910,6 +1005,7 @@ mod imp {
                 sh_scalar: &self.sh_scalar[idx],
                 router_logits: &self.router_logits[idx],
                 ple_emb: &self.ple_emb[idx],
+                idx_k: &self.idx_k[idx],
             }
         }
     }
@@ -970,6 +1066,18 @@ mod imp {
         Ok(())
     }
 
+    /// Which part of a layer's pre-MoE to encode. A QSA layer whose lightning indexer must pick
+    /// cells needs a host round trip between computing its keys and attending.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PreMoeStage {
+        /// Everything, with dense QSA attention (the indexer key still lands in `io.idx_k`).
+        Full,
+        /// Up to (not including) QSA attention; also the indexer query (into `sc.idx_q`) when `with_q`.
+        BeforeAttn { with_q: bool },
+        /// QSA attention over `sc.idx_sel[..n_sel]` (dense when `None`) and the rest of pre-MoE.
+        AfterAttn { n_sel: Option<u32> },
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_layer_pre_moe(
         inner: &Qwen4EngineInner,
@@ -980,13 +1088,16 @@ mod imp {
         sc: &Qwen4Scratch,
         io: &TokenIo<'_>,
         pos: u32,
+        stage: PreMoeStage,
     ) -> Result<()> {
         let m = &inner.metal;
         let hp = &inner.hparams;
         let hc_dim = hp.n_embd * hp.hc;
+        let do_before = !matches!(stage, PreMoeStage::AfterAttn { .. });
+        let do_after = !matches!(stage, PreMoeStage::BeforeAttn { .. });
 
         // 0. Optional PLE 51B n-gram injection (blk.1)
-        if let (Some(ple), Some(p_state)) = (&layer.ple, ple_conv_state) {
+        if let (true, Some(ple), Some(p_state)) = (do_before, &layer.ple, ple_conv_state) {
             m.encode_matvec(
                 enc,
                 &layer.buf,
@@ -1056,10 +1167,13 @@ mod imp {
         }
 
         // 1. Pre-Attention Hyper-Connection mix
-        encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_attn, sc, io)?;
+        if do_before {
+            encode_hc_mix(m, enc, hp, &layer.buf, &layer.hc_attn, sc, io)?;
+        }
 
         // 2. Attention block (Gated DeltaNet OR Qwen Sparse Attention)
         match (&layer.attn, rt) {
+            (LayerAttnKind::Gdn { .. }, LayerRuntimeState::Gdn { .. }) if !do_before => {}
             (
                 LayerAttnKind::Gdn {
                     wqkv,
@@ -1141,6 +1255,7 @@ mod imp {
                     wo,
                     q_norm,
                     k_norm,
+                    indexer,
                 },
                 LayerRuntimeState::Qsa {
                     k_buf,
@@ -1148,68 +1263,115 @@ mod imp {
                     max_seq,
                 },
             ) => {
-                m.encode_matvec(enc, &layer.buf, wq.offset, wq.ggml_type, wq.rows, wq.cols, io.hc_mixed, &sc.qsa_q_full)?;
-                m.encode_qsa_split_q_gate_norm_rope(
-                    enc,
-                    &sc.qsa_q_full,
-                    &layer.buf,
-                    q_norm.offset,
-                    &sc.qsa_q,
-                    &sc.qsa_gate,
-                    hp.n_head,
-                    hp.head_dim,
-                    pos,
-                    hp.n_rot,
-                    hp.rope_base,
-                    hp.rms_eps,
-                );
-                m.encode_matvec(enc, &layer.buf, wk.offset, wk.ggml_type, wk.rows, wk.cols, io.hc_mixed, &sc.qsa_k)?;
-                m.encode_matvec(enc, &layer.buf, wv.offset, wv.ggml_type, wv.rows, wv.cols, io.hc_mixed, &sc.qsa_v)?;
-                m.encode_head_norm_rope_partial(
-                    enc,
-                    &sc.qsa_k,
-                    Some((&layer.buf, k_norm.offset)),
-                    None,
-                    hp.n_head_kv,
-                    hp.head_dim,
-                    pos,
-                    hp.rope_base,
-                    hp.rms_eps,
-                    true,
-                    hp.n_rot,
-                );
-                m.encode_kv_store_f16(
-                    enc,
-                    &sc.qsa_k,
-                    &sc.qsa_v,
-                    k_buf,
-                    v_buf,
-                    hp.n_head_kv,
-                    hp.head_dim,
-                    *max_seq,
-                    pos,
-                );
-                let kq_scale = 1.0 / (hp.head_dim as f32).sqrt();
-                m.encode_gqa_attention_f16(
-                    enc,
-                    &sc.qsa_q,
-                    k_buf,
-                    v_buf,
-                    &sc.qsa_attn_tmp,
-                    hp.n_head,
-                    hp.n_head_kv,
-                    hp.head_dim,
-                    *max_seq,
-                    0,
-                    pos + 1,
-                    false,
-                    *max_seq,
-                    kq_scale,
-                );
-                m.encode_mul_sigmoid_gate(enc, &sc.qsa_attn_tmp, &sc.qsa_gate, hp.n_head * hp.head_dim);
-                m.encode_matvec(enc, &layer.buf, wo.offset, wo.ggml_type, wo.rows, wo.cols, &sc.qsa_attn_tmp, &sc.blk_out)?;
+                if do_before {
+                    m.encode_matvec(enc, &layer.buf, wq.offset, wq.ggml_type, wq.rows, wq.cols, io.hc_mixed, &sc.qsa_q_full)?;
+                    m.encode_qsa_split_q_gate_norm_rope(
+                        enc,
+                        &sc.qsa_q_full,
+                        &layer.buf,
+                        q_norm.offset,
+                        &sc.qsa_q,
+                        &sc.qsa_gate,
+                        hp.n_head,
+                        hp.head_dim,
+                        pos,
+                        hp.n_rot,
+                        hp.rope_base,
+                        hp.rms_eps,
+                    );
+                    m.encode_matvec(enc, &layer.buf, wk.offset, wk.ggml_type, wk.rows, wk.cols, io.hc_mixed, &sc.qsa_k)?;
+                    m.encode_matvec(enc, &layer.buf, wv.offset, wv.ggml_type, wv.rows, wv.cols, io.hc_mixed, &sc.qsa_v)?;
+                    m.encode_head_norm_rope_partial(
+                        enc,
+                        &sc.qsa_k,
+                        Some((&layer.buf, k_norm.offset)),
+                        None,
+                        hp.n_head_kv,
+                        hp.head_dim,
+                        pos,
+                        hp.rope_base,
+                        hp.rms_eps,
+                        true,
+                        hp.n_rot,
+                    );
+                    m.encode_kv_store_f16(
+                        enc,
+                        &sc.qsa_k,
+                        &sc.qsa_v,
+                        k_buf,
+                        v_buf,
+                        hp.n_head_kv,
+                        hp.head_dim,
+                        *max_seq,
+                        pos,
+                    );
+                    // Lightning indexer: the raw key of every token (pooled on the host), and the
+                    // query only when this token must pick cells.
+                    if let (Some(ix), Some(ip)) = (indexer, hp.indexer.as_ref()) {
+                        let kp = &ix.k_proj;
+                        m.encode_matvec(enc, &layer.buf, kp.offset, kp.ggml_type, kp.rows, kp.cols, io.hc_mixed, io.idx_k)?;
+                        if let PreMoeStage::BeforeAttn { with_q: true } = stage {
+                            let qp = &ix.q_proj;
+                            m.encode_matvec(enc, &layer.buf, qp.offset, qp.ggml_type, qp.rows, qp.cols, io.hc_mixed, &sc.idx_q)?;
+                            m.encode_head_norm_rope_partial(
+                                enc,
+                                &sc.idx_q,
+                                Some((&layer.buf, ix.q_norm.offset)),
+                                None,
+                                ip.n_head as u32,
+                                ip.head_dim as u32,
+                                pos,
+                                hp.rope_base,
+                                hp.rms_eps,
+                                true,
+                                hp.n_rot,
+                            );
+                        }
+                    }
+                }
+                if do_after {
+                    let kq_scale = 1.0 / (hp.head_dim as f32).sqrt();
+                    if let PreMoeStage::AfterAttn { n_sel: Some(n_sel) } = stage {
+                        m.encode_gqa_attention_f16_sel(
+                            enc,
+                            &sc.qsa_q,
+                            k_buf,
+                            v_buf,
+                            &sc.qsa_attn_tmp,
+                            &sc.idx_sel,
+                            hp.n_head,
+                            hp.n_head_kv,
+                            hp.head_dim,
+                            *max_seq,
+                            n_sel,
+                            kq_scale,
+                        );
+                    } else {
+                        m.encode_gqa_attention_f16(
+                            enc,
+                            &sc.qsa_q,
+                            k_buf,
+                            v_buf,
+                            &sc.qsa_attn_tmp,
+                            hp.n_head,
+                            hp.n_head_kv,
+                            hp.head_dim,
+                            *max_seq,
+                            0,
+                            pos + 1,
+                            false,
+                            *max_seq,
+                            kq_scale,
+                        );
+                    }
+                    m.encode_mul_sigmoid_gate(enc, &sc.qsa_attn_tmp, &sc.qsa_gate, hp.n_head * hp.head_dim);
+                    m.encode_matvec(enc, &layer.buf, wo.offset, wo.ggml_type, wo.rows, wo.cols, &sc.qsa_attn_tmp, &sc.blk_out)?;
+                }
             }
             _ => bail!("Mismatch runtime state untuk layer {}", layer.layer_idx),
+        }
+        if !do_after {
+            return Ok(());
         }
 
         // 3. Post-Attention Hyper-Connection combine
@@ -1245,6 +1407,133 @@ mod imp {
         }
 
         Ok(())
+    }
+
+
+    /// Host side of the lightning indexer for the current sequence.
+    struct IdxHost {
+        states: Vec<IndexerState>,
+        sel: Vec<u32>,
+    }
+
+    impl IdxHost {
+        fn new(n_layer: usize) -> Self {
+            Self { states: (0..n_layer).map(|_| IndexerState::default()).collect(), sel: Vec::new() }
+        }
+
+        fn reset(&mut self) {
+            for st in &mut self.states {
+                st.reset();
+            }
+        }
+    }
+
+    fn shared_f32(buf: &Buffer, n: usize) -> &[f32] {
+        debug_assert!(buf.length() as usize >= n * 4);
+        unsafe { std::slice::from_raw_parts(buf.contents() as *const f32, n) }
+    }
+
+    /// Encodes with `f` into a fresh command buffer, then commits and waits.
+    fn run_commands(
+        m: &MetalMoeDevice,
+        f: impl FnOnce(&metal::ComputeCommandEncoderRef) -> Result<()>,
+    ) -> Result<()> {
+        let cmd = m.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        let r = f(enc);
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        r
+    }
+
+    /// Whether `layer` must run token by token at `pos` because its indexer picks cells there.
+    fn needs_host_select(inner: &Qwen4EngineInner, layer: &Qwen4LayerResident, pos: u32) -> bool {
+        matches!(&layer.attn, LayerAttnKind::Qsa { indexer: Some(_), .. })
+            && inner.hparams.indexer.as_ref().is_some_and(|ip| IndexerState::needs_selection(ip, pos))
+    }
+
+    /// After a batched (dense) pre-MoE of `layer` completed: stores each token's indexer key.
+    fn push_indexer_keys<'a>(
+        inner: &Qwen4EngineInner,
+        layer: &Qwen4LayerResident,
+        host: &mut IdxHost,
+        keys: impl IntoIterator<Item = (u32, &'a Buffer)>,
+    ) -> Result<()> {
+        let (LayerAttnKind::Qsa { indexer: Some(ix), .. }, Some(ip)) = (&layer.attn, inner.hparams.indexer.as_ref())
+        else {
+            return Ok(());
+        };
+        let st = &mut host.states[layer.layer_idx];
+        for (pos, buf) in keys {
+            st.push(ip, &ix.k_norm_host, pos, shared_f32(buf, ip.head_dim))?;
+        }
+        Ok(())
+    }
+
+    /// Pre-MoE of one token for a QSA layer whose indexer is active: keys and query on the GPU,
+    /// block selection on the host, then attention over the picked cells.
+    #[allow(clippy::too_many_arguments)]
+    fn run_pre_moe_selected(
+        inner: &Qwen4EngineInner,
+        layer: &Qwen4LayerResident,
+        rt: &LayerRuntimeState,
+        ple_conv_state: &Option<Buffer>,
+        sc: &Qwen4Scratch,
+        io: &TokenIo<'_>,
+        pos: u32,
+        host: &mut IdxHost,
+    ) -> Result<()> {
+        let m = &inner.metal;
+        let (LayerAttnKind::Qsa { indexer: Some(ix), .. }, Some(ip)) = (&layer.attn, inner.hparams.indexer.as_ref())
+        else {
+            bail!("layer {} tidak punya lightning indexer", layer.layer_idx);
+        };
+        let with_q = IndexerState::needs_selection(ip, pos);
+        run_commands(m, |enc| {
+            encode_layer_pre_moe(inner, enc, layer, rt, ple_conv_state, sc, io, pos, PreMoeStage::BeforeAttn { with_q })
+        })?;
+        let st = &mut host.states[layer.layer_idx];
+        st.push(ip, &ix.k_norm_host, pos, shared_f32(io.idx_k, ip.head_dim))?;
+        let n_sel = if with_q {
+            st.select(ip, shared_f32(&sc.idx_q, ip.n_head * ip.head_dim), pos, &mut host.sel)?;
+            let cap = sc.idx_sel.length() as usize / 4;
+            if host.sel.len() > cap {
+                bail!("indexer memilih {} sel > buffer {cap}", host.sel.len());
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(sc.idx_sel.contents() as *mut u32, cap) };
+            dst[..host.sel.len()].copy_from_slice(&host.sel);
+            Some(host.sel.len() as u32)
+        } else {
+            None
+        };
+        run_commands(m, |enc| {
+            encode_layer_pre_moe(inner, enc, layer, rt, ple_conv_state, sc, io, pos, PreMoeStage::AfterAttn { n_sel })
+        })
+    }
+
+    /// Completes layer `l`'s pre-MoE for `tokens` after the command buffer that held it (or, when
+    /// `selected`, that skipped it) finished.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_pre_moe<'a>(
+        inner: &Qwen4EngineInner,
+        states: &[LayerRuntimeState],
+        ple_conv_state: &Option<Buffer>,
+        sc: &Qwen4Scratch,
+        host: &mut IdxHost,
+        l: usize,
+        selected: bool,
+        tokens: impl IntoIterator<Item = (u32, TokenIo<'a>)>,
+    ) -> Result<()> {
+        let layer = &inner.layers[l];
+        if selected {
+            for (pos, io) in tokens {
+                run_pre_moe_selected(inner, layer, &states[l], ple_conv_state, sc, &io, pos, host)?;
+            }
+            Ok(())
+        } else {
+            push_indexer_keys(inner, layer, host, tokens.into_iter().map(|(pos, io)| (pos, io.idx_k)))
+        }
     }
 
     fn encode_layer_post_moe(
@@ -1301,6 +1590,7 @@ mod imp {
         states: &[LayerRuntimeState],
         ple_conv_state: &Option<Buffer>,
         sc: &Qwen4Scratch,
+        host: &mut IdxHost,
         token_history: &[i64],
         tok_id: u32,
         pos: u32,
@@ -1315,22 +1605,20 @@ mod imp {
         load_ple_embedding_for_token(inner, token_history, io.ple_emb)?;
 
         // Kick off: Embed token (scale=1.0) -> HC repeat (4x) -> Layer 0 pre-MoE
-        {
-            let cmd = m.new_command_buffer();
-            let enc = cmd.new_compute_command_encoder();
-            m.encode_embed_q8_0(enc, &inner.tok_embd_buf, &sc.tok_x, tok_id, hp.n_embd, 1.0);
+        let sel0 = needs_host_select(inner, &inner.layers[0], pos);
+        run_commands(m, |enc| {
+            m.encode_embed(enc, inner.tok_embd_type, &inner.tok_embd_buf, &sc.tok_x, tok_id, hp.n_embd, 1.0)?;
             m.encode_hc_init(enc, &sc.tok_x, io.res_hc, hp.n_embd, hp.hc);
-            encode_layer_pre_moe(inner, enc, &inner.layers[0], &states[0], ple_conv_state, sc, &io, pos)?;
-            enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-        }
+            if !sel0 {
+                encode_layer_pre_moe(inner, enc, &inner.layers[0], &states[0], ple_conv_state, sc, &io, pos, PreMoeStage::Full)?;
+            }
+            Ok(())
+        })?;
+        finish_pre_moe(inner, states, ple_conv_state, sc, host, 0, sel0, [(pos, io)])?;
 
         for l in 0..n_layer {
             let layer = &inner.layers[l];
-            let logits_slice = unsafe {
-                std::slice::from_raw_parts(io.router_logits.contents() as *const f32, hp.n_expert)
-            };
+            let logits_slice = shared_f32(io.router_logits, hp.n_expert);
             let selected = select_topk_softmax(logits_slice, hp.n_expert_used);
             let keys: Vec<ExpertKey> = selected
                 .iter()
@@ -1351,37 +1639,42 @@ mod imp {
                 dispatch.push((r.slot_idx, r.offsets, weight));
             }
 
-            let cmd = m.new_command_buffer();
-            let enc = cmd.new_compute_command_encoder();
-            encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
-
-            if l + 1 < n_layer {
-                encode_layer_pre_moe(
-                    inner,
-                    enc,
-                    &inner.layers[l + 1],
-                    &states[l + 1],
-                    ple_conv_state,
-                    sc,
-                    &io,
-                    pos,
-                )?;
-            } else if compute_logits {
-                encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &io)?;
-                m.encode_matvec(
-                    enc,
-                    &inner.output_buf,
-                    0,
-                    inner.output_type,
-                    hp.n_vocab,
-                    hp.n_embd,
-                    io.hc_mixed,
-                    &sc.logits,
-                )?;
+            let has_next = l + 1 < n_layer;
+            let sel_next = has_next && needs_host_select(inner, &inner.layers[l + 1], pos);
+            run_commands(m, |enc| {
+                encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
+                if has_next {
+                    if !sel_next {
+                        encode_layer_pre_moe(
+                            inner,
+                            enc,
+                            &inner.layers[l + 1],
+                            &states[l + 1],
+                            ple_conv_state,
+                            sc,
+                            &io,
+                            pos,
+                            PreMoeStage::Full,
+                        )?;
+                    }
+                } else if compute_logits {
+                    encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &io)?;
+                    m.encode_matvec(
+                        enc,
+                        &inner.output_buf,
+                        0,
+                        inner.output_type,
+                        hp.n_vocab,
+                        hp.n_embd,
+                        io.hc_mixed,
+                        &sc.logits,
+                    )?;
+                }
+                Ok(())
+            })?;
+            if has_next {
+                finish_pre_moe(inner, states, ple_conv_state, sc, host, l + 1, sel_next, [(pos, io)])?;
             }
-            enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
         }
 
         Ok(())
@@ -1404,6 +1697,7 @@ mod imp {
         ple_conv_state: &Option<Buffer>,
         sc: &Qwen4Scratch,
         batch: &PrefillBatchScratch,
+        host: &mut IdxHost,
         token_history_before: &[i64],
         chunk_tokens: &[u32],
         start_pos: u32,
@@ -1418,6 +1712,22 @@ mod imp {
         let hp = &inner.hparams;
         let n_layer = inner.layers.len();
         let cache_cap = inner.expert_cache.capacity();
+        let last_pos = start_pos + b as u32 - 1;
+        let tokens = move || (0..b).map(move |t| (start_pos + t as u32, batch.io(t)));
+        // A layer whose indexer picks cells for the chunk's last token runs token by token
+        // (host round trip per token); otherwise the whole chunk is encoded at once.
+        let host_select = |l: usize| needs_host_select(inner, &inner.layers[l], last_pos);
+        let encode_pre_moe_all = |enc: &metal::ComputeCommandEncoderRef, l: usize| -> Result<()> {
+            for (pos, io) in tokens() {
+                encode_layer_pre_moe(inner, enc, &inner.layers[l], &states[l], ple_conv_state, sc, &io, pos, PreMoeStage::Full)?;
+            }
+            Ok(())
+        };
+        let encode_logits = |enc: &metal::ComputeCommandEncoderRef| -> Result<()> {
+            let last_io = batch.io(b - 1);
+            encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &last_io)?;
+            m.encode_matvec(enc, &inner.output_buf, 0, inner.output_type, hp.n_vocab, hp.n_embd, last_io.hc_mixed, &sc.logits)
+        };
 
         // 1. Pre-load PLE 51B n-gram embeddings for every token in this chunk (1.44 KB/tok)
         if inner.ple_table_info.is_some() {
@@ -1430,30 +1740,18 @@ mod imp {
         }
 
         // 2. Kick off: Embed + HC repeat + Layer 0 Pre-MoE for all B tokens in 1 command buffer
-        {
-            let cmd = m.new_command_buffer();
-            let enc = cmd.new_compute_command_encoder();
+        let sel0 = host_select(0);
+        run_commands(m, |enc| {
             for (t, &tok_id) in chunk_tokens.iter().enumerate() {
-                m.encode_embed_q8_0(enc, &inner.tok_embd_buf, &sc.tok_x, tok_id, hp.n_embd, 1.0);
+                m.encode_embed(enc, inner.tok_embd_type, &inner.tok_embd_buf, &sc.tok_x, tok_id, hp.n_embd, 1.0)?;
                 m.encode_hc_init(enc, &sc.tok_x, &batch.res_hc[t], hp.n_embd, hp.hc);
             }
-            for t in 0..b {
-                let io = batch.io(t);
-                encode_layer_pre_moe(
-                    inner,
-                    enc,
-                    &inner.layers[0],
-                    &states[0],
-                    ple_conv_state,
-                    sc,
-                    &io,
-                    start_pos + t as u32,
-                )?;
+            if !sel0 {
+                encode_pre_moe_all(enc, 0)?;
             }
-            enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-        }
+            Ok(())
+        })?;
+        finish_pre_moe(inner, states, ple_conv_state, sc, host, 0, sel0, tokens())?;
 
         // 3. Layer-by-layer deduplicated MoE + pipelined next-layer Pre-MoE
         let mut selected_per_tok: Vec<Vec<(usize, f32)>> = Vec::with_capacity(b);
@@ -1464,18 +1762,14 @@ mod imp {
 
         for l in 0..n_layer {
             let layer = &inner.layers[l];
+            let has_next = l + 1 < n_layer;
+            let sel_next = has_next && host_select(l + 1);
             selected_per_tok.clear();
             seen_exp.fill(false);
             unique_keys.clear();
 
-            for t in 0..b {
-                let logits_slice = unsafe {
-                    std::slice::from_raw_parts(
-                        batch.router_logits[t].contents() as *const f32,
-                        hp.n_expert,
-                    )
-                };
-                let sel = select_topk_softmax(logits_slice, hp.n_expert_used);
+            for logits in batch.router_logits.iter().take(b) {
+                let sel = select_topk_softmax(shared_f32(logits, hp.n_expert), hp.n_expert_used);
                 for &(e, _) in &sel {
                     if !seen_exp[e] {
                         seen_exp[e] = true;
@@ -1489,60 +1783,34 @@ mod imp {
             }
 
             if unique_keys.len() <= cache_cap {
-                // Fast path (always taken when VRAM cache >= 2 GB since n_expert == 512):
-                // 1 parallel NVMe burst + 1 pipelined Metal command buffer for the entire layer!
+                // Fast path: 1 parallel NVMe burst + 1 pipelined Metal command buffer for the layer.
                 let resolved = inner.expert_cache.fetch_experts_batch(&unique_keys)?;
                 slot_lut.fill(None);
                 for r in &resolved {
                     slot_lut[r.key.expert as usize] = Some((r.slot_idx, r.offsets));
                 }
 
-                let cmd = m.new_command_buffer();
-                let enc = cmd.new_compute_command_encoder();
-                for (t, sel) in selected_per_tok.iter().enumerate() {
-                    dispatch.clear();
-                    for &(e, w) in sel {
-                        if let Some((slot_idx, offsets)) = slot_lut[e] {
-                            dispatch.push((slot_idx, offsets, w));
+                run_commands(m, |enc| {
+                    for (t, sel) in selected_per_tok.iter().enumerate() {
+                        dispatch.clear();
+                        for &(e, w) in sel {
+                            if let Some((slot_idx, offsets)) = slot_lut[e] {
+                                dispatch.push((slot_idx, offsets, w));
+                            }
                         }
+                        encode_layer_post_moe(inner, enc, layer, sc, &batch.io(t), &dispatch)?;
                     }
-                    let io = batch.io(t);
-                    encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
-                }
-
-                if l + 1 < n_layer {
-                    for t in 0..b {
-                        let io = batch.io(t);
-                        encode_layer_pre_moe(
-                            inner,
-                            enc,
-                            &inner.layers[l + 1],
-                            &states[l + 1],
-                            ple_conv_state,
-                            sc,
-                            &io,
-                            start_pos + t as u32,
-                        )?;
+                    if has_next {
+                        if !sel_next {
+                            encode_pre_moe_all(enc, l + 1)?;
+                        }
+                    } else if compute_logits {
+                        encode_logits(enc)?;
                     }
-                } else if compute_logits {
-                    let last_io = batch.io(b - 1);
-                    encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &last_io)?;
-                    m.encode_matvec(
-                        enc,
-                        &inner.output_buf,
-                        0,
-                        inner.output_type,
-                        hp.n_vocab,
-                        hp.n_embd,
-                        last_io.hc_mixed,
-                        &sc.logits,
-                    )?;
-                }
-                enc.end_encoding();
-                cmd.commit();
-                cmd.wait_until_completed();
+                    Ok(())
+                })?;
             } else {
-                // Sub-batch fallback for very small VRAM cache budgets (< 2 GB)
+                // Sub-batch fallback for very small VRAM cache budgets
                 let mut sub_start = 0usize;
                 while sub_start < b {
                     seen_exp.fill(false);
@@ -1576,60 +1844,28 @@ mod imp {
                         slot_lut[r.key.expert as usize] = Some((r.slot_idx, r.offsets));
                     }
 
-                    let cmd = m.new_command_buffer();
-                    let enc = cmd.new_compute_command_encoder();
-                    for (t, sel) in selected_per_tok.iter().enumerate().take(sub_end).skip(sub_start) {
-                        dispatch.clear();
-                        for &(e, w) in sel {
-                            if let Some((slot_idx, offsets)) = slot_lut[e] {
-                                dispatch.push((slot_idx, offsets, w));
+                    run_commands(m, |enc| {
+                        for (t, sel) in selected_per_tok.iter().enumerate().take(sub_end).skip(sub_start) {
+                            dispatch.clear();
+                            for &(e, w) in sel {
+                                if let Some((slot_idx, offsets)) = slot_lut[e] {
+                                    dispatch.push((slot_idx, offsets, w));
+                                }
                             }
+                            encode_layer_post_moe(inner, enc, layer, sc, &batch.io(t), &dispatch)?;
                         }
-                        let io = batch.io(t);
-                        encode_layer_post_moe(inner, enc, layer, sc, &io, &dispatch)?;
-                    }
-                    enc.end_encoding();
-                    cmd.commit();
-                    cmd.wait_until_completed();
+                        Ok(())
+                    })?;
                     sub_start = sub_end;
                 }
 
                 // After all sub-batches finish Post-MoE for layer l, run next layer Pre-MoE or logits
-                if l + 1 < n_layer || compute_logits {
-                    let cmd = m.new_command_buffer();
-                    let enc = cmd.new_compute_command_encoder();
-                    if l + 1 < n_layer {
-                        for t in 0..b {
-                            let io = batch.io(t);
-                            encode_layer_pre_moe(
-                                inner,
-                                enc,
-                                &inner.layers[l + 1],
-                                &states[l + 1],
-                                ple_conv_state,
-                                sc,
-                                &io,
-                                start_pos + t as u32,
-                            )?;
-                        }
-                    } else if compute_logits {
-                        let last_io = batch.io(b - 1);
-                        encode_hc_mix(m, enc, hp, &inner.hc_head_buf, &inner.hc_head, sc, &last_io)?;
-                        m.encode_matvec(
-                            enc,
-                            &inner.output_buf,
-                            0,
-                            inner.output_type,
-                            hp.n_vocab,
-                            hp.n_embd,
-                            last_io.hc_mixed,
-                            &sc.logits,
-                        )?;
-                    }
-                    enc.end_encoding();
-                    cmd.commit();
-                    cmd.wait_until_completed();
+                if (has_next && !sel_next) || (!has_next && compute_logits) {
+                    run_commands(m, |enc| if has_next { encode_pre_moe_all(enc, l + 1) } else { encode_logits(enc) })?;
                 }
+            }
+            if has_next {
+                finish_pre_moe(inner, states, ple_conv_state, sc, host, l + 1, sel_next, tokens())?;
             }
 
             let approx_done = start_pos as u64
@@ -1744,6 +1980,7 @@ mod imp {
     fn worker_loop(inner: Arc<Qwen4EngineInner>, rx: std::sync::mpsc::Receiver<GenJob>) {
         let (states, ple_conv_state) = alloc_runtime_states(&inner);
         let scratch = alloc_scratch(&inner);
+        let mut idx_host = IdxHost::new(inner.layers.len());
 
         while let Ok(job) = rx.recv() {
             let err_tx = job.tx.clone();
@@ -1755,7 +1992,8 @@ mod imp {
             };
             let t0 = Instant::now();
             reset_runtime_states(&states, &ple_conv_state);
-            if let Err(err) = execute_request(&inner, &states, &ple_conv_state, &scratch, job.req, job.tx) {
+            idx_host.reset();
+            if let Err(err) = execute_request(&inner, &states, &ple_conv_state, &scratch, &mut idx_host, job.req, job.tx) {
                 warn!("Qwen4Exp NVMe-MoE error: {err:#}");
                 inner.telemetry.record_request(make_request_record(
                     req_id,
@@ -1782,6 +2020,7 @@ mod imp {
         states: &[LayerRuntimeState],
         ple_conv_state: &Option<Buffer>,
         sc: &Qwen4Scratch,
+        host: &mut IdxHost,
         req: CanonicalRequest,
         tx: mpsc::UnboundedSender<Result<CanonicalStreamEvent>>,
     ) -> Result<()> {
@@ -1790,7 +2029,8 @@ mod imp {
             PriorityLane::Interactive => "interactive",
             PriorityLane::Batch => "batch",
         };
-        let prompt = format_qwen_chatml(&req);
+        let prompt = if inner.hparams.qwen4_template { format_qwen4(&req) } else { format_qwen_chatml(&req) };
+        tracing::debug!(%prompt, "qwen4exp prompt");
         let vocab = inner.vocab_model.vocab();
         let prompt_tokens = vocab.tokenize(prompt.as_bytes(), false, true);
         if prompt_tokens.is_empty() {
@@ -1821,6 +2061,7 @@ mod imp {
                 states,
                 ple_conv_state,
                 sc,
+                host,
                 &token_history,
                 tok.0 as u32,
                 0,
@@ -1844,6 +2085,7 @@ mod imp {
                     ple_conv_state,
                     sc,
                     &batch,
+                    host,
                     &token_history,
                     chunk,
                     start_pos as u32,
@@ -1865,7 +2107,12 @@ mod imp {
         let temperature = req.sampling.temperature.unwrap_or(0.2);
         let top_p = req.sampling.top_p.unwrap_or(0.95);
         let mut rng: u64 = 0x517cc1b727220a95 ^ (req_started.elapsed().as_nanos() as u64);
-        let mut parser = NativeOutputParser::new();
+        // The Qwen4 prompt already opens `<think>` when reasoning is on, so output starts inside it.
+        let mut parser = if inner.hparams.qwen4_template && !req.sampling.non_thinking {
+            NativeOutputParser::new_in_think()
+        } else {
+            NativeOutputParser::new()
+        };
         let mut utf8_buf: Vec<u8> = Vec::new();
         let mut accumulated = String::new();
         let mut output_count = 0u64;
@@ -1927,6 +2174,7 @@ mod imp {
                 states,
                 ple_conv_state,
                 sc,
+                host,
                 &token_history,
                 next_id,
                 cur_pos,

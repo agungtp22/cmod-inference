@@ -1,0 +1,854 @@
+//! GPU-vs-CPU checks for the engine kernels. Skipped when no CUDA device is present.
+//! CPU references are written from the semantics of the Metal kernels in `metal.rs`.
+
+use cudarc::driver::CudaSlice;
+use half::f16;
+
+use super::cuda::{at, CudaMoeDevice};
+
+fn dev() -> Option<CudaMoeDevice> {
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    match CudaMoeDevice::new(ord, 8, 1 << 16, 512, 512) {
+        Ok(d) => Some(d),
+        // A kernel that fails to compile must fail the tests, not skip them.
+        Err(e) if format!("{e}").contains("NVRTC") => panic!("kernel CUDA gagal di-compile: {e}"),
+        Err(e) => {
+            eprintln!("skip: tidak ada CUDA device ({e})");
+            None
+        }
+    }
+}
+
+fn rnd(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
+        })
+        .collect()
+}
+
+fn up(d: &CudaMoeDevice, v: &[f32]) -> CudaSlice<f32> {
+    let b = d.alloc_f32(v.len()).unwrap();
+    d.htod_f32(v, &b).unwrap();
+    b
+}
+
+fn down(d: &CudaMoeDevice, b: &CudaSlice<f32>, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n];
+    d.dtoh_f32(b, &mut out).unwrap();
+    out
+}
+
+fn bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn close(name: &str, a: &[f32], b: &[f32], tol: f32) {
+    assert_eq!(a.len(), b.len(), "{name}: length");
+    let mut worst = 0.0f32;
+    let mut at = 0usize;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let e = (x - y).abs() / (1.0 + y.abs());
+        if e > worst || e.is_nan() {
+            worst = e;
+            at = i;
+        }
+    }
+    assert!(worst <= tol, "{name}: rel err {worst:.3e} at {at} (gpu={} cpu={})", a[at], b[at]);
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x.clamp(-40.0, 40.0)).exp())
+}
+
+fn rope_neox_cpu(h: &mut [f32], pos: u32, n_rot: usize, base: f32) {
+    let rot = if n_rot > 0 && n_rot <= h.len() { n_rot } else { h.len() };
+    let half = rot / 2;
+    for i in 0..half {
+        let inv = base.powf(-2.0 * i as f32 / rot as f32);
+        let th = pos as f32 * inv;
+        let (s, c) = th.sin_cos();
+        let (x0, x1) = (h[i], h[i + half]);
+        h[i] = x0 * c - x1 * s;
+        h[i + half] = x0 * s + x1 * c;
+    }
+}
+
+#[test]
+fn all_kernels_compile_and_load() {
+    let Some(_d) = dev() else { return };
+}
+
+#[test]
+fn rmsnorm_grouped_matches_cpu() {
+    let Some(d) = dev() else { return };
+    for (groups, len) in [(4usize, 300usize), (4, 2048), (16, 128), (2, 31)] {
+        let eps = 1e-6f32;
+        let x = rnd(groups * len, 1);
+        let w = rnd(groups * len, 2);
+        let wb = d.upload_u8(&bytes(&w)).unwrap();
+        let (gx, gy) = (up(&d, &x), d.alloc_f32(groups * len).unwrap());
+        d.rmsnorm_grouped(&gx, &wb, 0, &gy, groups as u32, len as u32, eps).unwrap();
+        let mut cpu = vec![0.0; groups * len];
+        for g in 0..groups {
+            let s = &x[g * len..(g + 1) * len];
+            let inv = 1.0 / (s.iter().map(|v| v * v).sum::<f32>() / len as f32 + eps).sqrt();
+            for i in 0..len {
+                cpu[g * len + i] = s[i] * inv * w[g * len + i];
+            }
+        }
+        close("rmsnorm_grouped", &down(&d, &gy, groups * len), &cpu, 1e-5);
+    }
+}
+
+fn conv_case(d: &CudaMoeDevice, channels: usize, kern: usize, dil: usize, silu: bool) {
+    let hist = (kern - 1) * dil;
+    let w = rnd(channels * kern, 3);
+    let wb = d.upload_u8(&bytes(&w)).unwrap();
+    let state = up(d, &vec![0.0; channels * hist]);
+    let out = d.alloc_f32(channels).unwrap();
+    let mut cpu_state = vec![0.0f32; channels * hist];
+    for step in 0..6u64 {
+        let x = rnd(channels, 10 + step);
+        let gx = up(d, &x);
+        d.depthwise_conv1d_step(&gx, &state, &wb, 0, &out, channels as u32, kern as u32, dil as u32, hist as u32, silu)
+            .unwrap();
+        let mut cpu = vec![0.0f32; channels];
+        for c in 0..channels {
+            let st = &mut cpu_state[c * hist..(c + 1) * hist];
+            let mut sum = 0.0;
+            for k in 0..kern {
+                let back = (kern - 1 - k) * dil;
+                let v = if back == 0 { x[c] } else { st[hist - back] };
+                sum += w[c * kern + k] * v;
+            }
+            st.rotate_left(1);
+            st[hist - 1] = x[c];
+            cpu[c] = if silu { sum * sigmoid(sum) } else { sum };
+        }
+        close("conv1d out", &down(d, &out, channels), &cpu, 1e-5);
+    }
+    close("conv1d state", &down(d, &state, channels * hist), &cpu_state, 1e-6);
+}
+
+#[test]
+fn depthwise_conv1d_matches_cpu() {
+    let Some(d) = dev() else { return };
+    conv_case(&d, 70, 4, 1, true); // GDN style
+    conv_case(&d, 130, 4, 3, true); // PLE style (dilation = n-gram size)
+}
+
+#[test]
+fn gdn_recurrent_step_matches_cpu() {
+    let Some(d) = dev() else { return };
+    let (nk, nv, hd) = (2usize, 4usize, 48usize);
+    let qkv_len = nk * hd * 2 + nv * hd;
+    let mut beta: Vec<f32> = rnd(nv, 5).iter().map(|v| (v + 1.0) / 2.0).collect();
+    let gate: Vec<f32> = rnd(nv, 6).iter().map(|v| -0.5 * (v + 1.0)).collect();
+    let mut state = rnd(nv * hd * hd, 7);
+    let gs = up(&d, &state);
+    let gbeta = up(&d, &beta);
+    let ggate = up(&d, &gate);
+    let gout = d.alloc_f32(nv * hd).unwrap();
+    for step in 0..3u64 {
+        let qkv = rnd(qkv_len, 20 + step);
+        let gqkv = up(&d, &qkv);
+        d.gdn_recurrent_step(&gqkv, &gbeta, &ggate, &gs, &gout, nk as u32, nv as u32, hd as u32).unwrap();
+        let mut cpu = vec![0.0f32; nv * hd];
+        for vh in 0..nv {
+            let kh = vh % nk;
+            let q = &qkv[kh * hd..(kh + 1) * hd];
+            let k = &qkv[nk * hd + kh * hd..nk * hd + (kh + 1) * hd];
+            for vc in 0..hd {
+                let v = qkv[2 * nk * hd + vh * hd + vc];
+                let row = &mut state[(vh * hd + vc) * hd..(vh * hd + vc + 1) * hd];
+                let decay = gate[vh].exp();
+                for r in row.iter_mut() {
+                    *r *= decay;
+                }
+                let sk: f32 = row.iter().zip(k).map(|(a, b)| a * b).sum();
+                let dlt = (v - sk) * beta[vh];
+                for (r, kk) in row.iter_mut().zip(k) {
+                    *r += kk * dlt;
+                }
+                let y: f32 = row.iter().zip(q).map(|(a, b)| a * b).sum();
+                cpu[vh * hd + vc] = y / (hd as f32).sqrt();
+            }
+        }
+        close("gdn out", &down(&d, &gout, nv * hd), &cpu, 1e-4);
+        close("gdn state", &down(&d, &gs, nv * hd * hd), &state, 1e-4);
+    }
+    beta.clear();
+}
+
+#[test]
+fn gdn_l2_and_beta_prep_match_cpu() {
+    let Some(d) = dev() else { return };
+    let (groups, len, eps) = (3usize, 128usize, 1e-6f32);
+    let v = rnd(groups * len + 64, 8);
+    let gv = up(&d, &v);
+    d.gdn_l2_norm(&gv, 64, groups as u32, len as u32, eps).unwrap();
+    let mut cpu = v.clone();
+    for g in 0..groups {
+        let s = &mut cpu[64 + g * len..64 + (g + 1) * len];
+        let inv = 1.0 / (s.iter().map(|x| x * x).sum::<f32>() + eps).sqrt();
+        s.iter_mut().for_each(|x| *x *= inv);
+    }
+    close("l2", &down(&d, &gv, v.len()), &cpu, 1e-5);
+
+    let n = 48usize;
+    let (beta, alpha) = (rnd(n, 9), rnd(n, 10));
+    let (dt, a) = (rnd(n, 11), rnd(n, 12));
+    let mut wbuf = bytes(&dt);
+    wbuf.resize(1024, 0);
+    wbuf.extend(bytes(&a));
+    let wb = d.upload_u8(&wbuf).unwrap();
+    let (gb, ga) = (up(&d, &beta), up(&d, &alpha));
+    d.gdn_beta_gate_prep(&gb, &ga, &wb, 0, 1024, n as u32).unwrap();
+    let sp = |x: f32| if x > 20.0 { x } else if x < -20.0 { x.exp() } else { (1.0 + x.exp()).ln() };
+    let cb: Vec<f32> = beta.iter().map(|&x| sigmoid(x)).collect();
+    let ca: Vec<f32> = (0..n).map(|i| sp(alpha[i] + dt[i]) * a[i]).collect();
+    close("beta", &down(&d, &gb, n), &cb, 1e-5);
+    close("alpha", &down(&d, &ga, n), &ca, 1e-5);
+}
+
+#[test]
+fn kv_store_and_gqa_attention_match_cpu() {
+    let Some(d) = dev() else { return };
+    // The long case spans many split-sequence blocks (and a ragged last split).
+    for &(hd, max_seq, steps) in &[(64usize, 16usize, 6usize), (320, 16, 6), (128, 1024, 701)] {
+        let (nh, nkv) = (4usize, 2usize);
+        let mut kc = d.alloc_u16(nkv * max_seq * hd).unwrap();
+        let mut vc = d.alloc_u16(nkv * max_seq * hd).unwrap();
+        d.zero_u16(&mut kc).unwrap();
+        d.zero_u16(&mut vc).unwrap();
+        let mut ks: Vec<Vec<f32>> = Vec::new();
+        let mut vs: Vec<Vec<f32>> = Vec::new();
+        for t in 0..steps {
+            let k = rnd(nkv * hd, 30 + t as u64);
+            let v = rnd(nkv * hd, 60 + t as u64);
+            let (gk, gv) = (up(&d, &k), up(&d, &v));
+            d.kv_store_f16(&gk, &gv, &kc, &vc, nkv as u32, hd as u32, max_seq as u32, t as u32).unwrap();
+            ks.push(k.iter().map(|x| f16::from_f32(*x).to_f32()).collect());
+            vs.push(v.iter().map(|x| f16::from_f32(*x).to_f32()).collect());
+        }
+        let q = rnd(nh * hd, 99);
+        let gq = up(&d, &q);
+        let gout = d.alloc_f32(nh * hd).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        d.gqa_attention_f16(&gq, &kc, &vc, &gout, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, steps as u32, scale)
+            .unwrap();
+        let mut cpu = vec![0.0f32; nh * hd];
+        for h in 0..nh {
+            let kvh = h / (nh / nkv);
+            let qh = &q[h * hd..(h + 1) * hd];
+            let sc: Vec<f32> = (0..steps)
+                .map(|t| qh.iter().zip(&ks[t][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                .collect();
+            let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            for i in 0..hd {
+                cpu[h * hd + i] = (0..steps).map(|t| e[t] * vs[t][kvh * hd + i]).sum::<f32>() / z;
+            }
+        }
+        close(&format!("gqa hd={hd}"), &down(&d, &gout, nh * hd), &cpu, 2e-4);
+
+        // Selected cells only (lightning-indexer pick): must equal dense attention over that subset.
+        let pick: Vec<u32> = if steps > 6 { (0..steps as u32).step_by(3).collect() } else { vec![0, 2, 5] };
+        let gsel = d.alloc_u32(pick.len() + 8).unwrap();
+        d.htod_u32(&pick, &gsel).unwrap();
+        d.gqa_attention_f16_sel(&gq, &kc, &vc, &gout, nh as u32, nkv as u32, hd as u32, max_seq as u32, &gsel,
+                                pick.len() as u32, scale)
+            .unwrap();
+        let mut cpu_sel = vec![0.0f32; nh * hd];
+        for h in 0..nh {
+            let kvh = h / (nh / nkv);
+            let qh = &q[h * hd..(h + 1) * hd];
+            let sc: Vec<f32> = pick
+                .iter()
+                .map(|&t| qh.iter().zip(&ks[t as usize][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                .collect();
+            let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            for i in 0..hd {
+                cpu_sel[h * hd + i] =
+                    pick.iter().zip(&e).map(|(&t, w)| w * vs[t as usize][kvh * hd + i]).sum::<f32>() / z;
+            }
+        }
+        close(&format!("gqa_sel hd={hd}"), &down(&d, &gout, nh * hd), &cpu_sel, 2e-4);
+    }
+}
+
+#[test]
+fn head_norm_rope_and_qsa_split_match_cpu() {
+    let Some(d) = dev() else { return };
+    let (nh, hd, n_rot, pos, base, eps) = (3usize, 128usize, 64usize, 7u32, 10000.0f32, 1e-6f32);
+    let w = rnd(hd, 40);
+    let wb = d.upload_u8(&bytes(&w)).unwrap();
+
+    let v = rnd(nh * hd, 41);
+    let gv = up(&d, &v);
+    d.head_norm_rope(&gv, &wb, Some(0), nh as u32, hd as u32, pos, base, eps, true, n_rot as u32).unwrap();
+    let mut cpu = v.clone();
+    for h in 0..nh {
+        let s = &mut cpu[h * hd..(h + 1) * hd];
+        let inv = 1.0 / (s.iter().map(|x| x * x).sum::<f32>() / hd as f32 + eps).sqrt();
+        for i in 0..hd {
+            s[i] = s[i] * inv * w[i];
+        }
+        rope_neox_cpu(s, pos, n_rot, base);
+    }
+    close("head_norm_rope", &down(&d, &gv, nh * hd), &cpu, 1e-4);
+
+    let qf = rnd(nh * hd * 2, 42);
+    let (gqf, gq, gg) = (up(&d, &qf), d.alloc_f32(nh * hd).unwrap(), d.alloc_f32(nh * hd).unwrap());
+    d.qsa_split_q_gate_norm_rope(&gqf, &wb, 0, &gq, &gg, nh as u32, hd as u32, pos, n_rot as u32, base, eps).unwrap();
+    let (mut cq, mut cg) = (vec![0.0f32; nh * hd], vec![0.0f32; nh * hd]);
+    for h in 0..nh {
+        let sq = &qf[h * hd * 2..h * hd * 2 + hd];
+        cg[h * hd..(h + 1) * hd].copy_from_slice(&qf[h * hd * 2 + hd..(h + 1) * hd * 2]);
+        let inv = 1.0 / (sq.iter().map(|x| x * x).sum::<f32>() / hd as f32 + eps).sqrt();
+        let dq = &mut cq[h * hd..(h + 1) * hd];
+        for i in 0..hd {
+            dq[i] = sq[i] * inv * w[i];
+        }
+        rope_neox_cpu(dq, pos, n_rot, base);
+    }
+    close("qsa q", &down(&d, &gq, nh * hd), &cq, 1e-4);
+    close("qsa gate", &down(&d, &gg, nh * hd), &cg, 1e-6);
+}
+
+#[test]
+fn hc_ple_and_elementwise_match_cpu() {
+    let Some(d) = dev() else { return };
+    let (embd, hc) = (300usize, 4usize);
+
+    let src = rnd(embd, 50);
+    let gd = d.alloc_f32(embd * hc).unwrap();
+    d.hc_init(&up(&d, &src), &gd, embd as u32, hc as u32).unwrap();
+    let cpu: Vec<f32> = (0..embd * hc).map(|i| src[i % embd]).collect();
+    close("hc_init", &down(&d, &gd, embd * hc), &cpu, 0.0);
+
+    let (xn, gate) = (rnd(embd * hc, 51), rnd(embd * hc, 52));
+    let go = d.alloc_f32(embd).unwrap();
+    d.hc_mix(&up(&d, &xn), &up(&d, &gate), &go, embd as u32, hc as u32).unwrap();
+    let cpu: Vec<f32> = (0..embd)
+        .map(|i| (0..hc).map(|c| xn[c * embd + i] * sigmoid(gate[c * embd + i])).sum::<f32>() / hc as f32)
+        .collect();
+    close("hc_mix", &down(&d, &go, embd), &cpu, 1e-5);
+
+    let (res, blk, inj) = (rnd(embd * hc, 53), rnd(embd, 54), rnd(hc, 55));
+    let gr = up(&d, &res);
+    d.hc_combine(&gr, &up(&d, &blk), &up(&d, &inj), embd as u32, hc as u32).unwrap();
+    let cpu: Vec<f32> = (0..embd * hc)
+        .map(|i| res[i] + blk[i % embd] * 2.0 * sigmoid(inj[i / embd] / hc as f32))
+        .collect();
+    close("hc_combine", &down(&d, &gr, embd * hc), &cpu, 1e-5);
+
+    let (kn, qn, val) = (rnd(embd * hc, 56), rnd(embd * hc, 57), rnd(embd, 58));
+    let gg = d.alloc_f32(embd * hc).unwrap();
+    d.ple_gated(&up(&d, &kn), &up(&d, &qn), &up(&d, &val), &gg, embd as u32, hc as u32).unwrap();
+    let mut cpu = vec![0.0f32; embd * hc];
+    for c in 0..hc {
+        let s: f32 = (0..embd).map(|i| kn[c * embd + i] * qn[c * embd + i]).sum::<f32>() / (embd as f32).sqrt();
+        let g = sigmoid(s.signum() * if s == 0.0 { 0.0 } else { s.abs().max(1e-6).sqrt() });
+        for i in 0..embd {
+            cpu[c * embd + i] = val[i] * g;
+        }
+    }
+    close("ple_gated", &down(&d, &gg, embd * hc), &cpu, 1e-4);
+
+    let (a, b, c) = (rnd(embd, 59), rnd(embd, 60), rnd(embd, 61));
+    let gdst = up(&d, &a);
+    d.add_three_inplace(&gdst, &up(&d, &b), &up(&d, &c), embd as u32).unwrap();
+    let cpu: Vec<f32> = (0..embd).map(|i| a[i] + b[i] + c[i]).collect();
+    close("add_three", &down(&d, &gdst, embd), &cpu, 1e-6);
+
+    let (x, g) = (rnd(embd, 62), rnd(embd, 63));
+    let gx = up(&d, &x);
+    d.mul_sigmoid_gate(&gx, &up(&d, &g), embd as u32).unwrap();
+    let cpu: Vec<f32> = (0..embd).map(|i| x[i] * sigmoid(g[i])).collect();
+    close("mul_sigmoid", &down(&d, &gx, embd), &cpu, 1e-5);
+
+    let sc = [0.3f32, 0.0, 0.0, 0.0];
+    let (acc, y) = (rnd(embd, 64), rnd(embd, 65));
+    let gacc = up(&d, &acc);
+    d.add_sigmoid_scalar_mul(&gacc, &up(&d, &y), &up(&d, &sc), embd as u32).unwrap();
+    let cpu: Vec<f32> = (0..embd).map(|i| acc[i] + y[i] * sigmoid(0.3)).collect();
+    close("add_sigmoid_scalar", &down(&d, &gacc, embd), &cpu, 1e-5);
+
+    let buf = rnd(64, 66);
+    let gbuf = up(&d, &buf);
+    d.silu_scale_inplace(&gbuf, 64, 0.25).unwrap();
+    let cpu: Vec<f32> = buf.iter().map(|v| { let t = v * 0.25; t * sigmoid(t) }).collect();
+    close("silu_scale", &down(&d, &gbuf, 64), &cpu, 1e-5);
+}
+
+#[test]
+fn embed_q8_0_matches_cpu() {
+    let Some(d) = dev() else { return };
+    let (cols, toks) = (96usize, 3usize);
+    let nb = cols / 32;
+    let mut raw = Vec::new();
+    let mut cpu = vec![vec![0.0f32; cols]; toks];
+    for (t, row) in cpu.iter_mut().enumerate() {
+        for b in 0..nb {
+            let dd = f16::from_f32(0.01 * (1 + t + b) as f32);
+            raw.extend_from_slice(&dd.to_le_bytes());
+            for j in 0..32 {
+                let q = (((t * 7 + b * 13 + j * 5) % 255) as i32 - 127) as i8;
+                raw.push(q as u8);
+                row[b * 32 + j] = dd.to_f32() * q as f32 * 2.0;
+            }
+        }
+    }
+    let gb = d.upload_u8(&raw).unwrap();
+    let go = d.alloc_f32(cols).unwrap();
+    for (t, want) in cpu.iter().enumerate() {
+        d.embed_q8_0(&gb, &go, t as u32, cols as u32, 2.0).unwrap();
+        close("embed", &down(&d, &go, cols), want, 1e-6);
+    }
+}
+
+#[test]
+fn embed_q6_k_matches_cpu() {
+    use crate::backend::nvme_moe::gguf::GgmlType;
+    use crate::backend::nvme_moe::quant::matvec_cpu_ref;
+    let Some(d) = dev() else { return };
+    let (cols, toks) = (512usize, 3usize);
+    let row_bytes = cols / 256 * 210;
+    // Arbitrary bytes are valid Q6_K except the f16 scale; keep it small and finite.
+    let mut raw: Vec<u8> = (0..toks * row_bytes).map(|i| ((i * 2654435761usize) >> 7) as u8).collect();
+    for t in 0..toks {
+        for b in 0..cols / 256 {
+            let o = t * row_bytes + b * 210 + 208;
+            raw[o..o + 2].copy_from_slice(&f16::from_f32(0.003 * (1 + t + b) as f32).to_le_bytes());
+        }
+    }
+    // CPU reference: column c of W via a one-hot matvec, so cpu[t][c] = W[t, c].
+    let mut cpu = vec![vec![0.0f32; cols]; toks];
+    let mut x = vec![0.0f32; cols];
+    let mut col = vec![0.0f32; toks];
+    for c in 0..cols {
+        x[c] = 1.0;
+        matvec_cpu_ref(&raw, GgmlType::Q6K, toks, cols, &x, &mut col).unwrap();
+        x[c] = 0.0;
+        for t in 0..toks {
+            cpu[t][c] = col[t] * 0.5;
+        }
+    }
+    let gb = d.upload_u8(&raw).unwrap();
+    let go = d.alloc_f32(cols).unwrap();
+    for (t, want) in cpu.iter().enumerate() {
+        d.embed_row(GgmlType::Q6K, &gb, &go, t as u32, cols as u32, 0.5).unwrap();
+        close("embed_q6_k", &down(&d, &go, cols), want, 1e-6);
+    }
+}
+
+/// Random weights of `ty` with sane f16 scales, so GPU and CPU see the same finite values.
+fn rand_weights(ty: crate::backend::nvme_moe::gguf::GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let floats = |n: usize| rnd(n, seed);
+    match ty {
+        T::F32 => bytes(&floats(rows * cols)),
+        T::F16 => floats(rows * cols).iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect(),
+        T::BF16 => floats(rows * cols).iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect(),
+        _ => {
+            // (block elems, block bytes, f16 scale byte offsets)
+            let (be, bb, scales): (usize, usize, &[usize]) = match ty {
+                T::Q8_0 => (32, 34, &[0]),
+                T::Q5_1 => (32, 24, &[0, 2]),
+                T::IQ4NL => (32, 18, &[0]),
+                T::Q4K => (256, 144, &[0, 2]),
+                T::Q5K => (256, 176, &[0, 2]),
+                T::Q6K => (256, 210, &[208]),
+                T::IQ3S => (256, 110, &[0]),
+                other => panic!("rand_weights: {other:?}"),
+            };
+            let n = rows * cols / be * bb;
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut out: Vec<u8> = (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 24) as u8
+                })
+                .collect();
+            for (bi, blk) in out.chunks_exact_mut(bb).enumerate() {
+                for (k, &o) in scales.iter().enumerate() {
+                    let v = 0.002 + 0.001 * ((bi + k) % 7) as f32;
+                    blk[o..o + 2].copy_from_slice(&f16::from_f32(v).to_le_bytes());
+                }
+            }
+            out
+        }
+    }
+}
+
+#[test]
+fn matvec_all_types_match_cpu() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    use crate::backend::nvme_moe::quant::matvec_cpu_ref;
+    let Some(d) = dev() else { return };
+    for ty in [T::F32, T::F16, T::BF16, T::Q8_0, T::Q5_1, T::IQ4NL, T::Q4K, T::Q5K, T::Q6K, T::IQ3S] {
+        for &(rows, cols) in &[(37usize, 512usize), (5, 2048), (64, 4096), (301, 256), (3, 8192), (9, 768)] {
+            let w = rand_weights(ty, rows, cols, rows as u64 * 31 + cols as u64);
+            let x = rnd(cols, 7);
+            let mut cpu = vec![0.0f32; rows];
+            if ty == T::F16 {
+                // matvec_cpu_ref has no F16 path: widen to F32 and use that.
+                let wf: Vec<f32> = w.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
+                matvec_cpu_ref(&bytes(&wf), T::F32, rows, cols, &x, &mut cpu).unwrap();
+            } else {
+                matvec_cpu_ref(&w, ty, rows, cols, &x, &mut cpu).unwrap();
+            }
+            // Pad in front so a non-zero offset is exercised too.
+            let mut buf = vec![0u8; 256];
+            buf.extend_from_slice(&w);
+            let gw = d.upload_u8(&buf).unwrap();
+            let gx = up(&d, &x);
+            let gy = d.alloc_f32(rows).unwrap();
+            d.launch_matvec(&gw, 256, ty, rows as u32, cols as u32, &gx, &gy).unwrap();
+            let got = down(&d, &gy, rows);
+            let scale = cpu.iter().map(|v| v.abs()).fold(1e-3f32, f32::max);
+            for (i, (g, c)) in got.iter().zip(&cpu).enumerate() {
+                assert!(
+                    (g - c).abs() <= 1e-4 * scale + 1e-5,
+                    "{ty:?} {rows}x{cols} row {i}: gpu {g} cpu {c}"
+                );
+            }
+        }
+    }
+}
+
+/// `cargo test --features "nvme-cuda native" --lib bench_matvec -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_matvec() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    let shapes: &[(T, usize, usize, &str)] = &[
+        (T::Q6K, 12288, 2048, "attn_qkv_gate"),
+        (T::Q6K, 2048, 4096, "ssm_out"),
+        (T::Q6K, 512, 2048, "expert gate/up"),
+        (T::Q6K, 2048, 512, "expert down"),
+        (T::Q6K, 248320, 2048, "output head"),
+        (T::BF16, 260, 8192, "hc down_inject"),
+        (T::BF16, 8192, 256, "hc up"),
+        (T::F32, 256, 2048, "router"),
+    ];
+    for &(ty, rows, cols, name) in shapes {
+        let w = rand_weights(ty, rows, cols, 1);
+        let gw = d.upload_u8(&w).unwrap();
+        let gx = up(&d, &rnd(cols, 2));
+        let gy = d.alloc_f32(rows).unwrap();
+        for _ in 0..3 {
+            d.launch_matvec(&gw, 0, ty, rows as u32, cols as u32, &gx, &gy).unwrap();
+        }
+        d.synchronize().unwrap();
+        let iters = 50;
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            d.launch_matvec(&gw, 0, ty, rows as u32, cols as u32, &gx, &gy).unwrap();
+        }
+        d.synchronize().unwrap();
+        let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("{name:16} {ty:?} {rows}x{cols}: {us:8.1} us  {:7.1} GB/s", w.len() as f64 / us / 1e3);
+    }
+}
+
+/// Host reference of the router (same as qwen4exp_cuda::select_topk_softmax).
+fn topk_softmax_ref(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut p: Vec<(usize, f32)> = logits.iter().enumerate().map(|(i, &v)| (i, (v - mx).exp())).collect();
+    let s: f32 = p.iter().map(|x| x.1).sum::<f32>().max(1e-12);
+    p.iter_mut().for_each(|x| x.1 /= s);
+    p.sort_by(|a, b| b.1.total_cmp(&a.1));
+    p.truncate(k);
+    let st: f32 = p.iter().map(|x| x.1).sum::<f32>().max(6.103_515_6e-5);
+    p.iter_mut().for_each(|x| x.1 /= st);
+    p
+}
+
+#[test]
+fn gpu_routed_experts_match_host_dispatch() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let d = CudaMoeDevice::new(ord, 8, 1 << 18, 512, 512).unwrap();
+    let (embd, n_expert, k, layer) = (256usize, 8usize, 3usize, 1usize);
+    for (ty, ff, fused) in [(T::Q8_0, 64usize, false), (T::Q8_0, 64, true), (T::Q6K, 256, false), (T::Q6K, 256, true)] {
+        let bytes_of = |rows: usize, cols: usize| match ty {
+            T::Q6K => rows * cols / 256 * 210,
+            _ => rows * cols / 32 * 34,
+        };
+        let tref = |rows: usize, cols: usize| TensorSliceRef {
+            shard_idx: 0,
+            abs_offset: 0,
+            byte_len: bytes_of(rows, cols) as u64,
+            cols: cols as u32,
+            rows: rows as u32,
+            ggml_type: ty,
+        };
+        let mat = bytes_of(ff, embd);
+        let offsets = if fused {
+            SlotTensorOffsets::FusedGateUp { gate_up_offset: 0, gate_up: tref(2 * ff, embd), down_offset: 2 * mat, down: tref(embd, ff) }
+        } else {
+            SlotTensorOffsets::SplitGateUp {
+                gate_offset: 0,
+                gate: tref(ff, embd),
+                up_offset: mat,
+                up: tref(ff, embd),
+                down_offset: 2 * mat,
+                down: tref(embd, ff),
+            }
+        };
+        let mut entries = Vec::new();
+        for e in 0..n_expert {
+            let mut data = rand_weights(ty, 2 * ff, embd, 100 + e as u64);
+            data.extend(rand_weights(ty, embd, ff, 200 + e as u64));
+            d.write_slot_for_test(e, &data, layer as u16, e as u16).unwrap();
+            entries.push((layer, e, e, offsets));
+        }
+        let n_rows = 3usize;
+        let r = d.build_routed(2, n_expert, k, n_rows, &entries).unwrap();
+        let x = rnd(embd * n_rows, 5);
+        let gx = up(&d, &x);
+        // Row 0 includes a tie (0.7 twice): the lower index must win, as on the host.
+        let mut logits = vec![0.1f32, 0.7, -0.3, 0.7, 1.2, -1.0, 0.05, 0.4];
+        logits.extend(rnd(n_expert * (n_rows - 1), 77));
+        let glog = up(&d, &logits);
+
+        d.router_topk(&r, &glog, n_rows as u32).unwrap();
+        let (idx, w) = d.routed_selection(&r).unwrap();
+        let wants: Vec<_> = (0..n_rows).map(|t| topk_softmax_ref(&logits[t * n_expert..(t + 1) * n_expert], k)).collect();
+        for (t, want) in wants.iter().enumerate() {
+            for (j, &(e, p)) in want.iter().enumerate() {
+                assert_eq!(idx[t * k + j] as usize, e, "fused={fused} row {t} pick {j}");
+                assert!((w[t * k + j] - p).abs() < 1e-6, "fused={fused} row {t} weight {j}: {} vs {p}", w[t * k + j]);
+            }
+        }
+
+        let gpu_out = d.alloc_f32(embd * n_rows).unwrap();
+        d.moe_experts_routed(&r, layer, &gx, &gpu_out, embd as u32, true, 0.0, n_rows as u32).unwrap();
+        let host_out = d.alloc_f32(embd * n_rows).unwrap();
+        for (t, want) in wants.iter().enumerate() {
+            let list: Vec<_> = want.iter().map(|&(e, p)| (e, offsets, p)).collect();
+            d.moe_experts(&at(&gx, t * embd), &list, &at(&host_out, t * embd), embd as u32, true, 0.0).unwrap();
+        }
+        close(&format!("routed {ty:?} fused={fused}"), &down(&d, &gpu_out, embd * n_rows), &down(&d, &host_out, embd * n_rows), 1e-4);
+    }
+}
+
+/// Batched matvec (`launch_matvec_rows`, weights read once per group of rows) equals one
+/// `launch_matvec` per row, for strided rows, including counts above `MAX_MV_BATCH`.
+#[test]
+fn matvec_rows_matches_per_row() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for (ty, rows, cols) in [(T::Q6K, 300usize, 512usize), (T::F32, 37, 256), (T::F16, 5, 2048), (T::BF16, 1, 512), (T::Q8_0, 40, 256)] {
+        let w = d.upload_u8(&rand_weights(ty, rows, cols, 9)).unwrap();
+        for n in [1usize, 2, 3, 8, 11] {
+            let (xs, ys) = (cols + 4, rows + 1);
+            let x = up(&d, &rnd(n * xs, 31 + n as u64));
+            let yb = d.alloc_f32(n * ys).unwrap();
+            let yr = d.alloc_f32(n * ys).unwrap();
+            d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &x, xs, &yb, ys, n).unwrap();
+            for t in 0..n {
+                d.launch_matvec(&w, 0, ty, rows as u32, cols as u32, &at(&x, t * xs), &at(&yr, t * ys)).unwrap();
+            }
+            let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
+            for t in 0..n {
+                close(&format!("{ty:?} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 1e-4);
+            }
+        }
+    }
+}
+
+#[test]
+fn logits_topk_matches_host_sort() {
+    use crate::backend::nvme_moe::cuda::{logits_topk_cand_len, LOGITS_TOPK};
+    let Some(d) = dev() else { return };
+    for n in [7usize, 1000, 4096, 5000, 248_320] {
+        let mut v = rnd(n, n as u64);
+        // Non-finite values never win; equal values go to the lower index.
+        v[n / 2] = f32::NAN;
+        v[n / 3] = f32::INFINITY;
+        if n > 100 {
+            v[10] = 50.0;
+            v[n - 1] = 50.0;
+            v[n / 4] = f32::NEG_INFINITY;
+        }
+        let gv = up(&d, &v);
+        let cl = logits_topk_cand_len(n as u32);
+        let (cv, ci) = (d.alloc_f32(cl).unwrap(), d.alloc_u32(cl).unwrap());
+        let (ov, oi) = (d.alloc_f32(LOGITS_TOPK).unwrap(), d.alloc_u32(LOGITS_TOPK).unwrap());
+        d.logits_topk(&gv, n as u32, &cv, &ci, &ov, &oi).unwrap();
+        let (mut hv, mut hi) = (vec![0f32; LOGITS_TOPK], vec![0u32; LOGITS_TOPK]);
+        d.dtoh_f32(&ov, &mut hv).unwrap();
+        d.dtoh_u32(&oi, &mut hi).unwrap();
+        let mut want: Vec<(u32, f32)> =
+            v.iter().enumerate().filter(|(_, x)| x.is_finite()).map(|(i, &x)| (i as u32, x)).collect();
+        want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let k = LOGITS_TOPK.min(want.len());
+        for j in 0..k {
+            assert_eq!((hi[j], hv[j]), want[j], "n={n} rank {j}");
+        }
+        for (j, v) in hv.iter().enumerate().skip(k) {
+            assert!(!v.is_finite(), "n={n} rank {j} should be empty");
+        }
+    }
+}
+
+/// Cross-GPU ordering: B waits on an event recorded on A after a long queue; once B's own
+/// event completes, A's work must be complete too. Needs two GPUs (`--ignored`).
+#[test]
+#[ignore]
+fn cross_gpu_event_wait_orders_work() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let (Ok(a), Ok(b)) = (CudaMoeDevice::new(0, 1, 1 << 16, 512, 512), CudaMoeDevice::new(1, 1, 1 << 16, 512, 512)) else {
+        return;
+    };
+    let (rows, cols) = (4096usize, 4096usize);
+    let w = a.upload_u8(&rand_weights(T::F32, rows, cols, 3)).unwrap();
+    let x = up(&a, &rnd(cols, 4));
+    let y = a.alloc_f32(rows).unwrap();
+    let pin = a.alloc_pinned::<f32>(rows).unwrap();
+    for _ in 0..20 {
+        for _ in 0..200 {
+            a.launch_matvec(&w, 0, T::F32, rows as u32, cols as u32, &x, &y).unwrap();
+        }
+        a.dtoh_pinned_async(&y, &pin, 0, rows).unwrap();
+        let ea = a.record_event().unwrap();
+        b.wait_event(&ea).unwrap();
+        // The engine drops the hop event right after queueing the wait.
+        drop(ea);
+        let eb = b.record_event().unwrap();
+        eb.synchronize().unwrap();
+        let probe = a.record_event().unwrap();
+        let done = probe.is_complete();
+        println!("A done when B's event fired: {done}");
+        assert!(done, "B's event fired before A's work it waited for");
+        a.synchronize().unwrap();
+    }
+}
+
+/// The routed MoE path must be bit-for-bit deterministic for identical inputs.
+#[test]
+fn gpu_routed_experts_deterministic() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (embd, ff, n_expert, k, rows) = (2048usize, 512usize, 16usize, 8usize, 29usize);
+    let mat = ff * embd / 256 * 210;
+    let d = CudaMoeDevice::new(ord, n_expert, 3 * mat, embd, ff).unwrap();
+    let tref = |r: usize, c: usize| TensorSliceRef {
+        shard_idx: 0,
+        abs_offset: 0,
+        byte_len: (r * c / 256 * 210) as u64,
+        cols: c as u32,
+        rows: r as u32,
+        ggml_type: T::Q6K,
+    };
+    let offsets = SlotTensorOffsets::SplitGateUp {
+        gate_offset: 0,
+        gate: tref(ff, embd),
+        up_offset: mat,
+        up: tref(ff, embd),
+        down_offset: 2 * mat,
+        down: tref(embd, ff),
+    };
+    let mut entries = Vec::new();
+    for e in 0..n_expert {
+        let mut data = rand_weights(T::Q6K, 2 * ff, embd, 100 + e as u64);
+        data.extend(rand_weights(T::Q6K, embd, ff, 200 + e as u64));
+        d.write_slot_for_test(e, &data, 0, e as u16).unwrap();
+        entries.push((0, e, e, offsets));
+    }
+    let r = d.build_routed(1, n_expert, k, 32, &entries).unwrap();
+    let gx = up(&d, &rnd(embd * rows, 5));
+    let glog = up(&d, &rnd(n_expert * rows, 6));
+    let out = d.alloc_f32(embd * rows).unwrap();
+    let mut first: Option<(Vec<u32>, Vec<f32>, Vec<f32>)> = None;
+    for it in 0..200 {
+        d.router_topk(&r, &glog, rows as u32).unwrap();
+        d.moe_experts_routed(&r, 0, &gx, &out, embd as u32, true, 0.0, rows as u32).unwrap();
+        let (idx, w) = d.routed_selection(&r).unwrap();
+        let o = down(&d, &out, embd * rows);
+        match &first {
+            None => first = Some((idx, w, o)),
+            Some((i0, w0, o0)) => {
+                assert_eq!(&idx, i0, "iter {it}: selection differs");
+                let wb = w.iter().zip(w0).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(wb, 0, "iter {it}: weights differ");
+                let ob: Vec<usize> = o.iter().zip(o0).enumerate().filter(|(_, (a, b))| a.to_bits() != b.to_bits()).map(|(i, _)| i).collect();
+                assert!(ob.is_empty(), "iter {it}: {} outputs differ, first at {:?}", ob.len(), &ob[..ob.len().min(5)]);
+            }
+        }
+    }
+}
+
+/// GPU lightning indexer (push/pool, score, top-k) against the host `IndexerState`.
+#[test]
+fn gpu_indexer_matches_host() {
+    use super::qwen4exp_common::{IndexerParams, IndexerState};
+    let Some(d) = dev() else { return };
+    let ip = IndexerParams { n_head: 4, head_dim: 128, top_k: 64, kpool: 4, n_rot: 64, rope_base: 1e7, eps: 1e-6 };
+    let (hd, kp) = (ip.head_dim, ip.kpool);
+    let n_tok = 5000usize;
+    let w: Vec<f32> = rnd(hd, 77).iter().map(|v| 1.0 + 0.5 * v).collect();
+    let wb = d.upload_u8(&bytes(&w)).unwrap();
+    let ring = d.alloc_u16(kp * hd).unwrap();
+    let pooled = d.alloc_u16(ip.max_blocks(n_tok as u32) * hd).unwrap();
+    let scores = d.alloc_f32(ip.max_blocks(n_tok as u32)).unwrap();
+    let sel = d.alloc_u32(ip.max_selected()).unwrap();
+    let kbuf = d.alloc_f32(hd).unwrap();
+    let qbuf = d.alloc_f32(ip.n_head * hd).unwrap();
+    let mut host = IndexerState::default();
+    let (mut checked, mut mismatched) = (0usize, 0usize);
+    let mut want = Vec::new();
+    for pos in 0..n_tok as u32 {
+        let k = rnd(hd, 1000 + pos as u64);
+        d.htod_f32(&k, &kbuf).unwrap();
+        d.idx_push(&kbuf, &ring, &pooled, &wb, 0, pos, kp as u32, hd as u32, ip.n_rot, ip.rope_base, ip.eps).unwrap();
+        host.push(&ip, &w, pos, &k).unwrap();
+        // Check every 13th selecting position (and the last), across the 1024-block chunk edge.
+        if !IndexerState::needs_selection(&ip, pos) || (pos % 13 != 0 && pos + 1 != n_tok as u32) {
+            continue;
+        }
+        let q = rnd(ip.n_head * hd, 50_000 + pos as u64);
+        d.htod_f32(&q, &qbuf).unwrap();
+        let n_vis = (pos + 1) / kp as u32;
+        let n_top = ip.n_top_pools() as u32;
+        d.idx_score(&qbuf, &pooled, &scores, n_vis, ip.n_head as u32, hd as u32, 1.0 / (hd as f32).sqrt()).unwrap();
+        d.idx_topk(&scores, &sel, n_vis, n_top, kp as u32, pos).unwrap();
+        let n_sel = n_top as usize * kp + (pos as usize + 1) % kp;
+        let mut got = vec![0u32; n_sel];
+        d.dtoh_u32(&at(&sel, 0), &mut got).unwrap();
+        host.select(&ip, &q, pos, &mut want).unwrap();
+        checked += 1;
+        if got != want {
+            // Near-equal scores may swap one block across the cut (f32 summation order).
+            let diff = got.iter().filter(|c| want.binary_search(c).is_err()).count();
+            assert!(diff <= kp, "pos {pos}: {diff} sel berbeda dari host");
+            assert!(got.windows(2).all(|w| w[0] < w[1]), "pos {pos}: sel tidak naik");
+            mismatched += 1;
+        }
+    }
+    assert!(checked > 300, "hanya {checked} posisi dicek");
+    assert!(mismatched * 50 <= checked, "{mismatched}/{checked} posisi berbeda dari host");
+    eprintln!("indexer GPU vs host: {checked} posisi, {mismatched} beda tipis");
+}

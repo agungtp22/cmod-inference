@@ -469,7 +469,10 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
                         .checked_div(tm.active_prompt_total)
                         .unwrap_or(0)
                         .min(100);
-                    (format!("Reading prompt · {pct}%"), th.progress)
+                    (
+                        format!("Reading prompt · {pct}% · {:.1} tok/s", tm.active_speed_tps),
+                        th.progress,
+                    )
                 }
                 "generating" => (
                     format!("Generating · {:.1} tok/s", tm.active_speed_tps),
@@ -834,10 +837,11 @@ fn draw_model_state_bar(f: &mut Frame, app: &TuiApp, st: &StatusResponse, area: 
                 let r = proc as f64 / total as f64;
                 (
                     format!(
-                        "{} / {} tokens · {:.0}%",
+                        "{} / {} tokens · {:.0}% · {:.1} tok/s",
                         fmt_commas(proc),
                         fmt_commas(total),
-                        r * 100.0
+                        r * 100.0,
+                        tm.active_speed_tps
                     ),
                     r,
                     th.progress,
@@ -1121,6 +1125,7 @@ fn draw_recent_requests_compact(
         Cell::from("PROMPT"),
         Cell::from("REUSED"),
         Cell::from("OUTPUT"),
+        Cell::from("READ/S"),
         Cell::from("TOK/S"),
         Cell::from("DURATION"),
     ])
@@ -1157,6 +1162,11 @@ fn draw_recent_requests_compact(
             } else {
                 "   --".to_string()
             };
+            let read_str = if rec.prefill_tps > 0.0 {
+                format!("{:>6.1}", rec.prefill_tps)
+            } else {
+                "    --".to_string()
+            };
             table_rows.push(Row::new(vec![
                 Cell::from(rec.time_label.clone()).style(Style::default().fg(th.text)),
                 Cell::from(status_lbl).style(Style::default().fg(status_col)),
@@ -1166,6 +1176,7 @@ fn draw_recent_requests_compact(
                     .style(Style::default().fg(if rec.reused_tokens > 0 { th.accent } else { th.muted })),
                 Cell::from(format!("{:>6}", fmt_commas(rec.output_tokens)))
                     .style(Style::default().fg(th.text)),
+                Cell::from(read_str).style(Style::default().fg(th.text)),
                 Cell::from(tps_str).style(Style::default().fg(th.text)),
                 Cell::from(format!("{:>6.1} s", rec.duration_ms as f64 / 1000.0))
                     .style(Style::default().fg(th.muted)),
@@ -1182,6 +1193,7 @@ fn draw_recent_requests_compact(
             Cell::from("-"),
             Cell::from("-"),
             Cell::from("-"),
+            Cell::from("-"),
         ]));
     }
 
@@ -1189,6 +1201,7 @@ fn draw_recent_requests_compact(
         Constraint::Length(9),
         Constraint::Length(7),
         Constraint::Length(8),
+        Constraint::Length(7),
         Constraint::Length(7),
         Constraint::Length(7),
         Constraint::Length(7),
@@ -1335,7 +1348,7 @@ fn draw_requests(f: &mut Frame, app: &TuiApp, area: Rect) {
     let flt = app.filter_query.to_ascii_lowercase();
     let header = Row::new(vec![
         "TIME", "STATUS", "SLOT", "LANE", "MODEL", "PROMPT", "REUSED", "OUTPUT", "TTFT",
-        "TOK/S", "DURATION", "STOP",
+        "READ/S", "TOK/S", "DURATION", "STOP",
     ])
     .style(Style::default().fg(th.accent).add_modifier(Modifier::BOLD));
 
@@ -1367,6 +1380,11 @@ fn draw_requests(f: &mut Frame, app: &TuiApp, area: Rect) {
                 Cell::from(fmt_commas(r.reused_tokens)),
                 Cell::from(fmt_commas(r.output_tokens)),
                 Cell::from(format!("{} ms", r.prefill_ms)),
+                Cell::from(if r.prefill_tps > 0.0 {
+                    format!("{:.1}", r.prefill_tps)
+                } else {
+                    "-".to_string()
+                }),
                 Cell::from(if r.decode_tps > 0.0 {
                     format!("{:.1}", r.decode_tps)
                 } else {
@@ -1395,6 +1413,7 @@ fn draw_requests(f: &mut Frame, app: &TuiApp, area: Rect) {
             Constraint::Length(8),
             Constraint::Length(7),
             Constraint::Length(9),
+            Constraint::Length(7),
             Constraint::Length(7),
             Constraint::Length(9),
             Constraint::Length(10),

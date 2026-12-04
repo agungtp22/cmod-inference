@@ -154,6 +154,18 @@ TIPS:
         #[arg(long)]
         vram_cache_mb: Option<usize>,
 
+        /// GPU untuk --backend nvme-moe (CUDA): `all` atau ordinal `0,1`
+        #[arg(long)]
+        gpus: Option<String>,
+
+        /// Pembagian layer antar GPU untuk nvme-moe (CUDA): `auto` atau layer awal GPU ke-2.. (mis. `24,36`)
+        #[arg(long)]
+        layer_split: Option<String>,
+
+        /// Urutan GPU nvme-moe (CUDA): `auto` (tercepat paling akhir) | `as-given`
+        #[arg(long)]
+        gpu_order: Option<String>,
+
         /// Mode pembagian Multi-GPU: layer | row | tensor | none
         #[arg(long)]
         split_mode: Option<String>,
@@ -205,6 +217,14 @@ TIPS:
         /// Tampilkan log mentah C++ llama.cpp / Metal / CUDA di stderr
         #[arg(long)]
         llama_logs: bool,
+
+        /// Direktori riwayat chat Web UI (studio.db, SQLite; default: ~/.cmod/studio)
+        #[arg(long, env = "CMOD_STUDIO_DATA_DIR")]
+        studio_data_dir: Option<PathBuf>,
+
+        /// Jangan simpan riwayat chat Web UI di server (UI memakai penyimpanan browser)
+        #[arg(long)]
+        no_studio_db: bool,
     },
     /// Deteksi GPU/CPU/VRAM dan rekomendasikan backend terbaik
     Hardware,
@@ -274,7 +294,7 @@ TIPS:
     NvmeBench {
         /// Path file model MoE .gguf (contoh: ~/.cmod/models/gemma-4-26B-A4B-it-UD-IQ4_NL.gguf)
         model: PathBuf,
-        /// Anggaran VRAM LRU Expert Cache dalam MB (default: 4096 MB)
+        /// Anggaran VRAM LRU Expert Cache dalam MB, per GPU (default: 4096 MB)
         #[arg(long, default_value_t = 4096)]
         vram_cache_mb: usize,
         /// Jumlah simulasi token untuk mengukur throughput streaming & hit rate (default: 16)
@@ -286,6 +306,16 @@ TIPS:
         /// Jumlah thread paralel pread NVMe (default: 6)
         #[arg(long, default_value_t = 6)]
         io_threads: usize,
+        /// GPU yang dipakai: `all` atau daftar ordinal `0,1` (CUDA saja). Tanpa flag ini:
+        /// env `CMOD_CUDA_DEVICE` bila diset, selain itu semua GPU.
+        #[arg(long)]
+        gpus: Option<String>,
+        /// Pembagian layer antar GPU: `auto` (sesuai VRAM bebas) atau layer awal GPU ke-2.. (mis. `24,36`)
+        #[arg(long, default_value = "auto")]
+        layer_split: String,
+        /// Urutan GPU: `auto` (GPU tercepat paling akhir) atau `as-given`
+        #[arg(long, default_value = "auto")]
+        gpu_order: String,
     },
     /// Hentikan proses server `cmod serve` yang sedang berjalan di mesin ini
     Stop {
@@ -502,14 +532,23 @@ async fn main() -> Result<()> {
             tokens,
             no_direct_io,
             io_threads,
+            gpus,
+            layer_split,
+            gpu_order,
         } => {
             let expanded = expand_tilde(&model);
+            let gpu_opts = cmod_inference::backend::nvme_moe::BenchGpuOptions {
+                gpus,
+                layer_split,
+                gpu_order,
+            };
             cmod_inference::backend::nvme_moe::run_nvme_bench(
                 &expanded,
                 vram_cache_mb,
                 tokens,
                 !no_direct_io,
                 io_threads,
+                &gpu_opts,
             )?;
         }
         Commands::Stop { pid } => {
@@ -536,6 +575,9 @@ async fn main() -> Result<()> {
             gpu_layers,
             moe_cpu_offload,
             vram_cache_mb,
+            gpus,
+            layer_split,
+            gpu_order,
             split_mode,
             tensor_split,
             main_gpu,
@@ -549,6 +591,8 @@ async fn main() -> Result<()> {
             verify_model,
             require_sha256,
             llama_logs,
+            studio_data_dir,
+            no_studio_db,
         } => {
             if llama_logs {
                 std::env::set_var("CMOD_INFERENCE_LLAMA_LOGS", "1");
@@ -711,6 +755,15 @@ async fn main() -> Result<()> {
             if let Some(mb) = vram_cache_mb {
                 cfg.backend.vram_cache_mb = mb.max(256);
             }
+            if let Some(g) = gpus {
+                cfg.backend.gpus = g;
+            }
+            if let Some(ls) = layer_split {
+                cfg.backend.layer_split = ls;
+            }
+            if let Some(go) = gpu_order {
+                cfg.backend.gpu_order = go;
+            }
             if let Some(sm) = split_mode {
                 let mode = sm.trim().to_ascii_lowercase();
                 if matches!(mode.as_str(), "none" | "layer" | "row" | "tensor") {
@@ -813,7 +866,10 @@ async fn main() -> Result<()> {
 
             let (_managed, backend): (Option<ManagedLlamaServer>, Arc<dyn InferenceBackend>) =
                 if matches!(cfg.backend.kind, BackendKind::NvmeMoe) {
-                    #[cfg(all(target_os = "macos", feature = "native"))]
+                    #[cfg(any(
+                        all(target_os = "macos", feature = "native"),
+                        all(feature = "nvme-cuda", feature = "native")
+                    ))]
                     {
                         let moe = cmod_inference::backend::nvme_moe::load_nvme_moe_backend(
                             &cfg.backend,
@@ -822,10 +878,13 @@ async fn main() -> Result<()> {
                         )?;
                         (None, moe)
                     }
-                    #[cfg(not(all(target_os = "macos", feature = "native")))]
+                    #[cfg(not(any(
+                        all(target_os = "macos", feature = "native"),
+                        all(feature = "nvme-cuda", feature = "native")
+                    )))]
                     {
                         anyhow::bail!(
-                            "Backend 'nvme-moe' saat ini memerlukan macOS Apple Silicon dengan build --features metal"
+                            "Backend 'nvme-moe' memerlukan macOS Apple Silicon (build --features metal) atau NVIDIA GPU (build --features cuda)"
                         );
                     }
                 } else if matches!(cfg.backend.kind, BackendKind::Native) {
@@ -868,6 +927,14 @@ async fn main() -> Result<()> {
                 "cmod-inference aktif (OpenAI /v1/chat/completions + Anthropic /v1/messages)"
             );
 
+            #[cfg(feature = "studio")]
+            let studio_cfg = cmod_studio::StudioConfig {
+                data_dir: (!no_studio_db).then(|| studio_data_dir.unwrap_or_else(cmod_studio::default_data_dir)),
+                api_keys: cfg.server.api_keys.clone(),
+            };
+            #[cfg(not(feature = "studio"))]
+            let _ = (studio_data_dir, no_studio_db);
+
             let state = AppState {
                 config: Arc::new(cfg),
                 backend,
@@ -879,7 +946,10 @@ async fn main() -> Result<()> {
             };
 
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, build_router(state))
+            let app = build_router(state);
+            #[cfg(feature = "studio")]
+            let app = app.merge(cmod_studio::router(studio_cfg));
+            axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
         }

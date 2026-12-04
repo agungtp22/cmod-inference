@@ -526,6 +526,32 @@ kernel void embed_q8_0(
     out[i] = d * (float)q * p.scale;
 }
 
+// Q6_K token embedding row: element i of row tok_id (cols % 256 == 0).
+kernel void embed_q6_k(
+    device const uchar* embd_raw [[buffer(0)]],
+    device float* out            [[buffer(1)]],
+    constant EmbedParams& p      [[buffer(2)]],
+    uint i                       [[thread_position_in_grid]]
+) {
+    if (i >= p.cols) return;
+    uint nb = p.cols / 256;
+    ulong row_bytes = (ulong)nb * 210;
+    device const uchar* blk = embd_raw + (ulong)p.tok_id * row_bytes + (ulong)(i / 256) * 210;
+    uint j = i % 256;
+    uint n = j / 128;
+    uint r = j % 128;
+    uint quarter = r / 32;
+    uint l = r % 32;
+    uchar ql = blk[n * 64 + l + (quarter & 1u) * 32];
+    uchar qh = blk[128 + n * 32 + l];
+    int8_t sc = (int8_t)blk[192 + n * 8 + l / 16 + quarter * 2];
+    uint lo = (quarter >= 2) ? (uint)(ql >> 4) : (uint)(ql & 0x0fu);
+    int q = (int)(lo | (((uint)(qh >> (2 * quarter)) & 3u) << 4)) - 32;
+    ushort d_bits = (ushort)blk[208] | ((ushort)blk[209] << 8);
+    float d = (float)as_type<half>(d_bits);
+    out[i] = d * (float)sc * (float)q * p.scale;
+}
+
 kernel void rmsnorm(
     device const float* x   [[buffer(0)]],
     device const float* w   [[buffer(1)]],
@@ -676,6 +702,62 @@ kernel void gqa_attention_f16(
         if (tid + 256 < p.head_dim) {
             acc1 = acc1 * alpha + beta * (float)vh_base[off + tid + 256];
         }
+    }
+
+    float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    device float* oh = out + (ulong)head * p.head_dim;
+    if (tid < p.head_dim) oh[tid] = acc0 * inv_l;
+    if (tid + 256 < p.head_dim) oh[tid + 256] = acc1 * inv_l;
+}
+
+// Same as gqa_attention_f16, but over the cache cells sel[0..p.seq_len) (QSA lightning-indexer
+// pick). Dispatch: threadgroups = (n_heads, 1, 1), threads_per_threadgroup = (256, 1, 1).
+kernel void gqa_attention_f16_sel(
+    device const float* q      [[buffer(0)]],
+    device const half* k_cache [[buffer(1)]],
+    device const half* v_cache [[buffer(2)]],
+    device float* out          [[buffer(3)]],
+    constant GqaParams& p      [[buffer(4)]],
+    device const uint* sel     [[buffer(5)]],
+    uint head                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]]
+) {
+    if (head >= p.n_heads) return;
+    uint kv_ratio = p.n_heads / p.n_head_kv;
+    uint kv_head = head / kv_ratio;
+    device const float* qh = q + (ulong)head * p.head_dim;
+    device const half* kh_base = k_cache + (ulong)kv_head * p.max_seq * p.head_dim;
+    device const half* vh_base = v_cache + (ulong)kv_head * p.max_seq * p.head_dim;
+
+    float q0 = (tid < p.head_dim) ? qh[tid] : 0.0f;
+    float q1 = (tid + 256 < p.head_dim) ? qh[tid + 256] : 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    threadgroup float sdata[256];
+
+    for (uint step = 0; step < p.seq_len; step++) {
+        ulong off = (ulong)sel[step] * p.head_dim;
+        float dot = 0.0f;
+        if (tid < p.head_dim) dot += q0 * (float)kh_base[off + tid];
+        if (tid + 256 < p.head_dim) dot += q1 * (float)kh_base[off + tid + 256];
+        sdata[tid] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) sdata[tid] += sdata[tid + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float score = sdata[0] * p.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float m_new = (step == 0) ? score : max(m_run, score);
+        float alpha = (step == 0) ? 0.0f : exp(m_run - m_new);
+        float beta  = exp(score - m_new);
+        l_run = l_run * alpha + beta;
+        m_run = m_new;
+        if (tid < p.head_dim) acc0 = acc0 * alpha + beta * (float)vh_base[off + tid];
+        if (tid + 256 < p.head_dim) acc1 = acc1 * alpha + beta * (float)vh_base[off + tid + 256];
     }
 
     float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
@@ -1300,6 +1382,8 @@ kernel void add_three_inplace(
         pipe_iq4_nl: ComputePipelineState,
         pipe_iq3_s: ComputePipelineState,
         pipe_embed_q8_0: ComputePipelineState,
+        pipe_embed_q6_k: ComputePipelineState,
+        pipe_gqa_sel: ComputePipelineState,
         pipe_rmsnorm: ComputePipelineState,
         pipe_head_norm_rope: ComputePipelineState,
         pipe_kv_store: ComputePipelineState,
@@ -1377,6 +1461,8 @@ kernel void add_three_inplace(
             let pipe_iq4_nl = make_pipe("matvec_iq4_nl")?;
             let pipe_iq3_s = make_pipe("matvec_iq3_s")?;
             let pipe_embed_q8_0 = make_pipe("embed_q8_0")?;
+            let pipe_embed_q6_k = make_pipe("embed_q6_k")?;
+            let pipe_gqa_sel = make_pipe("gqa_attention_f16_sel")?;
             let pipe_rmsnorm = make_pipe("rmsnorm")?;
             let pipe_head_norm_rope = make_pipe("head_norm_rope_neox")?;
             let pipe_kv_store = make_pipe("kv_store_f16")?;
@@ -1450,6 +1536,8 @@ kernel void add_three_inplace(
                 pipe_iq4_nl,
                 pipe_iq3_s,
                 pipe_embed_q8_0,
+                pipe_embed_q6_k,
+                pipe_gqa_sel,
                 pipe_rmsnorm,
                 pipe_head_norm_rope,
                 pipe_kv_store,
@@ -1612,6 +1700,38 @@ kernel void add_three_inplace(
                 MTLSize::new((cols as u64).div_ceil(64), 1, 1),
                 MTLSize::new(64, 1, 1),
             );
+        }
+
+        /// Token embedding row for a Q8_0 or Q6_K table.
+        pub fn encode_embed(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            ty: GgmlType,
+            embd_buf: &Buffer,
+            out_buf: &Buffer,
+            tok_id: u32,
+            cols: u32,
+            scale: f32,
+        ) -> Result<()> {
+            let pipe = match ty {
+                GgmlType::Q8_0 => &self.pipe_embed_q8_0,
+                GgmlType::Q6K => &self.pipe_embed_q6_k,
+                other => bail!("Metal embedding belum mendukung tipe {other:?}"),
+            };
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_buffer(0, Some(embd_buf), 0);
+            enc.set_buffer(1, Some(out_buf), 0);
+            let p = EmbedParams { tok_id, cols, scale };
+            enc.set_bytes(
+                2,
+                std::mem::size_of::<EmbedParams>() as u64,
+                &p as *const EmbedParams as *const c_void,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new((cols as u64).div_ceil(64), 1, 1),
+                MTLSize::new(64, 1, 1),
+            );
+            Ok(())
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1794,6 +1914,48 @@ kernel void add_three_inplace(
                 std::mem::size_of::<GqaParams>() as u64,
                 &p as *const GqaParams as *const c_void,
             );
+            enc.dispatch_thread_groups(MTLSize::new(n_heads as u64, 1, 1), MTLSize::new(256, 1, 1));
+        }
+
+        /// Attention over the cache cells `sel[..n_sel]` (QSA lightning-indexer selection).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gqa_attention_f16_sel(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            q_buf: &Buffer,
+            k_cache: &Buffer,
+            v_cache: &Buffer,
+            out_buf: &Buffer,
+            sel_buf: &Buffer,
+            n_heads: u32,
+            n_head_kv: u32,
+            head_dim: u32,
+            max_seq: u32,
+            n_sel: u32,
+            scale: f32,
+        ) {
+            enc.set_compute_pipeline_state(&self.pipe_gqa_sel);
+            enc.set_buffer(0, Some(q_buf), 0);
+            enc.set_buffer(1, Some(k_cache), 0);
+            enc.set_buffer(2, Some(v_cache), 0);
+            enc.set_buffer(3, Some(out_buf), 0);
+            let p = GqaParams {
+                n_heads,
+                n_head_kv,
+                head_dim,
+                max_seq,
+                start_pos: 0,
+                seq_len: n_sel,
+                is_ring: 0,
+                ring_size: max_seq,
+                scale,
+            };
+            enc.set_bytes(
+                4,
+                std::mem::size_of::<GqaParams>() as u64,
+                &p as *const GqaParams as *const c_void,
+            );
+            enc.set_buffer(5, Some(sel_buf), 0);
             enc.dispatch_thread_groups(MTLSize::new(n_heads as u64, 1, 1), MTLSize::new(256, 1, 1));
         }
 

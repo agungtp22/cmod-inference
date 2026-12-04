@@ -1,0 +1,215 @@
+//! cmod Studio: the web chat UI, its SQLite chat history, and offline libraries for artifact
+//! previews.
+//!
+//! Studio is a client of the inference engine, not part of it: the UI talks to the engine only
+//! through the public OpenAI / `/cmod/v1` APIs. It runs either
+//! - inside `cmod-inference serve` (cargo feature `studio`, on by default): [`router`] is merged
+//!   into the engine's router on the same port; or
+//! - as its own process (`cmod-studio`, feature `standalone`), which proxies the engine API so the
+//!   browser still sees a single origin.
+
+pub mod api;
+pub mod db;
+#[cfg(feature = "standalone")]
+pub mod proxy;
+pub mod vendor;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::DefaultBodyLimit;
+use axum::http::{header, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+
+use crate::db::Db;
+
+pub const INDEX_HTML: &str = include_str!("../ui/index.html");
+
+/// Threads carry pasted files and images (as data URLs), so allow large bodies on studio routes.
+const MAX_BODY_BYTES: usize = 64 << 20;
+
+#[derive(Debug, Clone, Default)]
+pub struct StudioConfig {
+    /// Directory holding `studio.db`. `None` turns server-side history off; the UI then keeps
+    /// chats in browser storage.
+    pub data_dir: Option<PathBuf>,
+    /// Accepted API keys (same semantics as the engine: empty = open, for localhost).
+    pub api_keys: Vec<String>,
+}
+
+/// Shared state of the studio routes.
+pub struct Studio {
+    db: Option<Arc<Db>>,
+    db_error: Option<String>,
+    api_keys: Vec<String>,
+}
+
+/// `~/.cmod/studio`, next to the engine's `~/.cmod/models`.
+pub fn default_data_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".cmod").join("studio"))
+        .unwrap_or_else(|| PathBuf::from(".cmod-studio"))
+}
+
+/// Build the studio routes. Never fails: if the database can't be opened, the UI still loads
+/// and falls back to browser storage, and inference is unaffected.
+pub fn router(cfg: StudioConfig) -> Router {
+    let (db, db_error) = match &cfg.data_dir {
+        None => (None, None),
+        Some(dir) => {
+            let path = dir.join("studio.db");
+            match Db::open(&path) {
+                Ok(db) => {
+                    tracing::info!(path = %path.display(), "cmod-studio: chat history in SQLite");
+                    (Some(Arc::new(db)), None)
+                }
+                Err(e) => {
+                    tracing::error!(path = %path.display(), "cmod-studio: database unavailable, using browser storage: {e:#}");
+                    (None, Some(format!("{e:#}")))
+                }
+            }
+        }
+    };
+    router_with(Studio { db, db_error, api_keys: cfg.api_keys })
+}
+
+fn router_with(studio: Studio) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/studio/v1/info", get(api::info))
+        .route(
+            "/studio/v1/threads",
+            get(api::list_threads).post(api::import_threads).delete(api::delete_all),
+        )
+        .route(
+            "/studio/v1/threads/{id}",
+            get(api::get_thread).put(api::put_thread).patch(api::patch_thread).delete(api::delete_thread),
+        )
+        .route("/studio/v1/search", get(api::search))
+        .route("/studio/v1/prefs", get(api::get_prefs).put(api::put_prefs))
+        .route("/studio/vendor/{*path}", get(vendor::serve))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(Arc::new(studio))
+}
+
+async fn index() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("same-origin")),
+        ],
+        INDEX_HTML,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    fn app(keys: &[&str]) -> Router {
+        router_with(Studio {
+            db: Some(Arc::new(Db::open_in_memory().unwrap())),
+            db_error: None,
+            api_keys: keys.iter().map(|k| k.to_string()).collect(),
+        })
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str, key: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(k) = key {
+            req = req.header("authorization", format!("Bearer {k}"));
+        }
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn threads_api_is_authenticated_and_tenant_scoped() {
+        let app = app(&["key-a", "key-b"]);
+        let (s, info) = call(&app, "GET", "/studio/v1/info", None, None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!((info["db"].as_bool(), info["auth"].as_bool()), (Some(true), Some(true)));
+
+        let (s, _) = call(&app, "GET", "/studio/v1/threads", None, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        let t = json!({"id": "t_1", "title": "Bumi", "updated": 5, "messages": [{"role": "user", "text": "animasi bumi"}]});
+        let (s, _) = call(&app, "PUT", "/studio/v1/threads/t_1", Some("key-a"), Some(t.clone())).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call(&app, "PUT", "/studio/v1/threads/t_2", Some("key-a"), Some(t.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "id mismatch");
+
+        let (_, list) = call(&app, "GET", "/studio/v1/threads", Some("key-a"), None).await;
+        assert_eq!(list["threads"][0]["title"], "Bumi");
+        let (_, list_b) = call(&app, "GET", "/studio/v1/threads", Some("key-b"), None).await;
+        assert_eq!(list_b["threads"], json!([]));
+        let (s, _) = call(&app, "GET", "/studio/v1/threads/t_1", Some("key-b"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        let (s, got) = call(&app, "GET", "/studio/v1/threads/t_1", Some("key-a"), None).await;
+        assert_eq!((s, &got), (StatusCode::OK, &t));
+
+        let (_, hits) = call(&app, "GET", "/studio/v1/search?q=anim", Some("key-a"), None).await;
+        assert_eq!(hits["hits"][0]["id"], "t_1");
+
+        let (s, _) = call(&app, "PATCH", "/studio/v1/threads/t_1", Some("key-a"), Some(json!({"pinned": true}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, r) = call(&app, "POST", "/studio/v1/threads", Some("key-a"), Some(json!({"threads": [t]}))).await;
+        assert_eq!((r["imported"].as_u64(), r["skipped"].as_u64()), (Some(0), Some(1)));
+
+        let (_, r) = call(&app, "DELETE", "/studio/v1/threads/t_1", Some("key-a"), None).await;
+        assert_eq!(r["deleted"], true);
+
+        let (s, _) = call(&app, "PUT", "/studio/v1/prefs", Some("key-a"), Some(json!([1]))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        call(&app, "PUT", "/studio/v1/prefs", Some("key-a"), Some(json!({"temp": 0.3}))).await;
+        let (_, p) = call(&app, "GET", "/studio/v1/prefs", Some("key-a"), None).await;
+        assert_eq!(p, json!({"temp": 0.3}));
+    }
+
+    #[tokio::test]
+    async fn disabled_db_and_vendor_routes() {
+        let app = router(StudioConfig { data_dir: None, api_keys: vec![] });
+        let (_, info) = call(&app, "GET", "/studio/v1/info", None, None).await;
+        assert_eq!(info["db"], false);
+        let (s, _) = call(&app, "GET", "/studio/v1/threads", None, None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+
+        let res = app
+            .clone()
+            .oneshot(Request::get("/studio/vendor/three/three.module.min.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["access-control-allow-origin"], "*");
+        assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/javascript"));
+
+        let res = app
+            .clone()
+            .oneshot(Request::get("/studio/vendor/three/addons/loaders/OBJLoader.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+        assert!(res.headers()["location"].to_str().unwrap().starts_with("https://cdn.jsdelivr.net/npm/three@0.170.0/"));
+
+        let res = app
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+}

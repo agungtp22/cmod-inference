@@ -524,6 +524,10 @@ mod imp {
             .and_then(|t| t.to_str().ok())
             .unwrap_or("");
         let is_gemma4_tmpl = tmpl_str.contains("<|turn>");
+        // DeepSeek-V4.1: llama_chat_apply_template has no built-in for its Jinja template.
+        if tmpl_str.contains("<｜Assistant｜>") && tmpl_str.contains("Reasoning Effort") {
+            return Ok(crate::backend::nvme_moe::deepseek41_common::format_ds41(req));
+        }
 
         let mut sys_parts: Vec<String> = req.system.iter().map(|b| b.text.clone()).collect();
         let tool_block = if is_gemma4_tmpl {
@@ -1452,7 +1456,9 @@ mod imp {
         let mut decode_started_after_first: Option<std::time::Instant> = None;
         let mut sampler = build_sampler(inner, &req, forced_tool_schema.as_ref());
         let starts_in_think =
-            prompt.ends_with("<think>\n") || prompt.ends_with("<|channel>thought\n");
+            prompt.ends_with("<think>\n")
+                || prompt.ends_with("<|channel>thought\n")
+                || prompt.ends_with("<｜Assistant｜><think>");
         let mut parser = if starts_in_think && !req.sampling.non_thinking {
             NativeOutputParser::new_in_think()
         } else {

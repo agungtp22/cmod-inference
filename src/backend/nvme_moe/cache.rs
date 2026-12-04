@@ -2,9 +2,11 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::io::AsRawFd;
+
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -140,6 +142,12 @@ struct CacheSlot {
 /// `gate + up + down`) and can be wrapped zero-copy into Apple Metal `MTLBuffer`s.
 pub struct NvmeExpertCache {
     files: Vec<File>,
+    /// Linux-only `O_DIRECT` handles (same order as `files`); empty when unavailable.
+    direct_files: Vec<File>,
+    /// Set once an `O_DIRECT` read is rejected at runtime (EINVAL); later reads go buffered.
+    direct_failed: AtomicBool,
+    /// Reusable aligned bounce buffers for `O_DIRECT` reads (one per concurrently running I/O thread).
+    bounce_pool: Mutex<Vec<AlignedBuffer>>,
     direct_io_enabled: bool,
     io_threads: usize,
     slot_bytes: usize,
@@ -176,6 +184,7 @@ impl NvmeExpertCache {
     ) -> Result<Self> {
         let mut files = Vec::with_capacity(plan.shard_paths.len().max(1));
         let mut direct_io_enabled = direct_io;
+        let mut direct_files: Vec<File> = Vec::new();
         if plan.shard_paths.is_empty() {
             let f = open_direct_read(&plan.path, direct_io)?;
             if direct_io {
@@ -191,10 +200,49 @@ impl NvmeExpertCache {
                 files.push(f);
             }
         }
+        // Linux: separate O_DIRECT descriptors used only for expert streaming (aligned bounce reads);
+        // `files` stays buffered for small unaligned reads (lazy rows, resident tensors).
+        if direct_io && cfg!(target_os = "linux") {
+            let paths: Vec<&Path> = if plan.shard_paths.is_empty() {
+                vec![plan.path.as_path()]
+            } else {
+                plan.shard_paths.iter().map(|p| p.as_path()).collect()
+            };
+            for p in paths {
+                match open_o_direct(p) {
+                    Ok(f) => direct_files.push(f),
+                    Err(_) => {
+                        direct_files.clear();
+                        break;
+                    }
+                }
+            }
+            // Some filesystems accept the O_DIRECT open but reject aligned reads (e.g. a larger
+            // logical block size). Probe an aligned and an unaligned read before trusting it.
+            if direct_files.len() == files.len() && !direct_files.is_empty() {
+                let probe = || -> std::io::Result<()> {
+                    let mut bounce = AlignedBuffer::new_page_aligned(DIO_CHUNK + 2 * DIO_ALIGN)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e.to_string()))?;
+                    let mut a = vec![0u8; DIO_ALIGN];
+                    let mut b = vec![0u8; DIO_ALIGN];
+                    direct_read_exact(&direct_files[0], &mut a, 0, &mut bounce)?;
+                    files[0].read_exact_at(&mut b, 0)?;
+                    if a != b {
+                        return Err(std::io::Error::other("O_DIRECT probe mismatch"));
+                    }
+                    let mut c = vec![0u8; 100];
+                    direct_read_exact(&direct_files[0], &mut c, 4097, &mut bounce)?;
+                    Ok(())
+                };
+                if let Err(e) = probe() {
+                    tracing::warn!("O_DIRECT tidak bisa dipakai ({e}); expert dibaca lewat page cache");
+                    direct_files.clear();
+                }
+            }
+            direct_io_enabled = !direct_files.is_empty() && direct_files.len() == files.len();
+        }
 
-        // Reserve aligned room for up to 3 tensor slices inside each slot.
-        let min_slot_bytes = (plan.max_single_expert_bytes as usize) + (3 * TENSOR_ALIGN);
-        let slot_bytes = align_up(min_slot_bytes.max(PAGE_ALIGN), PAGE_ALIGN);
+        let slot_bytes = Self::slot_bytes_for(&plan);
 
         let budget_bytes = (vram_budget_mb.max(32)) * 1024 * 1024;
         let min_slots = plan.expert_used_count.max(8);
@@ -214,6 +262,9 @@ impl NvmeExpertCache {
 
         Ok(Self {
             files,
+            direct_files,
+            direct_failed: AtomicBool::new(false),
+            bounce_pool: Mutex::new(Vec::new()),
             direct_io_enabled,
             io_threads: io_threads.clamp(1, 16),
             slot_bytes,
@@ -232,8 +283,36 @@ impl NvmeExpertCache {
         })
     }
 
+    /// Bytes of one cache slot for this plan (room for up to 3 aligned tensor slices).
+    pub fn slot_bytes_for(plan: &MoeModelPlan) -> usize {
+        let min_slot_bytes = (plan.max_single_expert_bytes as usize) + (3 * TENSOR_ALIGN);
+        align_up(min_slot_bytes.max(PAGE_ALIGN), PAGE_ALIGN)
+    }
+
+    /// Smallest useful expert-cache budget in MB: the cache always keeps
+    /// `max(top_k, 8)` slots, so a card with less room than that cannot host a layer range.
+    pub fn min_budget_mb(plan: &MoeModelPlan) -> usize {
+        let bytes = Self::slot_bytes_for(plan) * plan.expert_used_count.max(8);
+        bytes.div_ceil(1024 * 1024)
+    }
+
     /// Direct `pread` of a single row from a lazy table tensor (e.g. Qwen3.8-Flash-Next 51B
     /// `per_layer_token_embd.weight`) without loading the table into RAM.
+    /// Asks the kernel to start reading a lazy row into the page cache (no-op off Linux), so
+    /// several rows can be in flight before the blocking `read_lazy_row` calls.
+    pub fn prefetch_lazy_row(&self, info: &GgufTensorInfo, row_idx: u64, row_bytes: u64) {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = self.files.get(info.shard_idx as usize) {
+            let offset = info.abs_offset + row_idx * row_bytes;
+            // SAFETY: plain syscall on an open fd; failure only loses the hint.
+            unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), offset as libc::off_t, row_bytes as libc::off_t, libc::POSIX_FADV_WILLNEED);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (info, row_idx, row_bytes);
+    }
+
     pub fn read_lazy_row(&self, info: &GgufTensorInfo, row_idx: u64, dst: &mut [u8]) -> Result<()> {
         let file = self
             .files
@@ -399,7 +478,11 @@ impl NvmeExpertCache {
         if !pending.is_empty() {
             let miss_count = pending.len() as u64;
             let t0 = Instant::now();
-            let files_ref: &[File] = &self.files;
+            let use_odirect = !self.direct_files.is_empty() && !self.direct_failed.load(Ordering::Relaxed);
+            let buffered: &[File] = &self.files;
+            let direct: &[File] = if use_odirect { &self.direct_files } else { &[] };
+            let direct_failed = &self.direct_failed;
+            let pool = &self.bounce_pool;
             let bytes_read_batch = AtomicU64::new(0);
 
             let chunk_size = pending.len().div_ceil(self.io_threads).max(1);
@@ -410,14 +493,10 @@ impl NvmeExpertCache {
                     let err_ref = &io_err;
                     let br_ref = &bytes_read_batch;
                     s.spawn(move || {
-                        for job in chunk {
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(job.dst_ptr, job.dst_len)
-                            };
-                            match read_expert_into_slot(files_ref, job.layout, job.offsets, dst) {
-                                Ok(n) => {
-                                    br_ref.fetch_add(n, Ordering::Relaxed);
-                                }
+                        let mut bounce = if use_odirect {
+                            let reused = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                            match reused.map(Ok).unwrap_or_else(|| AlignedBuffer::new_page_aligned(DIO_CHUNK + 2 * DIO_ALIGN)) {
+                                Ok(b) => Some(b),
                                 Err(e) => {
                                     let mut guard = err_ref.lock().unwrap();
                                     if guard.is_none() {
@@ -426,6 +505,29 @@ impl NvmeExpertCache {
                                     return;
                                 }
                             }
+                        } else {
+                            None
+                        };
+                        let mut reader = ExpertReader { buffered, direct, direct_failed, bounce: bounce.as_mut() };
+                        for job in chunk {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(job.dst_ptr, job.dst_len)
+                            };
+                            match read_expert_into_slot(&mut reader, job.layout, job.offsets, dst) {
+                                Ok(n) => {
+                                    br_ref.fetch_add(n, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    let mut guard = err_ref.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(b) = bounce {
+                            pool.lock().unwrap_or_else(|e| e.into_inner()).push(b);
                         }
                     });
                 }
@@ -581,16 +683,11 @@ fn compute_slot_offsets(layout: ExpertStorageLayout) -> SlotTensorOffsets {
 }
 
 fn read_expert_into_slot(
-    files: &[File],
+    reader: &mut ExpertReader<'_>,
     layout: ExpertStorageLayout,
     offsets: SlotTensorOffsets,
     dst: &mut [u8],
 ) -> Result<u64> {
-    let shard_file = |idx: u16| -> Result<&File> {
-        files
-            .get(idx as usize)
-            .ok_or_else(|| anyhow!("Shard file index {idx} out of range"))
-    };
     match (layout, offsets) {
         (
             ExpertStorageLayout::FusedGateUp { gate_up, down },
@@ -602,14 +699,9 @@ fn read_expert_into_slot(
         ) => {
             let gu_len = gate_up.byte_len as usize;
             let dn_len = down.byte_len as usize;
-            shard_file(gate_up.shard_idx)?
-                .read_exact_at(
-                    &mut dst[gate_up_offset..gate_up_offset + gu_len],
-                    gate_up.abs_offset,
-                )
+            reader.read(gate_up.shard_idx, &mut dst[gate_up_offset..gate_up_offset + gu_len], gate_up.abs_offset)
                 .with_context(|| format!("pread gate_up gagal pada offset {}", gate_up.abs_offset))?;
-            shard_file(down.shard_idx)?
-                .read_exact_at(&mut dst[down_offset..down_offset + dn_len], down.abs_offset)
+            reader.read(down.shard_idx, &mut dst[down_offset..down_offset + dn_len], down.abs_offset)
                 .with_context(|| format!("pread down gagal pada offset {}", down.abs_offset))?;
             Ok((gu_len + dn_len) as u64)
         }
@@ -625,12 +717,9 @@ fn read_expert_into_slot(
             let g_len = gate.byte_len as usize;
             let u_len = up.byte_len as usize;
             let d_len = down.byte_len as usize;
-            shard_file(gate.shard_idx)?
-                .read_exact_at(&mut dst[gate_offset..gate_offset + g_len], gate.abs_offset)?;
-            shard_file(up.shard_idx)?
-                .read_exact_at(&mut dst[up_offset..up_offset + u_len], up.abs_offset)?;
-            shard_file(down.shard_idx)?
-                .read_exact_at(&mut dst[down_offset..down_offset + d_len], down.abs_offset)?;
+            reader.read(gate.shard_idx, &mut dst[gate_offset..gate_offset + g_len], gate.abs_offset)?;
+            reader.read(up.shard_idx, &mut dst[up_offset..up_offset + u_len], up.abs_offset)?;
+            reader.read(down.shard_idx, &mut dst[down_offset..down_offset + d_len], down.abs_offset)?;
             Ok((g_len + u_len + d_len) as u64)
         }
         _ => bail!("Mismatch antara layout dan slot offsets"),
@@ -654,4 +743,90 @@ fn enable_direct_io(file: &File) -> bool {
         let _ = file;
         false
     }
+}
+
+const DIO_ALIGN: usize = 4096;
+const DIO_CHUNK: usize = 8 * 1024 * 1024;
+
+/// Reads expert tensors for one I/O thread: `O_DIRECT` through a bounce buffer when available,
+/// falling back to the buffered handles if the kernel rejects a direct read (EINVAL).
+struct ExpertReader<'a> {
+    buffered: &'a [File],
+    /// Empty when direct I/O is off.
+    direct: &'a [File],
+    direct_failed: &'a AtomicBool,
+    bounce: Option<&'a mut AlignedBuffer>,
+}
+
+impl ExpertReader<'_> {
+    fn read(&mut self, shard: u16, dst: &mut [u8], offset: u64) -> Result<()> {
+        let idx = shard as usize;
+        let buffered = self
+            .buffered
+            .get(idx)
+            .ok_or_else(|| anyhow!("Shard file index {idx} out of range"))?;
+        if !self.direct.is_empty() && !self.direct_failed.load(Ordering::Relaxed) {
+            if let (Some(file), Some(bounce)) = (self.direct.get(idx), self.bounce.as_deref_mut()) {
+                match direct_read_exact(file, dst, offset, bounce) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                        if !self.direct_failed.swap(true, Ordering::Relaxed) {
+                            tracing::warn!("O_DIRECT read ditolak (EINVAL); beralih ke page cache");
+                        }
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::new(e)
+                            .context(format!("pread O_DIRECT gagal pada offset {offset}")))
+                    }
+                }
+            }
+        }
+        buffered
+            .read_exact_at(dst, offset)
+            .with_context(|| format!("pread gagal pada offset {offset}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_o_direct(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_o_direct(_path: &Path) -> std::io::Result<File> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "O_DIRECT hanya Linux"))
+}
+
+/// `O_DIRECT` needs block-aligned file offsets, lengths and memory. GGUF tensors are only
+/// 32-byte aligned, so each read goes through an aligned bounce buffer borrowed from the cache pool
+/// (read the enclosing aligned range, copy out the requested bytes) in <= 8 MiB chunks.
+fn direct_read_exact(file: &File, dst: &mut [u8], offset: u64, bounce: &mut AlignedBuffer) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let cap = bounce.len();
+    let mut done = 0usize;
+    while done < dst.len() {
+        let pos = offset + done as u64;
+        let aligned = pos & !(DIO_ALIGN as u64 - 1);
+        let lead = (pos - aligned) as usize;
+        let want = (dst.len() - done).min(DIO_CHUNK);
+        let span = align_up(lead + want, DIO_ALIGN).min(cap);
+        let want = want.min(span - lead);
+        let buf = unsafe { std::slice::from_raw_parts_mut(bounce.as_mut_ptr(), span) };
+        let mut got = 0usize;
+        while got < lead + want {
+            // After a short read only whole blocks are consumed, so `got` stays aligned.
+            let n = file.read_at(&mut buf[got..span], aligned + got as u64)?;
+            if n == 0 {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "O_DIRECT read melewati EOF"));
+            }
+            got += n;
+        }
+        dst[done..done + want].copy_from_slice(&buf[lead..lead + want]);
+        done += want;
+    }
+    Ok(())
 }
