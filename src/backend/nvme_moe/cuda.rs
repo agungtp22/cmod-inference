@@ -44,6 +44,15 @@ impl DevAddr for At {
         self.0
     }
 }
+/// A paged KV cache: the pool holds pages of `2^shift` cells laid out
+/// `[page][n_head_kv][2^shift][head_dim]`; `table` is the device address of the sequence's page
+/// table (`u32` pool page of each logical page `cell >> shift`).
+#[derive(Clone, Copy, Debug)]
+pub struct KvPages {
+    pub table: u64,
+    pub shift: u32,
+}
+
 /// Address of element `elems` of `buf`.
 pub fn at<T>(buf: &CudaSlice<T>, elems: usize) -> At {
     At(buf.addr() + (elems * std::mem::size_of::<T>()) as u64)
@@ -178,6 +187,8 @@ const KERNELS: &[&str] = &[
     "matvec_q4_k_multi",
     "matvec_q5_k_multi",
     "matvec_q6_k_multi",
+    "matvec_q6_k_multi_dd",
+    "matvec_q6_k_multi_dd2",
     "matvec_q8_0_multi",
     "matvec_iq4_nl_multi",
     "matvec_iq3_s_multi",
@@ -735,7 +746,12 @@ impl CudaMoeDevice {
         y_stride: u64,
         n_rows: u32,
     ) -> Result<()> {
-        let name = Self::matvec_multi_kernel(t)?;
+        // A few rows (MTP verify, small batches) share many experts: read each one once.
+        let name = if t == GgmlType::Q6K && (2..=4).contains(&n_rows) && r.k * n_rows <= 32 {
+            if n_rows == 2 { "matvec_q6_k_multi_dd2" } else { "matvec_q6_k_multi_dd" }
+        } else {
+            Self::matvec_multi_kernel(t)?
+        };
         let f = self.func(name)?;
         let cfg = LaunchConfig {
             grid_dim: (rows.div_ceil(ROWS_PER_BLOCK), r.k * n_rows, 1),
@@ -1704,32 +1720,38 @@ impl CudaMoeDevice {
         });
         Ok(())
     }
+    /// Writes cell `slot_pos` of a KV cache: contiguous `[n_head_kv][max_seq][head_dim]`, or paged
+    /// (`pages`, see [`KvPages`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn kv_store_f16(&self, k_src: &impl DevAddr, v_src: &impl DevAddr, k_cache: &CudaSlice<u16>,
-                        v_cache: &CudaSlice<u16>, n_head_kv: u32, head_dim: u32, max_seq: u32, slot_pos: u32) -> Result<()> {
+                        v_cache: &CudaSlice<u16>, n_head_kv: u32, head_dim: u32, max_seq: u32, slot_pos: u32,
+                        pages: Option<KvPages>) -> Result<()> {
         let (ka, va) = (k_src.addr(), v_src.addr());
+        let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
         launch_k!(self, "kv_store_f16", Self::elem_cfg(n_head_kv * head_dim), |b| {
-            b.arg(&ka).arg(&va).arg(k_cache).arg(v_cache).arg(&n_head_kv).arg(&head_dim).arg(&max_seq).arg(&slot_pos);
+            b.arg(&ka).arg(&va).arg(k_cache).arg(v_cache).arg(&n_head_kv).arg(&head_dim).arg(&max_seq).arg(&slot_pos)
+                .arg(&pt).arg(&sh);
         });
         Ok(())
     }
     pub fn gqa_attention_f16(&self, q: &impl DevAddr, k_cache: &CudaSlice<u16>, v_cache: &CudaSlice<u16>,
                              out: &impl DevAddr, n_heads: u32, n_head_kv: u32, head_dim: u32, max_seq: u32,
-                             start_pos: u32, seq_len: u32, scale: f32) -> Result<()> {
+                             start_pos: u32, seq_len: u32, scale: f32, pages: Option<KvPages>) -> Result<()> {
         let n_pos = seq_len.saturating_sub(start_pos);
-        self.attn_split(q, k_cache, v_cache, out, n_heads, n_head_kv, head_dim, max_seq, None, start_pos, n_pos, scale)
+        self.attn_split(q, k_cache, v_cache, out, n_heads, n_head_kv, head_dim, max_seq, None, start_pos, n_pos, scale, pages)
     }
     /// Attention over the cache cells `sel[..n_sel]` (QSA lightning-indexer selection).
     pub fn gqa_attention_f16_sel(&self, q: &impl DevAddr, k_cache: &CudaSlice<u16>, v_cache: &CudaSlice<u16>,
                                  out: &impl DevAddr, n_heads: u32, n_head_kv: u32, head_dim: u32, max_seq: u32,
-                                 sel: &impl DevAddr, n_sel: u32, scale: f32) -> Result<()> {
-        self.attn_split(q, k_cache, v_cache, out, n_heads, n_head_kv, head_dim, max_seq, Some(sel.addr()), 0, n_sel, scale)
+                                 sel: &impl DevAddr, n_sel: u32, scale: f32, pages: Option<KvPages>) -> Result<()> {
+        self.attn_split(q, k_cache, v_cache, out, n_heads, n_head_kv, head_dim, max_seq, Some(sel.addr()), 0, n_sel, scale, pages)
     }
     /// Split-sequence (flash-decoding) attention: `n_split` blocks per head each reduce a slice
     /// of the attended entries, then one combine pass merges them. Parallel over positions, so a
     /// long context no longer serialises on one block per head.
     fn attn_split(&self, q: &impl DevAddr, k_cache: &CudaSlice<u16>, v_cache: &CudaSlice<u16>,
                   out: &impl DevAddr, n_heads: u32, n_head_kv: u32, head_dim: u32, max_seq: u32,
-                  sel: Option<u64>, start_pos: u32, n_pos: u32, scale: f32) -> Result<()> {
+                  sel: Option<u64>, start_pos: u32, n_pos: u32, scale: f32, pages: Option<KvPages>) -> Result<()> {
         if head_dim > 512 {
             bail!("gqa attention mendukung head_dim <= 512 (dapat {head_dim})");
         }
@@ -1748,13 +1770,15 @@ impl CudaMoeDevice {
         }
         let partial = guard.as_ref().expect("allocated above");
         let use_sel: u32 = sel.is_some() as u32;
+        let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
         // Never read when use_sel == 0; any live u32 buffer satisfies the argument.
         let sel_a = sel.unwrap_or_else(|| self.iq3s_grid.addr());
         let (qa, oa) = (q.addr(), out.addr());
         let cfg = LaunchConfig { grid_dim: (n_heads.max(1), n_split, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         launch_k!(self, "attn_split_partial", cfg, |b| {
             b.arg(&qa).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&head_dim)
-                .arg(&max_seq).arg(&sel_a).arg(&use_sel).arg(&start_pos).arg(&n_pos).arg(&per_split).arg(&scale);
+                .arg(&max_seq).arg(&sel_a).arg(&use_sel).arg(&start_pos).arg(&n_pos).arg(&per_split).arg(&scale)
+                .arg(&pt).arg(&sh);
         });
         launch_k!(self, "attn_split_combine", cfg1(n_heads, 256), |b| {
             b.arg(partial).arg(&oa).arg(&head_dim).arg(&n_split);

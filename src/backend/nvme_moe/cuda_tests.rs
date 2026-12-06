@@ -4,7 +4,7 @@
 use cudarc::driver::CudaSlice;
 use half::f16;
 
-use super::cuda::{at, CudaMoeDevice};
+use super::cuda::{at, CudaMoeDevice, DevAddr, KvPages};
 
 fn dev() -> Option<CudaMoeDevice> {
     let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -219,69 +219,80 @@ fn gdn_l2_and_beta_prep_match_cpu() {
 #[test]
 fn kv_store_and_gqa_attention_match_cpu() {
     let Some(d) = dev() else { return };
-    // The long case spans many split-sequence blocks (and a ragged last split).
-    for &(hd, max_seq, steps) in &[(64usize, 16usize, 6usize), (320, 16, 6), (128, 1024, 701)] {
-        let (nh, nkv) = (4usize, 2usize);
-        let mut kc = d.alloc_u16(nkv * max_seq * hd).unwrap();
-        let mut vc = d.alloc_u16(nkv * max_seq * hd).unwrap();
-        d.zero_u16(&mut kc).unwrap();
-        d.zero_u16(&mut vc).unwrap();
-        let mut ks: Vec<Vec<f32>> = Vec::new();
-        let mut vs: Vec<Vec<f32>> = Vec::new();
-        for t in 0..steps {
-            let k = rnd(nkv * hd, 30 + t as u64);
-            let v = rnd(nkv * hd, 60 + t as u64);
-            let (gk, gv) = (up(&d, &k), up(&d, &v));
-            d.kv_store_f16(&gk, &gv, &kc, &vc, nkv as u32, hd as u32, max_seq as u32, t as u32).unwrap();
-            ks.push(k.iter().map(|x| f16::from_f32(*x).to_f32()).collect());
-            vs.push(v.iter().map(|x| f16::from_f32(*x).to_f32()).collect());
-        }
-        let q = rnd(nh * hd, 99);
-        let gq = up(&d, &q);
-        let gout = d.alloc_f32(nh * hd).unwrap();
-        let scale = 1.0 / (hd as f32).sqrt();
-        d.gqa_attention_f16(&gq, &kc, &vc, &gout, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, steps as u32, scale)
-            .unwrap();
-        let mut cpu = vec![0.0f32; nh * hd];
-        for h in 0..nh {
-            let kvh = h / (nh / nkv);
-            let qh = &q[h * hd..(h + 1) * hd];
-            let sc: Vec<f32> = (0..steps)
-                .map(|t| qh.iter().zip(&ks[t][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
-                .collect();
-            let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let e: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
-            let z: f32 = e.iter().sum();
-            for i in 0..hd {
-                cpu[h * hd + i] = (0..steps).map(|t| e[t] * vs[t][kvh * hd + i]).sum::<f32>() / z;
+    // The long case spans many split-sequence blocks (and a ragged last split). Each case runs on
+    // a contiguous cache and on a paged one (16-cell pages, pool pages in scrambled order).
+    for paged in [false, true] {
+        for &(hd, max_seq, steps) in &[(64usize, 16usize, 6usize), (320, 16, 6), (128, 1024, 701)] {
+            let (nh, nkv) = (4usize, 2usize);
+            const SH: u32 = 4;
+            let n_lp = max_seq.div_ceil(1 << SH);
+            let n_pool = n_lp + 3;
+            let table: Vec<u32> = (0..n_lp as u32).map(|i| (i * 7 + 2) % n_pool as u32).collect();
+            let gpt = d.alloc_u32(n_lp).unwrap();
+            d.htod_u32(&table, &gpt).unwrap();
+            let pages = paged.then(|| KvPages { table: gpt.addr(), shift: SH });
+            let cells = if paged { n_pool << SH } else { max_seq };
+            let mut kc = d.alloc_u16(nkv * cells * hd).unwrap();
+            let mut vc = d.alloc_u16(nkv * cells * hd).unwrap();
+            d.zero_u16(&mut kc).unwrap();
+            d.zero_u16(&mut vc).unwrap();
+            let mut ks: Vec<Vec<f32>> = Vec::new();
+            let mut vs: Vec<Vec<f32>> = Vec::new();
+            for t in 0..steps {
+                let k = rnd(nkv * hd, 30 + t as u64);
+                let v = rnd(nkv * hd, 60 + t as u64);
+                let (gk, gv) = (up(&d, &k), up(&d, &v));
+                d.kv_store_f16(&gk, &gv, &kc, &vc, nkv as u32, hd as u32, max_seq as u32, t as u32, pages).unwrap();
+                ks.push(k.iter().map(|x| f16::from_f32(*x).to_f32()).collect());
+                vs.push(v.iter().map(|x| f16::from_f32(*x).to_f32()).collect());
             }
-        }
-        close(&format!("gqa hd={hd}"), &down(&d, &gout, nh * hd), &cpu, 2e-4);
+            let q = rnd(nh * hd, 99);
+            let gq = up(&d, &q);
+            let gout = d.alloc_f32(nh * hd).unwrap();
+            let scale = 1.0 / (hd as f32).sqrt();
+            d.gqa_attention_f16(&gq, &kc, &vc, &gout, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, steps as u32, scale, pages)
+                .unwrap();
+            let mut cpu = vec![0.0f32; nh * hd];
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let qh = &q[h * hd..(h + 1) * hd];
+                let sc: Vec<f32> = (0..steps)
+                    .map(|t| qh.iter().zip(&ks[t][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .collect();
+                let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
+                let z: f32 = e.iter().sum();
+                for i in 0..hd {
+                    cpu[h * hd + i] = (0..steps).map(|t| e[t] * vs[t][kvh * hd + i]).sum::<f32>() / z;
+                }
+            }
+            close(&format!("gqa hd={hd} paged={paged}"), &down(&d, &gout, nh * hd), &cpu, 2e-4);
 
-        // Selected cells only (lightning-indexer pick): must equal dense attention over that subset.
-        let pick: Vec<u32> = if steps > 6 { (0..steps as u32).step_by(3).collect() } else { vec![0, 2, 5] };
-        let gsel = d.alloc_u32(pick.len() + 8).unwrap();
-        d.htod_u32(&pick, &gsel).unwrap();
-        d.gqa_attention_f16_sel(&gq, &kc, &vc, &gout, nh as u32, nkv as u32, hd as u32, max_seq as u32, &gsel,
-                                pick.len() as u32, scale)
-            .unwrap();
-        let mut cpu_sel = vec![0.0f32; nh * hd];
-        for h in 0..nh {
-            let kvh = h / (nh / nkv);
-            let qh = &q[h * hd..(h + 1) * hd];
-            let sc: Vec<f32> = pick
-                .iter()
-                .map(|&t| qh.iter().zip(&ks[t as usize][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
-                .collect();
-            let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let e: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
-            let z: f32 = e.iter().sum();
-            for i in 0..hd {
-                cpu_sel[h * hd + i] =
-                    pick.iter().zip(&e).map(|(&t, w)| w * vs[t as usize][kvh * hd + i]).sum::<f32>() / z;
+            // Selected cells only (lightning-indexer pick): must equal dense attention over that subset.
+            let pick: Vec<u32> = if steps > 6 { (0..steps as u32).step_by(3).collect() } else { vec![0, 2, 5] };
+            let gsel = d.alloc_u32(pick.len() + 8).unwrap();
+            d.htod_u32(&pick, &gsel).unwrap();
+            d.gqa_attention_f16_sel(&gq, &kc, &vc, &gout, nh as u32, nkv as u32, hd as u32, max_seq as u32, &gsel,
+                                    pick.len() as u32, scale, pages)
+                .unwrap();
+            let mut cpu_sel = vec![0.0f32; nh * hd];
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let qh = &q[h * hd..(h + 1) * hd];
+                let sc: Vec<f32> = pick
+                    .iter()
+                    .map(|&t| qh.iter().zip(&ks[t as usize][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .collect();
+                let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
+                let z: f32 = e.iter().sum();
+                for i in 0..hd {
+                    cpu_sel[h * hd + i] =
+                        pick.iter().zip(&e).map(|(&t, w)| w * vs[t as usize][kvh * hd + i]).sum::<f32>() / z;
+                }
             }
+            close(&format!("gqa_sel hd={hd} paged={paged}"), &down(&d, &gout, nh * hd), &cpu_sel, 2e-4);
         }
-        close(&format!("gqa_sel hd={hd}"), &down(&d, &gout, nh * hd), &cpu_sel, 2e-4);
     }
 }
 
@@ -620,33 +631,40 @@ fn gpu_routed_experts_match_host_dispatch() {
             d.write_slot_for_test(e, &data, layer as u16, e as u16).unwrap();
             entries.push((layer, e, e, offsets));
         }
-        let n_rows = 3usize;
-        let r = d.build_routed(2, n_expert, k, n_rows, &entries).unwrap();
-        let x = rnd(embd * n_rows, 5);
-        let gx = up(&d, &x);
-        // Row 0 includes a tie (0.7 twice): the lower index must win, as on the host.
-        let mut logits = vec![0.1f32, 0.7, -0.3, 0.7, 1.2, -1.0, 0.05, 0.4];
-        logits.extend(rnd(n_expert * (n_rows - 1), 77));
-        let glog = up(&d, &logits);
+        // 2 and 4 rows (the deduped Q6_K multi kernels): row 1 repeats row 0's experts exactly
+        // and row 3 shares part of them, so blocks must merge picks.
+        for n_rows in [2usize, 4] {
+            let r = d.build_routed(2, n_expert, k, n_rows, &entries).unwrap();
+            let x = rnd(embd * n_rows, 5);
+            let gx = up(&d, &x);
+            // Row 0 includes a tie (0.7 twice): the lower index must win, as on the host.
+            let mut logits = vec![0.1f32, 0.7, -0.3, 0.7, 1.2, -1.0, 0.05, 0.4];
+            let row0 = logits.clone();
+            logits.extend(row0.iter().map(|v| v * 0.5));
+            logits.extend(rnd(n_expert, 77));
+            logits.extend([1.1f32, -0.2, 0.0, 0.9, -0.5, 0.3, 1.5, -0.8]);
+            logits.truncate(n_expert * n_rows);
+            let glog = up(&d, &logits);
 
-        d.router_topk(&r, &glog, n_rows as u32).unwrap();
-        let (idx, w) = d.routed_selection(&r).unwrap();
-        let wants: Vec<_> = (0..n_rows).map(|t| topk_softmax_ref(&logits[t * n_expert..(t + 1) * n_expert], k)).collect();
-        for (t, want) in wants.iter().enumerate() {
-            for (j, &(e, p)) in want.iter().enumerate() {
-                assert_eq!(idx[t * k + j] as usize, e, "fused={fused} row {t} pick {j}");
-                assert!((w[t * k + j] - p).abs() < 1e-6, "fused={fused} row {t} weight {j}: {} vs {p}", w[t * k + j]);
+            d.router_topk(&r, &glog, n_rows as u32).unwrap();
+            let (idx, w) = d.routed_selection(&r).unwrap();
+            let wants: Vec<_> = (0..n_rows).map(|t| topk_softmax_ref(&logits[t * n_expert..(t + 1) * n_expert], k)).collect();
+            for (t, want) in wants.iter().enumerate() {
+                for (j, &(e, p)) in want.iter().enumerate() {
+                    assert_eq!(idx[t * k + j] as usize, e, "fused={fused} row {t} pick {j}");
+                    assert!((w[t * k + j] - p).abs() < 1e-6, "fused={fused} row {t} weight {j}: {} vs {p}", w[t * k + j]);
+                }
             }
-        }
 
-        let gpu_out = d.alloc_f32(embd * n_rows).unwrap();
-        d.moe_experts_routed(&r, layer, &gx, &gpu_out, embd as u32, true, 0.0, n_rows as u32).unwrap();
-        let host_out = d.alloc_f32(embd * n_rows).unwrap();
-        for (t, want) in wants.iter().enumerate() {
-            let list: Vec<_> = want.iter().map(|&(e, p)| (e, offsets, p)).collect();
-            d.moe_experts(&at(&gx, t * embd), &list, &at(&host_out, t * embd), embd as u32, true, 0.0).unwrap();
+            let gpu_out = d.alloc_f32(embd * n_rows).unwrap();
+            d.moe_experts_routed(&r, layer, &gx, &gpu_out, embd as u32, true, 0.0, n_rows as u32).unwrap();
+            let host_out = d.alloc_f32(embd * n_rows).unwrap();
+            for (t, want) in wants.iter().enumerate() {
+                let list: Vec<_> = want.iter().map(|&(e, p)| (e, offsets, p)).collect();
+                d.moe_experts(&at(&gx, t * embd), &list, &at(&host_out, t * embd), embd as u32, true, 0.0).unwrap();
+            }
+            close(&format!("routed {ty:?} fused={fused} rows={n_rows}"), &down(&d, &gpu_out, embd * n_rows), &down(&d, &host_out, embd * n_rows), 1e-4);
         }
-        close(&format!("routed {ty:?} fused={fused}"), &down(&d, &gpu_out, embd * n_rows), &down(&d, &host_out, embd * n_rows), 1e-4);
     }
 }
 
@@ -1199,4 +1217,58 @@ fn mtp_concat_rows_layout() {
         }
     }
     assert_bits("concat", &down(&d, &out, rows * hc * 2 * embd), &cpu);
+}
+
+/// Timing of the routed Q6_K experts at Qwen4 sizes for a 2-row MTP verify step whose rows share
+/// half their experts (deduped Q6_K multi kernel).
+#[test]
+#[ignore]
+fn bench_routed_q6k_shared_rows() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (embd, ff, n_expert, k, n_rows) = (2048usize, 512usize, 16usize, 8usize, 2usize);
+    let mat = ff * embd / 256 * 210;
+    let d = CudaMoeDevice::new(ord, n_expert, 3 * mat, 512, 512).unwrap();
+    let tref = |rows: usize, cols: usize| TensorSliceRef {
+        shard_idx: 0,
+        abs_offset: 0,
+        byte_len: (rows * cols / 256 * 210) as u64,
+        cols: cols as u32,
+        rows: rows as u32,
+        ggml_type: T::Q6K,
+    };
+    let offsets = SlotTensorOffsets::FusedGateUp { gate_up_offset: 0, gate_up: tref(2 * ff, embd), down_offset: 2 * mat, down: tref(embd, ff) };
+    let mut entries = Vec::new();
+    for e in 0..n_expert {
+        let mut data = rand_weights(T::Q6K, 2 * ff, embd, 100 + e as u64);
+        data.extend(rand_weights(T::Q6K, embd, ff, 200 + e as u64));
+        d.write_slot_for_test(e, &data, 1, e as u16).unwrap();
+        entries.push((1usize, e, e, offsets));
+    }
+    let r = d.build_routed(2, n_expert, k, n_rows, &entries).unwrap();
+    let gx = up(&d, &rnd(embd * n_rows, 5));
+    // Row 0 picks experts 0..8, row 1 picks 4..12: 4 of 8 shared.
+    let mut logits = vec![-5.0f32; n_expert * n_rows];
+    (0..8).for_each(|e| logits[e] = 1.0 + e as f32 * 0.01);
+    (4..12).for_each(|e| logits[n_expert + e] = 1.0 + e as f32 * 0.01);
+    let glog = up(&d, &logits);
+    d.router_topk(&r, &glog, n_rows as u32).unwrap();
+    let out = d.alloc_f32(embd * n_rows).unwrap();
+    let run = || d.moe_experts_routed(&r, 1, &gx, &out, embd as u32, true, 0.0, n_rows as u32).unwrap();
+    for _ in 0..20 {
+        run();
+    }
+    d.synchronize().unwrap();
+    let iters = 500;
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        run();
+    }
+    d.synchronize().unwrap();
+    let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    println!("routed q6k 2 rows (4 shared): {us:.1} us");
 }

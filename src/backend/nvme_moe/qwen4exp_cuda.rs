@@ -44,7 +44,7 @@ mod imp {
 
     use crate::backend::nvme_moe::cache::{ExpertCacheStats, ExpertKey, NvmeExpertCache, SlotTensorOffsets};
     use crate::backend::nvme_moe::cuda::{
-        at, logits_topk_cand_len, At, CudaMoeDevice, DevAddr, PinnedBuf, PinnedF32, RoutedExperts, LOGITS_TOPK,
+        at, logits_topk_cand_len, At, CudaMoeDevice, DevAddr, KvPages, PinnedBuf, PinnedF32, RoutedExperts, LOGITS_TOPK,
     };
     use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan, TensorSliceRef};
     use crate::backend::nvme_moe::placement::{self, Assignment, GpuOrder, LayerSplit};
@@ -143,11 +143,8 @@ mod imp {
             conv_state: CudaSlice<f32>,
             ssm_state: CudaSlice<f32>,
         },
-        Qsa {
-            k_buf: CudaSlice<u16>,
-            v_buf: CudaSlice<u16>,
-            max_seq: u32,
-        },
+        /// KV lives in the layer's shared pool (`Qwen4EngineInner::kv_pool`).
+        Qsa,
     }
 
     struct Qwen4Hparams {
@@ -165,6 +162,8 @@ mod imp {
         n_ff_shared: u32,
         n_vocab: u32,
         max_ctx: u32,
+        /// Pages of the shared KV pool of each QSA layer (`KV_PAGE` cells each, see `KvAlloc`).
+        kv_pages: u32,
         // GDN
         ssm_d_conv: u32,
         ssm_d_inner: u32,
@@ -194,6 +193,33 @@ mod imp {
     const N_GROUPS: usize = 2;
     /// Rows of the step buffers: one `STEP_ROWS` region per group.
     const BUF_ROWS: usize = STEP_ROWS * N_GROUPS;
+    /// KV cells per page of the shared KV pool (`1 << KV_PAGE_SHIFT`).
+    const KV_PAGE_SHIFT: u32 = 8;
+    const KV_PAGE: usize = 1 << KV_PAGE_SHIFT;
+
+    /// Pages of the shared KV pool. Sequences take pages as they grow, so one sequence can use the
+    /// whole context while short ones share the pool. Default: room for `max_ctx` tokens, and at
+    /// least for every slot holding 32K (the memory of the old fixed 32K-per-slot cache);
+    /// `CMOD_QWEN4_KV_POOL_TOKENS` overrides. Always enough for one full-context sequence.
+    fn kv_pool_pages(max_ctx: u32, n_slots: usize) -> u32 {
+        let ctx = max_ctx as usize;
+        let tokens = std::env::var("CMOD_QWEN4_KV_POOL_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| ctx.max(n_slots * ctx.min(32_768)));
+        // + 1 page: a sequence may reserve cells a little past its last position (MTP drafts).
+        (tokens.max(ctx).div_ceil(KV_PAGE) + 1) as u32
+    }
+
+    /// Bytes of one layer's KV pool (K and V, f16).
+    fn kv_pool_bytes(hp: &Qwen4Hparams) -> usize {
+        2 * (hp.kv_pages as usize) * KV_PAGE * (hp.n_head_kv as usize) * (hp.head_dim as usize) * 2
+    }
+
+    /// Logical pages of one sequence's page table (covers `max_ctx` cells).
+    fn kv_max_pages(hp: &Qwen4Hparams) -> usize {
+        (hp.max_ctx as usize).div_ceil(KV_PAGE) + 1
+    }
 
     /// Per-row sizes (floats) of the step buffers.
     #[derive(Clone, Copy)]
@@ -554,6 +580,11 @@ mod imp {
         /// GPUs hosting at least one PLE layer (they need `ple_emb` refreshed each token).
         ple_gpus: Vec<usize>,
         layers: Vec<Qwen4LayerResident>,
+        /// Shared KV pool (K, V) of each QSA layer, by global layer index (`n_layer` = MTP block),
+        /// on the layer's GPU: `kv_pages` pages of `[n_head_kv][KV_PAGE][head_dim]` f16.
+        kv_pool: Vec<Option<(CudaSlice<u16>, CudaSlice<u16>)>>,
+        /// Per GPU: every slot's page table (`n_slots × kv_max_pages`), written from `KvAlloc`.
+        kv_pt: Vec<CudaSlice<u32>>,
         telemetry: Arc<TelemetryStore>,
     }
 
@@ -655,16 +686,16 @@ mod imp {
                 }
             }
         }
-        let kv_per_layer = 2 * (hp.n_head_kv as usize) * (hp.max_ctx as usize) * (hp.head_dim as usize) * 2;
         let gdn_per_layer = ((hp.ssm_d_state * hp.ssm_n_group * 2 + hp.ssm_d_inner) * hp.ssm_d_conv.saturating_sub(1)) as usize * 4
             + (hp.ssm_dt_rank as usize) * (hp.ssm_d_state as usize) * (hp.ssm_d_state as usize) * 4;
         let ple_per_layer = (hp.n_embd * hp.hc) as usize * (hp.ple_conv_kernel.saturating_sub(1) as usize * hp.ple_ngram_size).max(1) * 4;
         // Indexer cache per QSA layer (f16 ring + pooled keys) and the per-GPU score scratch.
         let idx_per_layer = hp.indexer.map_or(0, |ip| (ip.kpool + ip.max_blocks(hp.max_ctx)) * ip.head_dim * 2);
         total += hp.indexer.map_or(0, |ip| ip.max_blocks(hp.max_ctx) * 4);
-        // One KV / recurrent / PLE-conv / indexer state set per concurrent sequence.
-        total += n_slots
-            * (qsa_layers * (kv_per_layer + idx_per_layer) + gdn_layers * n_copies * (gdn_per_layer + ple_per_layer));
+        // The shared KV pool of each QSA layer, one page table per slot, and one recurrent /
+        // PLE-conv / indexer state set per concurrent sequence.
+        total += qsa_layers * kv_pool_bytes(hp) + n_slots * kv_max_pages(hp) * 4;
+        total += n_slots * (qsa_layers * idx_per_layer + gdn_layers * n_copies * (gdn_per_layer + ple_per_layer));
         // Step buffers (all GPUs) and GPU-routing scratch for STEP_ROWS tokens.
         let d = RowDims::new(hp);
         total += BUF_ROWS * d.bytes_per_row(plan.block_count + 1) + N_GROUPS * logit_rows * d.bytes_per_logits_row();
@@ -699,9 +730,8 @@ mod imp {
             let widen = if t.ggml_type == GgmlType::Q8_0 && t.dims.len() == 2 { 2 } else { 1 };
             total += t.byte_len as usize * widen + RESIDENT_ALIGN;
         }
-        let kv = 2 * (hp.n_head_kv as usize) * (hp.max_ctx as usize) * (hp.head_dim as usize) * 2;
         let idx = hp.indexer.map_or(0, |ip| (ip.kpool + ip.max_blocks(hp.max_ctx)) * ip.head_dim * 2);
-        total += n_slots * (kv + idx);
+        total += kv_pool_bytes(hp) + n_slots * idx;
         let size_of = |n: &str| plan.tensors.get(n).map(|t| t.byte_len as usize).unwrap_or(0);
         if !is_first {
             total += size_of("token_embd.weight");
@@ -937,6 +967,7 @@ mod imp {
                 n_ff_shared,
                 n_vocab,
                 max_ctx,
+                kv_pages: kv_pool_pages(max_ctx, n_slots),
                 ssm_d_conv,
                 ssm_d_inner,
                 ssm_d_state,
@@ -984,13 +1015,14 @@ mod imp {
                 gpus: Some(cfg.gpus.clone()),
                 layer_split: cfg.layer_split.clone(),
                 gpu_order: cfg.gpu_order.clone(),
+                primary: cfg.primary_gpu,
             };
             let cands = resolve_candidates(&gpu_opts)?;
             let min_cache_mb = NvmeExpertCache::min_budget_mb(&plan);
             let layer_ids: Vec<usize> = (0..n_layer).collect();
             let mut assignments = placement::place(
                 &cands,
-                GpuOrder::parse(&gpu_opts.gpu_order)?,
+                GpuOrder::parse(gpu_opts.effective_order())?,
                 &LayerSplit::parse(&gpu_opts.layer_split)?,
                 &layer_ids,
                 vram_cache_mb,
@@ -1504,6 +1536,32 @@ mod imp {
             } else {
                 cfg.model.clone()
             };
+            // Shared KV pools and page tables (here, so running out of VRAM fails `load`).
+            let kv_elems = (hparams.kv_pages as usize) * KV_PAGE * (hparams.n_head_kv as usize) * (hparams.head_dim as usize);
+            let kv_pool = layers
+                .iter()
+                .chain(mtp.as_ref().map(|m| &m.layer))
+                .map(|l| match l.attn {
+                    LayerAttnKind::Qsa { .. } => {
+                        let m = &gpus[l.gpu].dev;
+                        Ok(Some((m.alloc_u16(kv_elems)?, m.alloc_u16(kv_elems)?)))
+                    }
+                    LayerAttnKind::Gdn { .. } => Ok(None),
+                })
+                .collect::<Result<Vec<_>>>()
+                .context("gagal alokasi KV pool di GPU; kurangi --ctx atau CMOD_QWEN4_KV_POOL_TOKENS")?;
+            let kv_pt = gpus
+                .iter()
+                .map(|g| g.dev.alloc_u32(n_slots * kv_max_pages(&hparams)))
+                .collect::<Result<Vec<_>>>()?;
+            info!(
+                pool_tokens = hparams.kv_pages as usize * KV_PAGE,
+                page = KV_PAGE,
+                max_ctx = hparams.max_ctx,
+                slots = n_slots,
+                pool_mb = kv_pool.iter().flatten().count() * kv_pool_bytes(&hparams) / (1 << 20),
+                "KV pool bersama (paged): satu sequence bisa memakai seluruh context"
+            );
             let inner = Arc::new(Qwen4EngineInner {
                 n_slots,
                 n_copies,
@@ -1527,6 +1585,8 @@ mod imp {
                 ple_table_info,
                 ple_gpus,
                 layers,
+                kv_pool,
+                kv_pt,
                 telemetry,
             });
             inner.telemetry.update_expert_cache(engine_cache_stats(&inner));
@@ -1617,14 +1677,7 @@ mod imp {
                     conv_state: m.alloc_f32(se.conv * nc)?,
                     ssm_state: m.alloc_f32(se.ssm * nc)?,
                 }),
-                LayerAttnKind::Qsa { .. } => {
-                    let elems = (hp.n_head_kv as usize) * (hp.max_ctx as usize) * (hp.head_dim as usize);
-                    layers.push(LayerRuntimeState::Qsa {
-                        k_buf: m.alloc_u16(elems)?,
-                        v_buf: m.alloc_u16(elems)?,
-                        max_seq: hp.max_ctx,
-                    });
-                }
+                LayerAttnKind::Qsa { .. } => layers.push(LayerRuntimeState::Qsa),
             }
         }
         let mut indexer = Vec::with_capacity(all.len());
@@ -2137,9 +2190,14 @@ mod imp {
                 )?;
                 let kq_scale = 1.0 / (hp.head_dim as f32).sqrt();
                 for (t, r) in rows.iter().enumerate() {
-                    let LayerRuntimeState::Qsa { k_buf, v_buf, max_seq } = &slots[r.slot].layers[l] else {
+                    let (LayerRuntimeState::Qsa, Some((k_buf, v_buf))) = (&slots[r.slot].layers[l], &inner.kv_pool[l]) else {
                         bail!("Mismatch runtime state untuk layer {l}");
                     };
+                    let max_seq = &hp.max_ctx;
+                    let pages = Some(KvPages {
+                        table: at(&inner.kv_pt[layer.gpu], r.slot * kv_max_pages(hp)).0,
+                        shift: KV_PAGE_SHIFT,
+                    });
                     let (q, kk, vv) = (row(&b.qsa_q, t, d.q_dim), row(&b.qsa_k, t, d.kv_dim), row(&b.qsa_v, t, d.kv_dim));
                     let out = row(&b.qsa_attn_tmp, t, d.q_dim);
                     m.qsa_split_q_gate_norm_rope(
@@ -2156,7 +2214,7 @@ mod imp {
                         hp.rms_eps,
                     )?;
                     m.head_norm_rope(&kk, w, Some(k_norm.offset), hp.n_head_kv, hp.head_dim, r.pos, hp.rope_base, hp.rms_eps, true, hp.n_rot)?;
-                    m.kv_store_f16(&kk, &vv, k_buf, v_buf, hp.n_head_kv, hp.head_dim, *max_seq, r.pos)?;
+                    m.kv_store_f16(&kk, &vv, k_buf, v_buf, hp.n_head_kv, hp.head_dim, *max_seq, r.pos, pages)?;
                     match n_sel[t] {
                         Some(k) => m.gqa_attention_f16_sel(
                             &q,
@@ -2170,9 +2228,11 @@ mod imp {
                             &row(&b.idx_sel, t, d.max_sel),
                             k,
                             kq_scale,
+                            pages,
                         )?,
                         None => m.gqa_attention_f16(
                             &q, k_buf, v_buf, &out, hp.n_head, hp.n_head_kv, hp.head_dim, *max_seq, 0, r.pos + 1, kq_scale,
+                            pages,
                         )?,
                     }
                 }
@@ -2667,6 +2727,9 @@ mod imp {
         /// Prompt tokens, then every sampled token (the last one may not be fed yet).
         tokens: Vec<u32>,
         prompt_len: usize,
+        /// Tokens to prefill before decoding: `prompt_len`, or every token after a preemption
+        /// (KV pages taken back: the sequence runs its tokens again, nothing is re-streamed).
+        prefill_end: usize,
         /// Tokens already run through the model (they occupy positions `0..fed`).
         fed: usize,
         max_new: usize,
@@ -2760,6 +2823,7 @@ mod imp {
             stop: req.sampling.stop,
             tokens,
             prompt_len,
+            prefill_end: prompt_len,
             fed: 0,
             max_new,
             output_count: 0,
@@ -2992,6 +3056,75 @@ mod imp {
         Ok(())
     }
 
+    /// Host side of the shared KV pool: free pool pages and each slot's pages (its page table),
+    /// mirrored in pinned memory and copied to every GPU's `kv_pt` on the GPU queues. A slot's
+    /// table only grows while its sequence lives (entries already in use never change), and pages
+    /// go back to the pool only once none of the sequence's work is queued.
+    struct KvAlloc {
+        free: Vec<u32>,
+        pages: Vec<Vec<u32>>,
+        pin: PinnedBuf<u32>,
+        max_pages: usize,
+    }
+
+    impl KvAlloc {
+        fn new(inner: &Qwen4EngineInner) -> Result<Self> {
+            let max_pages = kv_max_pages(&inner.hparams);
+            Ok(Self {
+                free: (0..inner.hparams.kv_pages).rev().collect(),
+                pages: vec![Vec::new(); inner.n_slots],
+                pin: inner.gpus[inner.first_gpu].dev.alloc_pinned::<u32>(inner.n_slots * max_pages)?,
+                max_pages,
+            })
+        }
+
+        /// Pages slot `si` still needs to hold cells `0..cells`.
+        fn need(&self, si: usize, cells: usize) -> usize {
+            cells.div_ceil(KV_PAGE).min(self.max_pages).saturating_sub(self.pages[si].len())
+        }
+
+        /// Gives slot `si` pages for cells `0..cells`; false (nothing taken) if the pool is short.
+        fn grow(&mut self, inner: &Qwen4EngineInner, si: usize, cells: usize) -> Result<bool> {
+            let need = self.need(si, cells);
+            if need == 0 {
+                return Ok(true);
+            }
+            if need > self.free.len() {
+                return Ok(false);
+            }
+            let old = self.pages[si].len();
+            let base = si * self.max_pages;
+            for k in 0..need {
+                let p = self.free.pop().expect("checked above");
+                self.pages[si].push(p);
+                self.pin.as_mut_slice()[base + old + k] = p;
+            }
+            for (g, pt) in inner.gpus.iter().zip(&inner.kv_pt) {
+                g.dev.htod_pinned_async(&self.pin, base + old, need, &at(pt, base + old))?;
+            }
+            Ok(true)
+        }
+
+        fn release(&mut self, si: usize) {
+            self.free.append(&mut self.pages[si]);
+        }
+    }
+
+    /// Takes a sequence's KV pages back: it keeps its slot and tokens and prefills them all again
+    /// (state reset), then goes on decoding where it was. Only for a sequence with no queued work.
+    fn preempt_seq(inner: &Qwen4EngineInner, kv: &mut KvAlloc, s: &mut ActiveSeq, st: &mut SeqState) -> Result<()> {
+        warn!(
+            request_id = %s.request_id,
+            tokens = s.tokens.len(),
+            "KV pool penuh: sequence dijeda dan diproses ulang nanti (preempt)"
+        );
+        kv.release(s.slot);
+        s.fed = 0;
+        s.prefill_end = s.tokens.len();
+        s.draft.clear();
+        reset_seq_state(inner, st)
+    }
+
     /// Continuous-batching scheduler: up to `n_slots` requests are served at once. Each step
     /// carries one decode row per generating sequence of a group plus prompt chunks of its
     /// sequences still prefilling (up to `STEP_ROWS` rows), so the weights read per step serve
@@ -3016,8 +3149,27 @@ mod imp {
         let mut row_seq: Vec<usize> = Vec::with_capacity(STEP_ROWS);
         let mut disconnected = false;
         let mut turn = 0usize;
+        let mut kv = match KvAlloc::new(&inner) {
+            Ok(k) => k,
+            Err(e) => {
+                warn!("Qwen4Exp NVMe-MoE (CUDA): gagal menyiapkan KV pool: {e:#}");
+                return;
+            }
+        };
+        // Oldest sequence that could not get KV pages: younger ones take no new pages and give
+        // theirs back (preempted) until it has them, so the oldest always moves on.
+        let mut starving: Option<usize> = None;
+        let max_ctx = inner.hparams.max_ctx as usize;
+        // KV cells a step needs past its rows: the MTP pass after it writes up to n_draft more.
+        let kv_extra = inner.mtp.as_ref().map_or(1, |m| m.n_draft.max(1));
 
         loop {
+            // Pages of finished sequences go back to the pool (none of their work is queued).
+            for si in 0..n_slots {
+                if active[si].is_none() && !kv.pages[si].is_empty() {
+                    kv.release(si);
+                }
+            }
             // 1. Admit waiting jobs into free slots (block only when nothing is running).
             while let Some(free) = active.iter().position(|a| a.is_none()) {
                 let job = if order.is_empty() && !in_flight.iter().any(|&f| f) {
@@ -3168,7 +3320,7 @@ mod imp {
             let mine = |si: &usize| seq_group[*si] == g;
             for &si in order.iter().filter(|si| mine(si)) {
                 let s = active[si].as_mut().expect("active");
-                if s.fed >= s.prompt_len && s.fed < s.tokens.len() {
+                if s.fed >= s.prefill_end && s.fed < s.tokens.len() {
                     // the last token, then the draft tokens that fit
                     let room = STEP_ROWS.saturating_sub(row_seq.len());
                     if room == 0 {
@@ -3181,20 +3333,42 @@ mod imp {
                     }
                 }
             }
-            let anyone_decoding = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed >= s.prompt_len));
+            let anyone_decoding = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed >= s.prefill_end));
             let row_cap =
                 if anyone_decoding { (row_seq.len() + prefill_rows_mixed()).min(STEP_ROWS) } else { STEP_ROWS };
             for &si in order.iter().filter(|si| mine(si)) {
                 let s = active[si].as_ref().expect("active");
-                if s.fed < s.prompt_len {
+                if s.fed < s.prefill_end {
                     let budget = row_cap.saturating_sub(row_seq.len());
-                    for _ in 0..budget.min(s.prompt_len - s.fed) {
+                    for _ in 0..budget.min(s.prefill_end - s.fed) {
                         row_seq.push(si);
                     }
                 }
                 if row_seq.len() >= row_cap {
                     break;
                 }
+            }
+            // KV pages for the rows (see `KvAlloc`), oldest sequence first.
+            for si in 0..n_slots {
+                if active[si].is_none() && !kv.pages[si].is_empty() {
+                    kv.release(si);
+                }
+            }
+            if let Err(err) = alloc_step_pages(
+                &inner,
+                &mut kv,
+                &mut starving,
+                &mut row_seq,
+                &order,
+                &mut active,
+                &mut slots,
+                &seq_group,
+                &in_flight,
+                max_ctx,
+                kv_extra,
+            ) {
+                fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
+                continue;
             }
             if row_seq.is_empty() {
                 continue;
@@ -3233,6 +3407,111 @@ mod imp {
             }
             in_flight[g] = true;
         }
+    }
+
+    /// Gives the sequences of a step being built (`row_seq`, rows of a sequence consecutive) the KV
+    /// pages their rows and the MTP pass after them write. Oldest sequence first; when the pool is
+    /// short, younger sequences with no queued work are preempted (`preempt_seq`), a prompt chunk
+    /// shrinks to what fits, and otherwise the sequence sits this step out (`starving`).
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_step_pages(
+        inner: &Qwen4EngineInner,
+        kv: &mut KvAlloc,
+        starving: &mut Option<usize>,
+        row_seq: &mut Vec<usize>,
+        order: &[usize],
+        active: &mut [Option<ActiveSeq>],
+        slots: &mut [SeqState],
+        seq_group: &[usize],
+        in_flight: &[bool; N_GROUPS],
+        max_ctx: usize,
+        kv_extra: usize,
+    ) -> Result<()> {
+        let n_slots = active.len();
+        let age = |si: usize| order.iter().position(|&x| x == si).unwrap_or(usize::MAX);
+        if starving.is_some_and(|st| active[st].is_none()) {
+            *starving = None;
+        }
+        // Frees pages for `si` by preempting younger sequences whose group has nothing queued,
+        // youngest first, until `need` pages are free.
+        let reclaim = |kv: &mut KvAlloc, active: &mut [Option<ActiveSeq>], slots: &mut [SeqState], si: usize,
+                           need: usize, preempted: &mut Vec<usize>|
+         -> Result<()> {
+            for &v in order.iter().rev() {
+                if kv.free.len() >= need || v == si || age(v) <= age(si) {
+                    break;
+                }
+                if kv.pages[v].is_empty() || in_flight[seq_group[v]] {
+                    continue;
+                }
+                if let Some(s) = active[v].as_mut() {
+                    preempt_seq(inner, kv, s, &mut slots[v])?;
+                    preempted.push(v);
+                }
+            }
+            Ok(())
+        };
+        let mut preempted: Vec<usize> = Vec::new();
+        if let Some(st) = *starving {
+            if let Some(s) = active[st].as_ref() {
+                let need = kv.need(st, (s.fed + 1 + kv_extra).min(max_ctx));
+                reclaim(kv, active, slots, st, need, &mut preempted)?;
+            }
+        }
+        let mut count = vec![0usize; n_slots];
+        for &si in row_seq.iter() {
+            count[si] += 1;
+        }
+        for &si in order {
+            if count[si] == 0 {
+                continue;
+            }
+            if preempted.contains(&si) {
+                count[si] = 0;
+                continue;
+            }
+            let Some(s) = active[si].as_ref() else {
+                count[si] = 0;
+                continue;
+            };
+            let (fed, prefilling) = (s.fed, s.fed < s.prefill_end);
+            let cells = |rows: usize| (fed + rows + kv_extra).min(max_ctx);
+            let blocked = starving.is_some_and(|st| st != si && age(si) > age(st));
+            if blocked && kv.need(si, cells(count[si])) > 0 {
+                count[si] = 0;
+                continue;
+            }
+            if !kv.grow(inner, si, cells(count[si]))? {
+                let need = kv.need(si, cells(count[si]));
+                reclaim(kv, active, slots, si, need, &mut preempted)?;
+                if !kv.grow(inner, si, cells(count[si]))? {
+                    // a prompt chunk shrinks to the cells left; otherwise wait for pages
+                    let room = (kv.pages[si].len() + kv.free.len()) * KV_PAGE;
+                    let fit = room.saturating_sub(fed + kv_extra).min(count[si]);
+                    if prefilling && fit > 0 && kv.grow(inner, si, cells(fit))? {
+                        count[si] = fit;
+                    } else {
+                        count[si] = 0;
+                        if starving.is_none_or(|st| age(si) < age(st)) {
+                            *starving = Some(si);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if *starving == Some(si) {
+                *starving = None;
+            }
+        }
+        for &v in &preempted {
+            count[v] = 0;
+        }
+        let mut kept = vec![0usize; n_slots];
+        row_seq.retain(|&si| {
+            kept[si] += 1;
+            kept[si] <= count[si]
+        });
+        Ok(())
     }
 
     /// Fails every active request after an engine error and drains the GPU queues.

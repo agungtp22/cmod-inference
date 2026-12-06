@@ -196,11 +196,21 @@ pub struct BenchGpuOptions {
     pub layer_split: String,
     /// `auto` (fastest card last) or `as-given`.
     pub gpu_order: String,
+    /// GPU (ordinal) to run the first pipeline stage (embedding, first layers, MTP block); the
+    /// others follow in their given order. Overrides `gpu_order`.
+    pub primary: Option<usize>,
+}
+
+impl BenchGpuOptions {
+    /// `gpu_order` to place with: `as-given` when a primary GPU is chosen.
+    pub fn effective_order(&self) -> &str {
+        if self.primary.is_some() { "as-given" } else { &self.gpu_order }
+    }
 }
 
 impl Default for BenchGpuOptions {
     fn default() -> Self {
-        Self { gpus: None, layer_split: "auto".into(), gpu_order: "auto".into() }
+        Self { gpus: None, layer_split: "auto".into(), gpu_order: "auto".into(), primary: None }
     }
 }
 
@@ -248,7 +258,7 @@ pub(crate) fn resolve_candidates(opts: &BenchGpuOptions) -> Result<Vec<placement
         if out.is_empty() {
             bail!("Tidak ada GPU CUDA yang bisa dipakai");
         }
-        Ok(out
+        let mut out: Vec<placement::GpuCandidate> = out
             .into_iter()
             .map(|g| placement::GpuCandidate {
                 ordinal: g.ordinal,
@@ -256,7 +266,15 @@ pub(crate) fn resolve_candidates(opts: &BenchGpuOptions) -> Result<Vec<placement
                 name: g.name,
                 free_bytes: g.free_bytes,
             })
-            .collect())
+            .collect();
+        if let Some(p) = opts.primary {
+            let Some(i) = out.iter().position(|c| c.ordinal == p) else {
+                bail!("--primary-gpu {p}: GPU itu tidak termasuk GPU yang dipakai (--gpus / CMOD_CUDA_DEVICE)");
+            };
+            let first = out.remove(i);
+            out.insert(0, first);
+        }
+        Ok(out)
     }
     #[cfg(all(not(target_os = "macos"), not(feature = "nvme-cuda")))]
     {
@@ -339,7 +357,7 @@ pub fn run_nvme_bench(
     let layer_ids: Vec<usize> = plan.layers.iter().map(|l| l.layer).collect();
     let assignments = placement::place(
         &cands,
-        placement::GpuOrder::parse(&gpu_opts.gpu_order)?,
+        placement::GpuOrder::parse(gpu_opts.effective_order())?,
         &placement::LayerSplit::parse(&gpu_opts.layer_split)?,
         &layer_ids,
         vram_cache_mb,

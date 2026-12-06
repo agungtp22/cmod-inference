@@ -166,6 +166,11 @@ TIPS:
         #[arg(long)]
         gpu_order: Option<String>,
 
+        /// GPU (ordinal, lihat nvidia-smi) untuk tahap pertama pipeline nvme-moe (CUDA): embedding,
+        /// layer awal dan blok MTP. GPU lain menyusul sesuai urutannya. Menimpa --gpu-order.
+        #[arg(long)]
+        primary_gpu: Option<usize>,
+
         /// Mode pembagian Multi-GPU: layer | row | tensor | none
         #[arg(long)]
         split_mode: Option<String>,
@@ -541,6 +546,7 @@ async fn main() -> Result<()> {
                 gpus,
                 layer_split,
                 gpu_order,
+                primary: None,
             };
             cmod_inference::backend::nvme_moe::run_nvme_bench(
                 &expanded,
@@ -578,6 +584,7 @@ async fn main() -> Result<()> {
             gpus,
             layer_split,
             gpu_order,
+            primary_gpu,
             split_mode,
             tensor_split,
             main_gpu,
@@ -763,6 +770,9 @@ async fn main() -> Result<()> {
             }
             if let Some(go) = gpu_order {
                 cfg.backend.gpu_order = go;
+            }
+            if let Some(p) = primary_gpu {
+                cfg.backend.primary_gpu = Some(p);
             }
             if let Some(sm) = split_mode {
                 let mode = sm.trim().to_ascii_lowercase();

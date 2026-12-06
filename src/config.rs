@@ -128,6 +128,9 @@ pub struct BackendConfig {
     pub layer_split: String,
     /// NVMe-MoE on CUDA: "auto" (fastest GPU last) or "as-given"
     pub gpu_order: String,
+    /// NVMe-MoE on CUDA: GPU ordinal for the first pipeline stage (`--primary-gpu`); overrides
+    /// `gpu_order`
+    pub primary_gpu: Option<usize>,
     /// Multi-GPU split mode: "layer" (default), "row", "tensor", or "none" (single GPU)
     pub split_mode: String,
     /// Optional relative VRAM ratio per GPU (e.g. [0.65, 0.35] or [24.0, 12.0])
@@ -171,6 +174,7 @@ impl Default for BackendConfig {
             gpus: "all".to_string(),
             layer_split: "auto".to_string(),
             gpu_order: "auto".to_string(),
+            primary_gpu: None,
             split_mode: "layer".to_string(),
             tensor_split: Vec::new(),
             main_gpu: 0,

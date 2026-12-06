@@ -1218,12 +1218,21 @@ extern "C" __global__ void idx_topk(const float* scores, uint* sel, uint n_vis, 
     if (threadIdx.x < n_tail) sel[(ulong)n_top * kpool + threadIdx.x] = pos + 1 - n_tail + threadIdx.x;
 }
 
+// Element offset of KV cell `c` of kv head `kh`. Contiguous cache (pt == 0): [n_head_kv][max_seq]
+// [head_dim]. Paged cache: a pool of pages of 2^sh cells laid out [page][n_head_kv][2^sh][head_dim];
+// pt maps the sequence's logical page (c >> sh) to its pool page.
+__device__ __forceinline__ ulong kv_cell(uint kh, uint c, uint n_head_kv, uint max_seq, const uint* pt, uint sh) {
+    if (pt) return ((((ulong)pt[c >> sh] * n_head_kv + kh) << sh) + (c & ((1u << sh) - 1u)));
+    return (ulong)kh * max_seq + c;
+}
+
 extern "C" __global__ void kv_store_f16(const float* k_src, const float* v_src, ushort* k_cache, ushort* v_cache,
-                                        uint n_head_kv, uint head_dim, uint max_seq, uint slot_pos) {
+                                        uint n_head_kv, uint head_dim, uint max_seq, uint slot_pos,
+                                        const uint* pt, uint page_shift) {
     uint idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_head_kv * head_dim) return;
     uint kh = idx / head_dim, d = idx % head_dim;
-    ulong dst = ((ulong)kh * max_seq + slot_pos) * head_dim + d;
+    ulong dst = kv_cell(kh, slot_pos, n_head_kv, max_seq, pt, page_shift) * head_dim + d;
     k_cache[dst] = f2h(k_src[idx]);
     v_cache[dst] = f2h(v_src[idx]);
 }
@@ -1238,15 +1247,14 @@ extern "C" __global__ void kv_store_f16(const float* k_src, const float* v_src, 
 extern "C" __global__ void attn_split_partial(const float* q, const ushort* k_cache, const ushort* v_cache,
                                               float* partial, uint n_heads, uint n_head_kv, uint head_dim,
                                               uint max_seq, const uint* sel, uint use_sel, uint start_pos,
-                                              uint n_pos, uint per_split, float scale) {
+                                              uint n_pos, uint per_split, float scale, const uint* pt,
+                                              uint page_shift) {
     __shared__ float s_m[4], s_l[4];
     __shared__ float s_acc[4][512];
     const uint head = blockIdx.x, split = blockIdx.y;
     const uint warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const uint kv_head = head / (n_heads / n_head_kv);
     const float* qh = q + (ulong)head * head_dim;
-    const ushort* kb = k_cache + (ulong)kv_head * max_seq * head_dim;
-    const ushort* vb = v_cache + (ulong)kv_head * max_seq * head_dim;
     const uint per_lane = (head_dim + 31) / 32;
     float qr[ATT_MAX_PER_LANE], acc[ATT_MAX_PER_LANE];
     #pragma unroll
@@ -1259,12 +1267,12 @@ extern "C" __global__ void attn_split_partial(const float* q, const ushort* k_ca
     const uint i0 = split * per_split;
     const uint i1 = min(i0 + per_split, n_pos);
     for (uint i = i0 + warp; i < i1; i += 4) {
-        const ulong off = (ulong)(use_sel ? sel[i] : start_pos + i) * head_dim;
+        const ulong off = kv_cell(kv_head, use_sel ? sel[i] : start_pos + i, n_head_kv, max_seq, pt, page_shift) * head_dim;
         float dot = 0.0f;
         #pragma unroll
         for (uint j = 0; j < ATT_MAX_PER_LANE; j++) {
             uint d = lane + 32 * j;
-            if (j < per_lane && d < head_dim) dot += qr[j] * h2f(kb[off + d]);
+            if (j < per_lane && d < head_dim) dot += qr[j] * h2f(k_cache[off + d]);
         }
         const float score = warp_sum(dot) * scale;
         const float m_new = fmaxf(m_run, score);
@@ -1275,7 +1283,7 @@ extern "C" __global__ void attn_split_partial(const float* q, const ushort* k_ca
         #pragma unroll
         for (uint j = 0; j < ATT_MAX_PER_LANE; j++) {
             uint d = lane + 32 * j;
-            if (j < per_lane && d < head_dim) acc[j] = acc[j] * alpha + beta * h2f(vb[off + d]);
+            if (j < per_lane && d < head_dim) acc[j] = acc[j] * alpha + beta * h2f(v_cache[off + d]);
         }
     }
     // merge the 4 warps
@@ -1759,4 +1767,108 @@ extern "C" __global__ void mtp_concat_rows(const float* e, const float* h, float
     const ulong t = i / per_row, r = i % per_row;
     const uint s = (uint)(r / (2 * embd)), j = (uint)(r % (2 * embd));
     out[i] = j < embd ? e[t * embd + j] : h[(t * hc + s) * embd + (j - embd)];
+}
+
+// Routed experts of a few rows with experts shared between rows read once. A row picks distinct
+// experts, so an expert has at most one pick per row: with ≤ 4 rows, ≤ 4 picks. Block (x, j)
+// leaves expert sel[j] to the block of its first pick; that block computes the rows of every pick
+// with one pass over the weights. Per pick the arithmetic is q6k_dot_v3's, so results equal
+// matvec_q6_k_multi's (aligned path) bit for bit. Needs gridDim.y (rows × k) ≤ 32.
+template <int NB>
+__device__ __forceinline__ void q6k_dd_rows(const uchar* __restrict__ w, const float* __restrict__ x,
+        ulong x_stride, uint x_group, float* __restrict__ y, ulong y_stride, uint rows, uint cols, ulong off,
+        uint mask, uint row, uint lane) {
+    uint js[NB];
+    const float* xs[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        js[t] = __ffs(mask) - 1;
+        mask &= mask - 1;
+        xs[t] = x + (ulong)(js[t] / x_group) * x_stride;
+    }
+    const uint nb = cols / 256;
+    const uchar* row_ptr = w + off + (ulong)row * nb * 210;
+    const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    float acc[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) acc[t] = 0.0f;
+    #pragma unroll 2
+    for (uint b = lane >> 4; b < nb; b += 2) {
+        const uchar* blk = row_ptr + (ulong)b * 210;
+        const uint lo = ld32_a2(blk + n * 64 + l0);
+        const uint hi = ld32_a2(blk + n * 64 + 32 + l0);
+        const uint qh = ld32_a2(blk + 128 + n * 32 + l0);
+        const i8* sc = (const i8*)(blk + 192 + n * 8 + (l0 >> 4));
+        const float d = h2f(*(const ushort*)(blk + 208));
+        const uint q1 = (lo & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
+        const uint q2 = (hi & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
+        const uint q3 = ((lo >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+        const uint q4 = ((hi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+        float w1[4], w2[4], w3[4], w4[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            w1[i] = q6_to_f(q1, i); w2[i] = q6_to_f(q2, i); w3[i] = q6_to_f(q3, i); w4[i] = q6_to_f(q4, i);
+        }
+        const float c1 = (float)sc[0], c2 = (float)sc[2], c3 = (float)sc[4], c4 = (float)sc[6];
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float* xn = xs[t] + b * 256 + n * 128 + l0;
+            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+            float s1 = w1[0] * x0.x, s2 = w2[0] * x1.x, s3 = w3[0] * x2.x, s4 = w4[0] * x3.x;
+            s1 += w1[1] * x0.y; s2 += w2[1] * x1.y; s3 += w3[1] * x2.y; s4 += w4[1] * x3.y;
+            s1 += w1[2] * x0.z; s2 += w2[2] * x1.z; s3 += w3[2] * x2.z; s4 += w4[2] * x3.z;
+            s1 += w1[3] * x0.w; s2 += w2[3] * x1.w; s3 += w3[3] * x2.w; s4 += w4[3] * x3.w;
+            acc[t] += d * (c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) y[(ulong)js[t] * y_stride + row] = v;
+    }
+}
+
+__device__ __noinline__ void q6k_dd_fallback(const uchar* w, const float* x, ulong x_stride, uint x_group,
+        float* y, ulong y_stride, uint rows, uint cols, ulong off, uint mask) {
+    for (; mask; mask &= mask - 1) {
+        const uint j = __ffs(mask) - 1;
+        matvec_q6_k_body(w, x + (ulong)(j / x_group) * x_stride, y + (ulong)j * y_stride, rows, cols, off);
+    }
+}
+
+template <int MAXU>
+__device__ __forceinline__ void q6k_multi_dd_body(MVM_ARGS) {
+    const uint j = blockIdx.y, lane = threadIdx.x & 31;
+    // One load per lane, then the pick mask of this block's expert by ballot.
+    const uint s = lane < gridDim.y ? sel[lane] : 0xFFFFFFFFu;
+    const uint e = __shfl_sync(0xFFFFFFFFu, s, j);
+    uint mask = __ballot_sync(0xFFFFFFFFu, s == e);
+    if (mask & ((1u << j) - 1u)) return;
+    const uint row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const uchar* w = (const uchar*)table[table_base + e];
+    if (w == 0) {
+        if (lane == 0) for (; mask; mask &= mask - 1) y[(ulong)(__ffs(mask) - 1) * y_stride + row] = 0.0f;
+        return;
+    }
+    bool aligned = (((ulong)(w + off)) & 1u) == 0 && (((ulong)x) & 15u) == 0 && (x_stride & 3u) == 0;
+    if (!aligned) {
+        q6k_dd_fallback(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask);
+        return;
+    }
+    const uint m = __popc(mask);
+    if (m == 1) q6k_dd_rows<1>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+    else if (MAXU == 2 || m == 2) q6k_dd_rows<2>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+    else if (m == 3) q6k_dd_rows<MAXU == 2 ? 2 : 3>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+    else q6k_dd_rows<MAXU>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+}
+
+// 2 rows (MTP verify with one draft): at most 2 picks per expert, fewer registers.
+extern "C" __global__ void matvec_q6_k_multi_dd2(MVM_ARGS) {
+    q6k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group);
+}
+
+extern "C" __global__ void matvec_q6_k_multi_dd(MVM_ARGS) {
+    q6k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group);
 }
