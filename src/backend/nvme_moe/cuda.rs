@@ -392,6 +392,29 @@ pub struct CudaMoeDevice {
     max_ff: usize,
     /// Scratch for split-sequence attention partials (stream-ordered reuse is safe).
     attn_partial: Mutex<Option<CudaSlice<f32>>>,
+    /// Instantiated CUDA graphs by caller key (see `capture_end_launch`).
+    graphs: Mutex<HashMap<u64, GraphExec>>,
+}
+
+/// An instantiated CUDA graph, destroyed on drop.
+struct GraphExec(cudarc::driver::sys::CUgraphExec);
+// SAFETY: a CUgraphExec is a handle; every use goes through the device's `graphs` mutex.
+unsafe impl Send for GraphExec {}
+impl Drop for GraphExec {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from cuGraphInstantiateWithFlags and is destroyed once.
+        unsafe {
+            cudarc::driver::sys::cuGraphExecDestroy(self.0);
+        }
+    }
+}
+
+fn cu_check(r: cudarc::driver::sys::CUresult, what: &str) -> Result<()> {
+    if r == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        bail!("{what} gagal: {r:?}")
+    }
 }
 
 impl CudaMoeDevice {
@@ -406,7 +429,13 @@ impl CudaMoeDevice {
         let ctx = CudaContext::new(ordinal)
             .map_err(|e| anyhow!("gagal membuka CUDA device {ordinal}: {e:?}"))?;
         let name = ctx.name().unwrap_or_else(|_| format!("cuda:{ordinal}"));
-        let stream = ctx.default_stream();
+        // Our own stream, not the legacy NULL stream: only a real stream can be captured into a
+        // CUDA graph (capture_begin).
+        // SAFETY: this device queues all of its work on this one stream and orders work across
+        // devices with explicit events, so cudarc's per-buffer event tracking (which a second
+        // stream would switch on, and whose events cannot be captured) is not needed.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(|e| anyhow!("gagal membuat CUDA stream: {e:?}"))?;
 
         let ptx = compile_ptx(CUDA_SOURCE).map_err(|e| anyhow!("NVRTC gagal compile kernel: {e}"))?;
         let module = ctx
@@ -456,6 +485,7 @@ impl CudaMoeDevice {
             max_embd,
             max_ff,
             attn_partial: Mutex::new(None),
+            graphs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1172,6 +1202,84 @@ fn cfg2(x: u32, y: u32, block: u32) -> LaunchConfig {
 /// `*_rows` variants process `rows` contiguous token rows in one launch.
 #[allow(clippy::too_many_arguments)]
 impl CudaMoeDevice {
+    /// Allocates the attention scratch for `n_heads` heads of `head_dim` now, so attention never
+    /// allocates later (an allocation must not happen inside a graph capture).
+    pub fn reserve_attn_partial(&self, n_heads: u32, head_dim: u32) -> Result<()> {
+        let need = (n_heads * 64 * (head_dim + 2)) as usize;
+        let mut guard = self.attn_partial.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|b| b.len() < need) {
+            *guard = Some(self.alloc_f32(need)?);
+        }
+        Ok(())
+    }
+
+    /// Starts capturing this device's stream into a CUDA graph: the work queued until
+    /// `capture_end_launch` is recorded, not run. Only kernel launches (and copies between
+    /// device buffers) may be queued meanwhile: no host sync, no allocation.
+    pub fn capture_begin(&self) -> Result<()> {
+        use cudarc::driver::sys;
+        self.stream.context().bind_to_thread().map_err(|e| anyhow!("bind context: {e:?}"))?;
+        // SAFETY: valid stream; RELAXED leaves other threads' CUDA calls alone.
+        cu_check(
+            unsafe { sys::cuStreamBeginCapture_v2(self.stream.cu_stream(), sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED) },
+            "cuStreamBeginCapture",
+        )
+    }
+
+    /// Ends the capture and runs it: the captured graph updates the instantiated graph stored
+    /// under `key` (or replaces it when the update is refused, e.g. a different set of kernels),
+    /// which is then launched on the stream. Replaying a graph skips most of the per-kernel launch
+    /// gap (~0.9 us per kernel on an RTX 3090, little on Blackwell).
+    pub fn capture_end_launch(&self, key: u64) -> Result<()> {
+        use cudarc::driver::sys;
+        let st = self.stream.cu_stream();
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        // SAFETY: the stream is capturing (capture_begin); `graph` receives the new graph.
+        cu_check(unsafe { sys::cuStreamEndCapture(st, &mut graph) }, "cuStreamEndCapture")?;
+        if graph.is_null() {
+            bail!("capture menghasilkan graph kosong");
+        }
+        let res = (|| -> Result<()> {
+            let mut graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+            let updated = match graphs.get(&key) {
+                Some(exec) => {
+                    // SAFETY: zeroed is a valid CUgraphExecUpdateResultInfo (plain C struct).
+                    let mut info: sys::CUgraphExecUpdateResultInfo = unsafe { std::mem::zeroed() };
+                    // SAFETY: live exec and graph; launches already queued keep their old parameters.
+                    let r = unsafe { sys::cuGraphExecUpdate_v2(exec.0, graph, &mut info) };
+                    r == sys::CUresult::CUDA_SUCCESS
+                }
+                None => false,
+            };
+            if !updated {
+                let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+                // SAFETY: valid graph; `exec` receives the instantiated graph.
+                cu_check(unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) }, "cuGraphInstantiate")?;
+                graphs.insert(key, GraphExec(exec));
+            }
+            let exec = graphs.get(&key).expect("present above");
+            // SAFETY: live exec on this device's stream.
+            cu_check(unsafe { sys::cuGraphLaunch(exec.0, st) }, "cuGraphLaunch")
+        })();
+        // SAFETY: the exec keeps its own copy; the captured graph is no longer needed.
+        unsafe {
+            sys::cuGraphDestroy(graph);
+        }
+        res
+    }
+
+    /// Ends a capture after an error while queuing, discarding what was captured.
+    pub fn capture_abort(&self) {
+        use cudarc::driver::sys;
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        // SAFETY: ends this stream's capture (if any) and frees the partial graph.
+        unsafe {
+            if sys::cuStreamEndCapture(self.stream.cu_stream(), &mut graph) == sys::CUresult::CUDA_SUCCESS && !graph.is_null() {
+                sys::cuGraphDestroy(graph);
+            }
+        }
+    }
+
     pub fn alloc_f32(&self, n: usize) -> Result<CudaSlice<f32>> {
         self.stream.alloc_zeros::<f32>(n.max(1)).map_err(|e| anyhow!("alokasi f32[{n}] gagal: {e:?}"))
     }
@@ -1578,7 +1686,8 @@ impl CudaMoeDevice {
         let need = (n_heads * n_split * (head_dim + 2)) as usize;
         let mut guard = self.attn_partial.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_none_or(|b| b.len() < need) {
-            *guard = Some(self.alloc_f32(need)?);
+            // Sized for the largest split at once: no allocation later (e.g. inside a graph capture).
+            *guard = Some(self.alloc_f32((n_heads * MAX_SPLIT * (head_dim + 2)) as usize)?);
         }
         let partial = guard.as_ref().expect("allocated above");
         let use_sel: u32 = sel.is_some() as u32;

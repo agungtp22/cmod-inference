@@ -1966,6 +1966,8 @@ mod imp {
 
         static NO_PIPE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let pipe_ok = !*NO_PIPE.get_or_init(|| std::env::var_os("CMOD_QWEN4_NO_PIPELINE").is_some());
+        static NO_GRAPHS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let graphs_ok = !*NO_GRAPHS.get_or_init(|| std::env::var_os("CMOD_QWEN4_NO_GRAPHS").is_some());
         let stages = 1 + inner.layers.windows(2).filter(|w| w[0].gpu != w[1].gpu).count();
         let n_mb = if pipe_ok && split { stages.min(n) } else { 1 };
         let mut l_base = 0usize;
@@ -1991,7 +1993,22 @@ mod imp {
                     hop_rows(inner, cur, layer.gpu, r0, nm)?;
                     cur = layer.gpu;
                 }
-                encode_layer_rows(inner, layer, mrows, r0, slots, host)?;
+                // A layer with GPU expert routing queues only kernels: capture it as a CUDA graph
+                // and replay that (the stored graph is updated with this step's parameters).
+                let g = &inner.gpus[layer.gpu];
+                if graphs_ok && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
+                    g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
+                    g.dev.capture_begin()?;
+                    match encode_layer_rows(inner, layer, mrows, r0, slots, host) {
+                        Ok(()) => g.dev.capture_end_launch(((l as u64) << 8) | nm as u64)?,
+                        Err(e) => {
+                            g.dev.capture_abort();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    encode_layer_rows(inner, layer, mrows, r0, slots, host)?;
+                }
             }
 
             // Output head for the rows that need logits (numbered across the group's step)

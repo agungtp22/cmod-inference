@@ -1069,3 +1069,29 @@ fn router_topk_matches_reference_all_sizes() {
         }
     }
 }
+
+/// A captured sequence replays like direct launches, also after its parameters change (the
+/// stored graph is updated) and when the set of kernels changes (re-instantiated).
+#[test]
+fn graph_capture_replays_like_direct_launches() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    let (rows, cols) = (300usize, 512usize);
+    let w = d.upload_u8(&rand_weights(T::Q6K, rows, cols, 7)).unwrap();
+    for (it, extra) in [(0u64, false), (1, false), (2, true), (3, false)] {
+        let x = up(&d, &rnd(cols, 100 + it));
+        let (ya, yb) = (d.alloc_f32(rows).unwrap(), d.alloc_f32(rows).unwrap());
+        let queue = |y: &CudaSlice<f32>| {
+            d.launch_matvec(&w, 0, T::Q6K, rows as u32, cols as u32, &x, y).unwrap();
+            d.silu_scale_inplace(y, rows as u32, 0.5).unwrap();
+            if extra {
+                d.silu_scale_inplace(y, rows as u32, 2.0).unwrap();
+            }
+        };
+        d.capture_begin().unwrap();
+        queue(&ya);
+        d.capture_end_launch(42).unwrap();
+        queue(&yb);
+        assert_bits(&format!("iteration {it}"), &down(&d, &ya, rows), &down(&d, &yb, rows));
+    }
+}
