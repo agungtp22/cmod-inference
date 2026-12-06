@@ -13,6 +13,7 @@ pub mod db;
 #[cfg(feature = "standalone")]
 pub mod proxy;
 pub mod vendor;
+pub mod web;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 
 use crate::db::Db;
@@ -44,6 +45,7 @@ pub struct Studio {
     db: Option<Arc<Db>>,
     db_error: Option<String>,
     api_keys: Vec<String>,
+    web: web::WebConfig,
 }
 
 /// `~/.cmod/studio`, next to the engine's `~/.cmod/models`.
@@ -74,7 +76,7 @@ pub fn router(cfg: StudioConfig) -> Router {
             }
         }
     };
-    router_with(Studio { db, db_error, api_keys: cfg.api_keys })
+    router_with(Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env() })
 }
 
 fn router_with(studio: Studio) -> Router {
@@ -91,6 +93,9 @@ fn router_with(studio: Studio) -> Router {
         )
         .route("/studio/v1/search", get(api::search))
         .route("/studio/v1/prefs", get(api::get_prefs).put(api::put_prefs))
+        .route("/studio/v1/web/status", get(web::status))
+        .route("/studio/v1/web/search", post(web::search))
+        .route("/studio/v1/web/fetch", post(web::fetch))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::new(studio))
@@ -122,6 +127,7 @@ mod tests {
             db: Some(Arc::new(Db::open_in_memory().unwrap())),
             db_error: None,
             api_keys: keys.iter().map(|k| k.to_string()).collect(),
+            web: web::WebConfig::default(),
         })
     }
 
@@ -129,6 +135,9 @@ mod tests {
         let mut req = Request::builder().method(method).uri(uri);
         if let Some(k) = key {
             req = req.header("authorization", format!("Bearer {k}"));
+        }
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
         }
         let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
         let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
@@ -211,5 +220,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn web_tools_are_authenticated_and_guarded() {
+        let app = app(&["key-a"]);
+        let (s, _) = call(&app, "GET", "/studio/v1/web/status", None, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, st) = call(&app, "GET", "/studio/v1/web/status", Some("key-a"), None).await;
+        assert_eq!((s, st["enabled"].as_bool()), (StatusCode::OK, Some(false)));
+        let (s, _) = call(&app, "POST", "/studio/v1/web/search", Some("key-a"), Some(json!({"query": "x"}))).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        // Pages on this machine or the LAN are never fetched.
+        for url in ["http://127.0.0.1:8797/v1/models", "http://localhost/", "http://192.168.1.1/", "http://[::1]/"] {
+            let (s, _) = call(&app, "POST", "/studio/v1/web/fetch", Some("key-a"), Some(json!({ "url": url }))).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{url}");
+        }
+        let (s, _) = call(&app, "POST", "/studio/v1/web/fetch", Some("key-a"), Some(json!({"url": "file:///etc/passwd"}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn web_search_uses_searxng() {
+        let mock = Router::new().route(
+            "/search",
+            get(|q: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                assert_eq!(q.get("format").map(String::as_str), Some("json"));
+                axum::Json(json!({ "results": [
+                    { "title": format!("About {}", q["q"]), "url": "https://one.example/", "content": "first <b>hit</b>" },
+                    { "title": "Two", "url": "https://two.example/", "content": "second" },
+                ] }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let app = router_with(Studio {
+            db: None,
+            db_error: None,
+            api_keys: vec![],
+            web: web::WebConfig { provider: Some(web::Provider::Searxng(format!("http://{addr}"))) },
+        });
+        let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust", "max_results": 1}))).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["provider"], "searxng");
+        assert_eq!(r["results"], json!([{ "title": "About rust", "url": "https://one.example/", "snippet": "first hit" }]));
     }
 }

@@ -954,6 +954,7 @@
                 <input id="file-input" type="file" multiple hidden>
                 <button id="attach-btn" class="chip-btn" title="Attach files or images"><svg class="i sm"><use href="#i-clip"/></svg><span>Attach</span></button>
                 <button id="think-chip" class="chip-btn" title="Toggle model thinking / reasoning" aria-pressed="false"><svg class="i sm"><use href="#i-bulb"/></svg><span>Think</span></button>
+                <button id="web-chip" class="chip-btn" title="Web search" aria-pressed="false"><svg class="i sm"><use href="#i-search"/></svg><span>Web</span></button>
                 <button id="tools-chip" class="chip-btn" title="Tools are enabled for this request — click to edit" hidden><svg class="i sm"><use href="#i-wrench"/></svg><span id="tools-chip-text">Tools</span></button>
                 <button id="json-chip" class="chip-btn active" title="Structured output is on — click to edit" hidden><svg class="i sm"><use href="#i-code"/></svg><span id="json-chip-text">JSON</span></button>
               </div>
@@ -1029,7 +1030,8 @@
           </div>
           <div class="field">
             <label for="max-tok-input">Max output tokens <span id="max-tok-val" class="val">2048</span></label>
-            <input id="max-tok-input" type="range" min="128" max="8192" step="128" value="2048">
+            <input id="max-tok-input" type="range" min="128" max="32768" step="128" value="32768">
+            <div class="help">Far right = Max: whatever context is left after the prompt.</div>
           </div>
           <div class="field">
             <label for="stop-input">Stop sequences</label>
@@ -1513,13 +1515,14 @@ const DEFAULT_PREFS = {
   defaultSystem: DEFAULT_SYSTEM,
   temp: 0.2,
   topP: 1,
-  maxTok: 2048,
+  maxTok: 0, // 0 = Max: up to the rest of the server's context window
   stop: '',
   lane: 'interactive',
   think: false,
   rf: 'text',
   schema: JSON.stringify(EXAMPLE_SCHEMA, null, 2),
   toolsOn: false,
+  webSearch: false,
   toolsJson: '',
   toolChoice: 'auto',
   userPrompts: [],
@@ -1656,6 +1659,13 @@ function loadPrefs() {
   // Migrate the v2 single "sys" field.
   if (typeof prefs.sys === 'string') { prefs.defaultSystem = prefs.sys; delete prefs.sys; }
   if (!Array.isArray(prefs.userPrompts)) prefs.userPrompts = [];
+  migrateMaxTok();
+}
+// The output slider used to stop at 8192 (default 2048): move old saved values to Max once.
+function migrateMaxTok() {
+  if (prefs.maxTokV === 2) return;
+  prefs.maxTok = 0;
+  prefs.maxTokV = 2;
 }
 function savePrefs() {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch (_) {}
@@ -1712,7 +1722,7 @@ segBind('drawer-tabs', 'pane', setDrawerPane);
 function applyParamUI() {
   $('temp-input').value = prefs.temp; $('temp-val').textContent = Number(prefs.temp).toFixed(2);
   $('topp-input').value = prefs.topP; $('topp-val').textContent = Number(prefs.topP).toFixed(2);
-  $('max-tok-input').value = prefs.maxTok; $('max-tok-val').textContent = prefs.maxTok;
+  syncMaxTokUI();
   $('stop-input').value = prefs.stop;
   segSet('lane-seg', prefs.lane, 'lane');
   segSet('rf-seg', prefs.rf, 'rf');
@@ -1728,7 +1738,16 @@ function applyParamUI() {
 }
 $('temp-input').addEventListener('input', (e) => { prefs.temp = +e.target.value; $('temp-val').textContent = prefs.temp.toFixed(2); savePrefs(); });
 $('topp-input').addEventListener('input', (e) => { prefs.topP = +e.target.value; $('topp-val').textContent = prefs.topP.toFixed(2); savePrefs(); });
-$('max-tok-input').addEventListener('input', (e) => { prefs.maxTok = +e.target.value; $('max-tok-val').textContent = prefs.maxTok; savePrefs(); });
+// Output-token slider: up to the server's context window; its far end (stored as 0) is Max.
+function syncMaxTokUI() {
+  const el = $('max-tok-input'), total = state.maxModelLen || 32768;
+  el.max = String(Math.max(128, Math.floor(total / 128) * 128));
+  const max = +el.max, v = prefs.maxTok > 0 ? Math.min(prefs.maxTok, max) : max;
+  el.value = String(v);
+  $('max-tok-val').textContent = prefs.maxTok > 0 && prefs.maxTok < max ? fmtInt(prefs.maxTok) : 'Max (' + fmtK(total) + ')';
+}
+function maxTokensForRequest() { return prefs.maxTok > 0 ? prefs.maxTok : (state.maxModelLen || 32768); }
+$('max-tok-input').addEventListener('input', (e) => { const v = +e.target.value; prefs.maxTok = v >= +e.target.max ? 0 : v; syncMaxTokUI(); savePrefs(); });
 $('stop-input').addEventListener('input', (e) => { prefs.stop = e.target.value; savePrefs(); });
 segBind('lane-seg', 'lane', (v) => { prefs.lane = v; segSet('lane-seg', v, 'lane'); savePrefs(); });
 segBind('rf-seg', 'rf', (v) => {
@@ -1866,6 +1885,78 @@ function setThinking(on, save = true) {
   if (save) savePrefs();
 }
 $('think-chip').addEventListener('click', () => setThinking(!prefs.think));
+
+// ═════════════════════════════ Web search ═════════════════════════════
+// Built-in tools served by the studio server (/studio/v1/web/*): the model calls them, the UI
+// runs them and sends the results back on its own (at most WEB_MAX_ROUNDS model turns per user
+// message). Other tool calls still wait for a pasted result.
+const WEB_TOOLS = [
+  { type: 'function', function: { name: 'web_search', description: 'Search the web for current or factual information. Returns titles, URLs and snippets.', parameters: { type: 'object', properties: { query: { type: 'string', description: 'The search query' }, max_results: { type: 'integer', description: 'Number of results, 1-10 (default 5)' } }, required: ['query'] } } },
+  { type: 'function', function: { name: 'web_fetch', description: 'Read the text of a web page, e.g. a search result, by its URL.', parameters: { type: 'object', properties: { url: { type: 'string', description: 'The http(s) URL of the page' } }, required: ['url'] } } },
+];
+const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch']);
+const WEB_MAX_ROUNDS = 6;
+const web = { enabled: false, provider: null };
+function webActive() { return !!prefs.webSearch && web.enabled; }
+function setWebSearch(on, save = true) {
+  prefs.webSearch = on;
+  const chip = $('web-chip');
+  chip.classList.toggle('active', webActive());
+  chip.setAttribute('aria-pressed', String(webActive()));
+  chip.title = !web.enabled
+    ? 'Web search is not set up on the server (set CMOD_SEARXNG_URL, CMOD_BRAVE_API_KEY or CMOD_TAVILY_API_KEY)'
+    : on ? 'Web search on (' + web.provider + ') — click to turn off' : 'Web search off — click to turn on';
+  if (save) savePrefs();
+}
+$('web-chip').addEventListener('click', () => {
+  if (!web.enabled) { toast('Web search is not set up on the server: set CMOD_SEARXNG_URL, CMOD_BRAVE_API_KEY or CMOD_TAVILY_API_KEY', 'error'); return; }
+  setWebSearch(!prefs.webSearch);
+  scheduleCtxMeter();
+});
+async function loadWebStatus() {
+  try {
+    const s = await studioFetch('GET', '/studio/v1/web/status');
+    web.enabled = !!s?.enabled;
+    web.provider = s?.provider || null;
+  } catch (_) { web.enabled = false; }
+  setWebSearch(!!prefs.webSearch, false);
+}
+function webSystemHint() {
+  const today = new Date().toISOString().slice(0, 10);
+  return 'Today is ' + today + '. You can search the web with the web_search tool and read a page with web_fetch. '
+    + 'Use them for recent events, facts you are unsure of, or when asked to look something up; '
+    + 'then answer in the user\'s language and cite the sources you used as markdown links.';
+}
+async function execWebTool(tc) {
+  let args;
+  try { args = JSON.parse(tc.args || '{}'); } catch (_) { return 'Error: the tool arguments are not valid JSON.'; }
+  try {
+    if (tc.name === 'web_search') {
+      const r = await studioFetch('POST', '/studio/v1/web/search', { query: String(args.query || ''), max_results: Number(args.max_results) || undefined });
+      if (!r?.results?.length) return 'No results for "' + (r?.query || args.query) + '".';
+      return r.results.map((x, i) => '[' + (i + 1) + '] ' + x.title + '\n' + x.url + '\n' + x.snippet).join('\n\n');
+    }
+    const r = await studioFetch('POST', '/studio/v1/web/fetch', { url: String(args.url || '') });
+    return (r.title ? r.title + '\n' : '') + r.url + '\n\n' + r.text + (r.truncated ? '\n\n[truncated]' : '');
+  } catch (e) { return 'Error: ' + e.message; }
+}
+// After a completion: runs its web tool calls and continues the conversation with the results.
+async function runWebTools(thread, msg) {
+  const v = cur(msg);
+  if (!webActive() || v.error || v.meta === 'Stopped') return;
+  const calls = (v.toolCalls || []).filter((tc) => WEB_TOOL_NAMES.has(tc.name) && tc.id && !hasToolResult(thread, tc.id));
+  if (!calls.length) return;
+  let rounds = 0;
+  for (let i = thread.messages.length - 1; i >= 0 && thread.messages[i].role !== 'user'; i--) {
+    if (thread.messages[i].role === 'assistant') rounds++;
+  }
+  if (rounds > WEB_MAX_ROUNDS) { toast('Web search stopped after ' + WEB_MAX_ROUNDS + ' rounds', 'error'); return; }
+  $('live-tps-pill').textContent = 'searching the web…';
+  const results = await Promise.all(calls.map(execWebTool));
+  // continue only in the chat on screen (runCompletion renders into it)
+  if (state.abortCtrl || !thread.messages.includes(msg) || getActiveThread() !== thread) return;
+  calls.forEach((tc, i) => submitToolResult(thread, msg, tc, results[i]));
+}
 
 // ═════════════════════════════ API key ═════════════════════════════
 const auth = { key: '', remember: true, state: 'unknown', prompted: false };
@@ -2262,6 +2353,7 @@ async function loadServerPrefs() {
     for (const k of DEVICE_PREFS) delete remote[k];
     prefs = { ...prefs, ...remote };
     if (!Array.isArray(prefs.userPrompts)) prefs.userPrompts = [];
+    if (remote.maxTokV !== 2) { delete prefs.maxTokV; migrateMaxTok(); saveServerPrefs(); }
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch (_) {}
     applyAppearance();
     applyParamUI();
@@ -3004,7 +3096,9 @@ function createAssistantDom(thread, msg, idx) {
       const pre = el('pre');
       pre.append(highlight(pretty || '{}', 'json'));
       card.append(head, pre);
-      if (!streaming && tc.id && !hasToolResult(thread, tc.id) && !state.abortCtrl) {
+      if (!streaming && tc.id && !hasToolResult(thread, tc.id) && WEB_TOOL_NAMES.has(tc.name) && webActive()) {
+        card.append(el('div', 'tool-form muted', tc.name === 'web_search' ? 'Searching the web…' : 'Reading the page…'));
+      } else if (!streaming && tc.id && !hasToolResult(thread, tc.id) && !state.abortCtrl) {
         const form = el('div', 'tool-form');
         const ta = el('textarea');
         ta.placeholder = 'Paste the result of ' + (tc.name || 'this tool') + ' (any text or JSON)…';
@@ -3227,7 +3321,8 @@ function userApiText(m) {
   return text;
 }
 function fullSystem(thread) {
-  const s = threadSystem(thread).trim();
+  let s = threadSystem(thread).trim();
+  if (webActive()) s = (s ? s + '\n\n' : '') + webSystemHint();
   if (!prefs.artifactHints) return s;
   return (s ? s + '\n\n' : '') + artifactHint();
 }
@@ -3262,7 +3357,7 @@ function buildRequestBody(thread, upto) {
     messages: buildApiMessages(thread, upto),
     stream: true,
     temperature: prefs.temp,
-    max_tokens: prefs.maxTok,
+    max_tokens: maxTokensForRequest(),
     enable_thinking: prefs.think,
   };
   if (prefs.topP < 1) body.top_p = prefs.topP;
@@ -3271,9 +3366,11 @@ function buildRequestBody(thread, upto) {
   if (prefs.rf === 'json') body.response_format = { type: 'json_object' };
   if (prefs.rf === 'schema') body.response_format = { type: 'json_schema', json_schema: { name: 'response', schema: parseSchema().value, strict: true } };
   const tools = parseTools();
-  if (prefs.toolsOn && !tools.err && tools.value.length) {
-    body.tools = tools.value;
-    body.tool_choice = prefs.toolChoice;
+  const userTools = prefs.toolsOn && !tools.err ? tools.value : [];
+  const allTools = webActive() ? [...userTools.filter((t) => !WEB_TOOL_NAMES.has(t.function?.name)), ...WEB_TOOLS] : userTools;
+  if (allTools.length) {
+    body.tools = allTools;
+    body.tool_choice = userTools.length ? prefs.toolChoice : 'auto';
   }
   return body;
 }
@@ -3392,6 +3489,7 @@ async function runCompletion(thread, msg) {
       }
     }
     scheduleCtxMeter();
+    runWebTools(thread, msg);
   }
 }
 
@@ -3434,7 +3532,7 @@ async function updateCtxMeter() {
     const pct = used / total;
     meter.textContent = '≈' + fmtK(used) + ' / ' + fmtK(total);
     meter.className = 'ctx-meter' + (pct > 0.95 ? ' danger' : pct > 0.8 ? ' warn' : '');
-    meter.title = `≈${fmtInt(used)} prompt tokens (server estimate) of a ${fmtInt(total)}-token context window` + (prefs.maxTok ? ` · ${fmtInt(prefs.maxTok)} reserved for output` : '');
+    meter.title = `≈${fmtInt(used)} prompt tokens (server estimate) of a ${fmtInt(total)}-token context window` + (prefs.maxTok ? ` · up to ${fmtInt(prefs.maxTok)} output tokens` : ' · output up to the rest of the window');
   } catch (_) {}
 }
 const scheduleCtxMeter = debounce(updateCtxMeter, 600);
@@ -3627,7 +3725,7 @@ async function pollStatus() {
       const t = getActiveThread();
       if (t && !t.messages.length) renderMessages();
     }
-    if (prevLen !== state.maxModelLen || prevModel !== state.activeModel) scheduleCtxMeter();
+    if (prevLen !== state.maxModelLen || prevModel !== state.activeModel) { scheduleCtxMeter(); syncMaxTokUI(); }
 
     const kv = s.kvCache || {};
     const sc = s.scheduler || {};
@@ -4618,6 +4716,7 @@ setAuthState('unknown');
 updateSendState();
 initStore().then(() => {
   updateSendState();
+  loadWebStatus();
   if (TABS.includes(initialTab) && initialTab !== 'chat') switchTab(initialTab);
 });
 pollStatus();

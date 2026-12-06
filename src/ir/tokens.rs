@@ -54,7 +54,10 @@ pub fn auto_prune_old_tool_results(req: &mut CanonicalRequest, max_model_len: u3
     const MIN_PRUNE_BYTES: usize = 300;
     const PREVIEW_CHARS: usize = 160;
 
-    let requested_output = u64::from(req.sampling.max_tokens.unwrap_or(1024));
+    // A huge max_tokens (clients that ask for "the rest of the window") is clamped later by
+    // check_context_window; it must not make every request with tool history prune.
+    const MAX_PRUNE_HEADROOM: u64 = 8192;
+    let requested_output = u64::from(req.sampling.max_tokens.unwrap_or(1024)).min(MAX_PRUNE_HEADROOM);
     let limit = u64::from(max_model_len);
     if estimate_request_input_tokens(req) + requested_output <= limit {
         return 0;

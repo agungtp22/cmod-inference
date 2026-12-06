@@ -27,10 +27,10 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
         Self { status, kind, message: message.into() }
     }
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
     }
     fn not_found() -> Self {
@@ -47,10 +47,10 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 impl Studio {
-    fn tenant(&self, headers: &HeaderMap) -> ApiResult<String> {
+    pub(crate) fn tenant(&self, headers: &HeaderMap) -> ApiResult<String> {
         if !cmod_auth::authorize(headers, &self.api_keys) {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
