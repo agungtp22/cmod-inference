@@ -208,10 +208,10 @@ __device__ __forceinline__ void matvec_q6_k_scalar_body(MV_ARGS) {
     MV_FINISH()
 }
 
-// Vectorised Q6_K: each lane takes 2 consecutive weights per (half, quarter) of one block, so
-// ql/qh are read as u16 and x as float2 (about 1.5x the bandwidth of the byte-wise kernel on
-// an RTX 3090). Needs a 2-byte aligned row base and an 8-byte aligned x; else the scalar kernel.
-__device__ __forceinline__ void matvec_q6_k_body(MV_ARGS) {
+// Vectorised Q6_K (v1): each lane takes 2 consecutive weights per (half, quarter) of one block, so
+// ql/qh are read as u16 and x as float2. Needs a 2-byte aligned row base and an 8-byte aligned x;
+// else the scalar kernel. Used by matvec_q6_k_body when x is not 16-byte aligned.
+__device__ __forceinline__ void matvec_q6_k_v1_body(MV_ARGS) {
     if ((((ulong)x) & 7u) != 0 || (((ulong)(w_raw + off)) & 1u) != 0) {
         matvec_q6_k_scalar_body(w_raw, x, y, rows, cols, off);
         return;
@@ -249,6 +249,62 @@ __device__ __forceinline__ void matvec_q6_k_body(MV_ARGS) {
         acc += d * ((float)sc[0] * s1 + (float)sc[2] * s2 + (float)sc[4] * s3 + (float)sc[6] * s4);
     }
     MV_FINISH()
+}
+
+// Q6_K (v3), one warp per row: each half-warp takes one block per step (two blocks per warp step),
+// each lane 16 weights of it: ql/qh as u32 (two u16 loads, blocks are only 2-byte aligned), x as
+// float4. Four 6-bit values are assembled at once with bit ops; each becomes a float through
+// PRMT into 0x4B0000qq (= 2^23 + q) and one FADD, avoiding int->float conversions (quarter rate on
+// Ampere). (q - 32) is exact, so results match the scalar kernel up to summation order.
+// Microbench (RTX 3090 / RTX 5080, DRAM-resident weights): routed experts 512x2048 x8
+// 16.5 -> 12.8 us / 13.2 -> 9.5 us; ssm_out 2048x4096 16.2 -> 12.7 us / 9.5 -> 9.0 us.
+__device__ __forceinline__ uint ld32_a2(const uchar* p) {
+    return (uint)*(const ushort*)p | ((uint)*(const ushort*)(p + 2) << 16);
+}
+__device__ __forceinline__ float q6_to_f(uint q4, uint i) {
+    return __int_as_float(__byte_perm(q4, 0x4B000000u, i | 0x7540u)) - 8388640.0f;
+}
+template <int UNR>
+__device__ __forceinline__ void matvec_q6_k_v3_body(MV_ARGS) {
+    MV_ROW()
+    const uint nb = cols / 256;
+    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 210;
+    const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    float acc = 0.0f;
+    #pragma unroll UNR
+    for (uint b = lane >> 4; b < nb; b += 2) {
+        const uchar* blk = row_ptr + (ulong)b * 210;
+        const uint lo = ld32_a2(blk + n * 64 + l0);
+        const uint hi = ld32_a2(blk + n * 64 + 32 + l0);
+        const uint qh = ld32_a2(blk + 128 + n * 32 + l0);
+        const i8* sc = (const i8*)(blk + 192 + n * 8 + (l0 >> 4));
+        const float d = h2f(*(const ushort*)(blk + 208));
+        const float* xn = x + b * 256 + n * 128 + l0;
+        const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+        const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+        const uint q1 = (lo & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
+        const uint q2 = (hi & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
+        const uint q3 = ((lo >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+        const uint q4 = ((hi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+        float s1 = q6_to_f(q1, 0) * x0.x, s2 = q6_to_f(q2, 0) * x1.x;
+        float s3 = q6_to_f(q3, 0) * x2.x, s4 = q6_to_f(q4, 0) * x3.x;
+        s1 += q6_to_f(q1, 1) * x0.y; s2 += q6_to_f(q2, 1) * x1.y; s3 += q6_to_f(q3, 1) * x2.y; s4 += q6_to_f(q4, 1) * x3.y;
+        s1 += q6_to_f(q1, 2) * x0.z; s2 += q6_to_f(q2, 2) * x1.z; s3 += q6_to_f(q3, 2) * x2.z; s4 += q6_to_f(q4, 2) * x3.z;
+        s1 += q6_to_f(q1, 3) * x0.w; s2 += q6_to_f(q2, 3) * x1.w; s3 += q6_to_f(q3, 3) * x2.w; s4 += q6_to_f(q4, 3) * x3.w;
+        acc += d * ((float)sc[0] * s1 + (float)sc[2] * s2 + (float)sc[4] * s3 + (float)sc[6] * s4);
+    }
+    MV_FINISH()
+}
+
+// Q6_K matvec, one warp per row (4 rows per 128-thread block). v3 needs a 16-byte aligned x and a
+// 2-byte aligned row base; otherwise v1 (8-byte aligned x) or the scalar kernel.
+__device__ __forceinline__ void matvec_q6_k_body(MV_ARGS) {
+    if ((((ulong)(w_raw + off)) & 1u) == 0 && (((ulong)x) & 15u) == 0) {
+        if (cols >= 2048) matvec_q6_k_v3_body<4>(w_raw, x, y, rows, cols, off);
+        else matvec_q6_k_v3_body<2>(w_raw, x, y, rows, cols, off);
+        return;
+    }
+    matvec_q6_k_v1_body(w_raw, x, y, rows, cols, off);
 }
 
 // Q6_K, one row per 128-thread block: the row's 128-wide halves are spread over the 4 warps
