@@ -1430,7 +1430,8 @@ mod imp {
         Ok(())
     }
 
-    /// Hyper-connection mix of `n` rows: `res_hc` -> `hc_mixed` (and `hc_inject`).
+    /// Hyper-connection mix of `n` rows: `res_hc` -> `hc_mixed` (and `hc_inject`). With
+    /// `normed`, `hc_xn` already holds the RMS-normed `res_hc` (see `hc_combine_rmsnorm_rows`).
     fn encode_hc_mix_rows(
         m: &CudaMoeDevice,
         hp: &Qwen4Hparams,
@@ -1438,17 +1439,29 @@ mod imp {
         hc_ref: &HcRefs,
         b: &StepView,
         n: usize,
+        normed: bool,
     ) -> Result<()> {
         let d = b.d;
-        m.rmsnorm_rows(&b.res_hc, w_buf, hc_ref.norm.offset, &b.hc_xn, hp.hc, hp.n_embd, hp.rms_eps, n as u32)?;
+        if !normed {
+            m.rmsnorm_rows(&b.res_hc, w_buf, hc_ref.norm.offset, &b.hc_xn, hp.hc, hp.n_embd, hp.rms_eps, n as u32)?;
+        }
         // `inject` reads hc_xn like `down`, so both go in one launch when they sit back to back.
         match &hc_ref.inject {
             Some(inj) => mvr_segs(m, w_buf, &[(&hc_ref.down, &b.hc_lo, d.hc_lr), (inj, &b.hc_inject, d.hc)], &b.hc_xn, d.hc_dim, n)?,
             None => mvr(m, w_buf, &hc_ref.down, &b.hc_xn, d.hc_dim, &b.hc_lo, d.hc_lr, n)?,
         }
-        m.silu_scale_inplace(&b.hc_lo, (d.hc_lr * n) as u32, 1.0 / (hp.hc as f32))?;
-        mvr(m, w_buf, &hc_ref.up, &b.hc_lo, d.hc_lr, &b.hc_gate, d.hc_dim, n)?;
-        m.hc_mix_rows(&b.hc_xn, &b.hc_gate, &b.hc_mixed, hp.n_embd, hp.hc, n as u32)?;
+        let scale = 1.0 / (hp.hc as f32);
+        let up = &hc_ref.up;
+        // silu-scale + up matvec + mix in one launch when the layout allows it (same results).
+        let fused = up.rows == d.hc_dim as u32
+            && up.cols == d.hc_lr as u32
+            && m.hc_up_mix_rows(w_buf, up.offset, up.ggml_type, up.cols, &b.hc_lo, scale, &b.hc_xn, &b.hc_mixed,
+                hp.n_embd, hp.hc, n as u32)?;
+        if !fused {
+            m.silu_scale_inplace(&b.hc_lo, (d.hc_lr * n) as u32, scale)?;
+            mvr(m, w_buf, up, &b.hc_lo, d.hc_lr, &b.hc_gate, d.hc_dim, n)?;
+            m.hc_mix_rows(&b.hc_xn, &b.hc_gate, &b.hc_mixed, hp.n_embd, hp.hc, n as u32)?;
+        }
         Ok(())
     }
 
@@ -1703,7 +1716,7 @@ mod imp {
         }
 
         // 1. Pre-attention hyper-connection mix
-        encode_hc_mix_rows(m, hp, w, &layer.hc_attn, b, n)?;
+        encode_hc_mix_rows(m, hp, w, &layer.hc_attn, b, n, false)?;
 
         // 2. Attention (Gated DeltaNet or Qwen sparse attention)
         match &layer.attn {
@@ -1807,33 +1820,39 @@ mod imp {
             }
         }
 
-        // 3. Post-attention hyper-connection combine, then pre-FFN mix
-        m.hc_combine_rows(&b.res_hc, &b.blk_out, &b.hc_inject, hp.n_embd, hp.hc, nn)?;
-        encode_hc_mix_rows(m, hp, w, &layer.hc_ffn, b, n)?;
+        // 3. Post-attention hyper-connection combine + the pre-FFN norm (one launch), then the mix
+        m.hc_combine_rmsnorm_rows(&b.res_hc, &b.blk_out, &b.hc_inject, hp.n_embd, hp.hc, w,
+            layer.hc_ffn.norm.offset, &b.hc_xn, hp.rms_eps, nn)?;
+        encode_hc_mix_rows(m, hp, w, &layer.hc_ffn, b, n, true)?;
 
-        // 4. Routed experts (SwiGLU)
+        // 4. Router; 5. resident gated shared expert:
+        //    moe_out = routed experts + down(swiglu(gate, up)) * sigmoid(gate_inp · x);
+        // 6. post-FFN hyper-connection combine.
         mvr(m, w, &layer.router_weight, &b.hc_mixed, d.embd, &b.router_logits, d.n_expert, n)?;
+        let shexp = match (layer.shexp_gate_inp, layer.shexp_gate, layer.shexp_up, layer.shexp_down) {
+            (Some(sg_inp), Some(sg), Some(su), Some(sd)) => {
+                mvr_segs(m, w, &[(&sg, &b.sh_gate, d.ff_sh), (&su, &b.sh_up, d.ff_sh)], &b.hc_mixed, d.embd, n)?;
+                m.swiglu_separate(&b.sh_gate, &b.sh_up, &b.sh_mid, (d.ff_sh * n) as u32, 0.0)?;
+                mvr(m, w, &sd, &b.sh_mid, d.ff_sh, &b.sh_down, d.embd, n)?;
+                mvr(m, w, &sg_inp, &b.hc_mixed, d.embd, &b.sh_scalar, 1, n)?;
+                true
+            }
+            _ => false,
+        };
         if let Some(r) = g.routed.as_ref().filter(|r| r.has_layer(l)) {
-            // Expert choice and compute stay on the GPU: no host round trip for this layer.
+            // Expert choice and compute stay on the GPU: no host round trip for this layer. The
+            // expert combine, the shared-expert add and the hc combine are one launch.
             m.router_topk(r, &b.router_logits, nn)?;
-            m.moe_experts_routed(r, l, &b.hc_mixed, &b.moe_out, hp.n_embd, true, 0.0, nn)?;
+            let shared: Option<(&dyn DevAddr, &dyn DevAddr)> = shexp.then_some((&b.sh_down, &b.sh_scalar));
+            m.moe_experts_routed_tail(r, l, &b.hc_mixed, hp.n_embd, nn, shared, &b.moe_out, &b.res_hc,
+                &b.hc_inject, hp.hc)?;
         } else {
             encode_moe_host_rows(inner, layer, b, n, host)?;
+            if shexp {
+                m.add_sigmoid_scalar_mul_rows(&b.moe_out, &b.sh_down, &b.sh_scalar, hp.n_embd, nn)?;
+            }
+            m.hc_combine_rows(&b.res_hc, &b.moe_out, &b.hc_inject, hp.n_embd, hp.hc, nn)?;
         }
-
-        // 5. Resident gated shared expert: moe_out += down(swiglu(gate, up)) * sigmoid(gate_inp · x)
-        if let (Some(sg_inp), Some(sg), Some(su), Some(sd)) =
-            (layer.shexp_gate_inp, layer.shexp_gate, layer.shexp_up, layer.shexp_down)
-        {
-            mvr_segs(m, w, &[(&sg, &b.sh_gate, d.ff_sh), (&su, &b.sh_up, d.ff_sh)], &b.hc_mixed, d.embd, n)?;
-            m.swiglu_separate(&b.sh_gate, &b.sh_up, &b.sh_mid, (d.ff_sh * n) as u32, 0.0)?;
-            mvr(m, w, &sd, &b.sh_mid, d.ff_sh, &b.sh_down, d.embd, n)?;
-            mvr(m, w, &sg_inp, &b.hc_mixed, d.embd, &b.sh_scalar, 1, n)?;
-            m.add_sigmoid_scalar_mul_rows(&b.moe_out, &b.sh_down, &b.sh_scalar, hp.n_embd, nn)?;
-        }
-
-        // 6. Post-FFN hyper-connection combine
-        m.hc_combine_rows(&b.res_hc, &b.moe_out, &b.hc_inject, hp.n_embd, hp.hc, nn)?;
         Ok(())
     }
 
@@ -1986,7 +2005,7 @@ mod imp {
             let v = b.view(r0);
             let d = b.d;
             let lb = grp.lt_base + l_base;
-            encode_hc_mix_rows(m, hp, &inner.hc_head_buf, &inner.hc_head, &v, nm)?;
+            encode_hc_mix_rows(m, hp, &inner.hc_head_buf, &inner.hc_head, &v, nm, false)?;
             for (j, &t) in lrows.iter().enumerate() {
                 m.dtod_f32(&row(&b.out_x, lb + j, d.embd), &row(&v.hc_mixed, t, d.embd), d.embd)?;
             }

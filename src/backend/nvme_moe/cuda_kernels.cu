@@ -1473,3 +1473,90 @@ extern "C" __global__ void matvec_##T##_tall_seg(MVS_ARGS) { \
 MVS_DENSE(f32, DT_F32, 4)
 MVS_DENSE(f16, DT_F16, 2)
 MVS_DENSE(bf16, DT_BF16, 2)
+
+// ---- fused hyper-connection / MoE-tail kernels (decode and small batches) ----
+// Each does the work of 2-3 of the kernels above in one launch, with the same arithmetic in the
+// same order, so results are bit-identical to the separate kernels.
+
+// out[i] = (1/hc) Σ_c xn[c*embd+i] · σ(up[c*embd+i] · a), a = silu(lo·scale): silu_scale_inplace
+// on `lo`, the up matvec (dense tall layout, dot8 per lane) and hc_mix_reduce in one launch.
+// One warp per i (8 per 256-thread block), blockIdx.y = token row. Needs cols % 8 == 0,
+// cols <= 1024 and a 16-byte aligned weight offset.
+template <int DT, int ES>
+__device__ __forceinline__ void hc_up_mix_body(const uchar* __restrict__ w_raw, ulong w_off,
+        const float* __restrict__ lo, float lo_scale, uint cols, const float* __restrict__ xn,
+        float* __restrict__ out, uint embd, uint hc) {
+    __shared__ __align__(16) float s_a[1024];
+    lo += (ulong)blockIdx.y * cols; xn += (ulong)blockIdx.y * hc * embd; out += (ulong)blockIdx.y * embd;
+    for (uint k = threadIdx.x; k < cols; k += blockDim.x) {
+        const float v = lo[k] * lo_scale;
+        s_a[k] = v * safe_sigmoid(v);
+    }
+    __syncthreads();
+    const uint i = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (i >= embd) return;
+    float acc = 0.0f;
+    for (uint c = 0; c < hc; c++) {
+        const ulong row = (ulong)c * embd + i;
+        const uchar* wr = w_raw + w_off + row * cols * ES;
+        float d = 0.0f;
+        for (uint k = lane * 8; k < cols; k += 32 * 8) d += dot8<DT>(wr, s_a, k);
+        d = warp_sum(d);
+        acc += xn[row] * safe_sigmoid(d);
+    }
+    if (lane == 0) out[i] = acc / (float)hc;
+}
+#define HC_UP_MIX_ARGS const uchar* __restrict__ w_raw, ulong w_off, const float* __restrict__ lo, \
+    float lo_scale, uint cols, const float* __restrict__ xn, float* __restrict__ out, uint embd, uint hc
+extern "C" __global__ void hc_up_mix_f32(HC_UP_MIX_ARGS) { hc_up_mix_body<DT_F32, 4>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); }
+extern "C" __global__ void hc_up_mix_f16(HC_UP_MIX_ARGS) { hc_up_mix_body<DT_F16, 2>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); }
+extern "C" __global__ void hc_up_mix_bf16(HC_UP_MIX_ARGS) { hc_up_mix_body<DT_BF16, 2>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); }
+
+// hc_combine_add followed by rmsnorm_grouped of the updated res_hc: block (c, row) updates
+// stream c of token `row` (res += blk · 2σ(inject[c]/hc)) and writes its RMS-normed copy to y
+// (weight group c). Launch with the block size rmsnorm_rows picks for group_len = embd.
+extern "C" __global__ void hc_combine_rmsnorm(float* res_hc, const float* blk, const float* inject, uint embd,
+                                              uint hc, const uchar* w_raw, ulong w_off, float* y, float eps) {
+    __shared__ float swarp[32];
+    const uint c = blockIdx.x, r = blockIdx.y;
+    const ulong base = ((ulong)r * hc + c) * embd;
+    blk += (ulong)r * embd;
+    const float wc = 2.0f * safe_sigmoid(inject[(ulong)r * hc + c] / (float)hc);
+    float ss = 0.0f;
+    for (uint i = threadIdx.x; i < embd; i += blockDim.x) {
+        const float v = res_hc[base + i] + blk[i] * wc;
+        res_hc[base + i] = v;
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    const uint wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if ((threadIdx.x & 31) == 0) swarp[wid] = ss;
+    __syncthreads();
+    float tot = (threadIdx.x < nw) ? swarp[threadIdx.x] : 0.0f;
+    if (wid == 0) { tot = warp_sum(tot); if (threadIdx.x == 0) swarp[0] = tot; }
+    __syncthreads();
+    const float inv_rms = rsqrtf(swarp[0] / (float)embd + eps);
+    const float* wg = (const float*)(w_raw + w_off) + (ulong)c * embd;
+    for (uint i = threadIdx.x; i < embd; i += blockDim.x) y[base + i] = res_hc[base + i] * inv_rms * wg[i];
+}
+
+// MoE tail of a token row (blockIdx.y): moe_out = Σ_j w_j down_j (+ sh_down · σ(sh_scalar) when
+// sh_down != 0), then res_hc[c] += moe_out · 2σ(inject[c]/hc) for every stream c: moe_combine,
+// add_sigmoid_scalar_mul and hc_combine_add in one launch.
+extern "C" __global__ void moe_tail_hc(const float* down, const float* w, uint k, uint embd,
+                                       const float* sh_down, const float* sh_scalar, float* moe_out,
+                                       float* res_hc, const float* inject, uint hc) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= embd) return;
+    const uint r = blockIdx.y;
+    down += (ulong)r * k * embd; w += (ulong)r * k;
+    float acc = 0.0f;
+    for (uint j = 0; j < k; j++) acc += w[j] * down[(ulong)j * embd + i];
+    if (sh_down != 0) acc += sh_down[(ulong)r * embd + i] * safe_sigmoid(sh_scalar[r]);
+    moe_out[(ulong)r * embd + i] = acc;
+    res_hc += (ulong)r * hc * embd; inject += (ulong)r * hc;
+    for (uint c = 0; c < hc; c++) {
+        const float wc = 2.0f * safe_sigmoid(inject[c] / (float)hc);
+        res_hc[(ulong)c * embd + i] += acc * wc;
+    }
+}

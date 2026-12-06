@@ -223,6 +223,11 @@ const KERNELS: &[&str] = &[
     "matvec_f32_tall_seg",
     "matvec_f16_tall_seg",
     "matvec_bf16_tall_seg",
+    "hc_up_mix_f32",
+    "hc_up_mix_f16",
+    "hc_up_mix_bf16",
+    "hc_combine_rmsnorm",
+    "moe_tail_hc",
 ];
 
 /// Batched matvec entry points (`matvec_<kind>_b<N>`, N = 2..=8).
@@ -725,6 +730,58 @@ impl CudaMoeDevice {
         clamp_limit: f32,
         n_rows: u32,
     ) -> Result<()> {
+        self.routed_down(r, layer, moe_in, embd, use_swiglu, clamp_limit, n_rows)?;
+        let (k, oa) = (r.k, moe_out.addr());
+        let cfg = LaunchConfig {
+            grid_dim: (embd.div_ceil(ELEM_BLOCK).max(1), n_rows.max(1), 1),
+            block_dim: (ELEM_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch_k!(self, "moe_combine", cfg, |b| {
+            b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&oa);
+        });
+        Ok(())
+    }
+
+    /// `moe_experts_routed`, then the rest of the FFN block in the same launch as the expert
+    /// combine: `moe_out[t] = Σ_j w_tj FFN_j(moe_in[t]) (+ sh_down[t] · σ(sh_scalar[t]))` and
+    /// `res_hc[t][c] += moe_out[t] · 2σ(inject[t][c] / hc)` for every stream c.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_experts_routed_tail(
+        &self,
+        r: &RoutedExperts,
+        layer: usize,
+        moe_in: &impl DevAddr,
+        embd: u32,
+        n_rows: u32,
+        shared: Option<(&dyn DevAddr, &dyn DevAddr)>,
+        moe_out: &impl DevAddr,
+        res_hc: &impl DevAddr,
+        inject: &impl DevAddr,
+        hc: u32,
+    ) -> Result<()> {
+        self.routed_down(r, layer, moe_in, embd, true, 0.0, n_rows)?;
+        let k = r.k;
+        let (sd, ss) = shared.map_or((0u64, 0u64), |(d, s)| (d.addr(), s.addr()));
+        let (oa, ra, ia) = (moe_out.addr(), res_hc.addr(), inject.addr());
+        launch_k!(self, "moe_tail_hc", cfg2(embd.div_ceil(ELEM_BLOCK), n_rows, ELEM_BLOCK), |b| {
+            b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&sd).arg(&ss).arg(&oa).arg(&ra).arg(&ia).arg(&hc);
+        });
+        Ok(())
+    }
+
+    /// Routed experts up to their down projections: `r.down[t*k + j] = FFN_{sel_tj}(moe_in[t])`.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_down(
+        &self,
+        r: &RoutedExperts,
+        layer: usize,
+        moe_in: &impl DevAddr,
+        embd: u32,
+        use_swiglu: bool,
+        clamp_limit: f32,
+        n_rows: u32,
+    ) -> Result<()> {
         let off = r.offsets.get(layer).copied().flatten().ok_or_else(|| anyhow!("layer {layer} tanpa routing GPU"))?;
         if n_rows > r.max_rows {
             bail!("moe_experts_routed: {n_rows} baris > kapasitas {}", r.max_rows);
@@ -769,17 +826,7 @@ impl CudaMoeDevice {
             bail!("routing GPU: dimensi expert tidak cocok (ff {ff}, down rows {})", down.rows);
         }
         self.launch_matvec_multi(r, base, down_off, down.ggml_type, down.rows, down.cols,
-            &r.hidden, ff as u64, 1, &r.down, embd as u64, n_rows)?;
-        let oa = moe_out.addr();
-        let cfg = LaunchConfig {
-            grid_dim: (embd.div_ceil(ELEM_BLOCK).max(1), n_rows.max(1), 1),
-            block_dim: (ELEM_BLOCK, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        launch_k!(self, "moe_combine", cfg, |b| {
-            b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&oa);
-        });
-        Ok(())
+            &r.hidden, ff as u64, 1, &r.down, embd as u64, n_rows)
     }
 
     fn matvec_kernel(t: GgmlType) -> Result<&'static str> {
@@ -1320,6 +1367,45 @@ impl CudaMoeDevice {
         });
         Ok(())
     }
+    /// `hc_combine_rows` and then `rmsnorm_rows` of the updated `res_hc` (`hc` groups of `embd`,
+    /// weight group c for stream c) into `y`, in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_rmsnorm_rows(&self, res_hc: &impl DevAddr, blk: &impl DevAddr, inject: &impl DevAddr,
+                                   embd: u32, hc: u32, w: &CudaSlice<u8>, w_off: u64, y: &impl DevAddr,
+                                   eps: f32, rows: u32) -> Result<()> {
+        let threads = embd.div_ceil(2).div_ceil(32).clamp(1, 32) * 32;
+        let (ra, ba, ia, ya) = (res_hc.addr(), blk.addr(), inject.addr(), y.addr());
+        launch_k!(self, "hc_combine_rmsnorm", cfg2(hc, rows, threads), |b| {
+            b.arg(&ra).arg(&ba).arg(&ia).arg(&embd).arg(&hc).arg(w).arg(&w_off).arg(&ya).arg(&eps);
+        });
+        Ok(())
+    }
+
+    /// `silu_scale_inplace(lo, scale)`, the up matvec (`rows = hc*embd`, `cols`) and `hc_mix_rows`
+    /// in one launch: `out[t][i] = (1/hc) Σ_c xn[t][c*embd+i] σ(up[c*embd+i] · silu(lo[t]·scale))`.
+    /// Returns false (nothing queued) when the type or layout has no fused kernel; `lo` is left
+    /// unchanged either way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_up_mix_rows(&self, w: &CudaSlice<u8>, w_off: u64, t: GgmlType, cols: u32, lo: &impl DevAddr,
+                          scale: f32, xn: &impl DevAddr, out: &impl DevAddr, embd: u32, hc: u32,
+                          rows: u32) -> Result<bool> {
+        let name = match t {
+            GgmlType::F32 => "hc_up_mix_f32",
+            GgmlType::F16 => "hc_up_mix_f16",
+            GgmlType::BF16 => "hc_up_mix_bf16",
+            _ => return Ok(false),
+        };
+        let es = if t == GgmlType::F32 { 4 } else { 2 };
+        if cols % 8 != 0 || cols > 1024 || w_off % 16 != 0 || (cols as u64 * es) % 16 != 0 {
+            return Ok(false);
+        }
+        let (la, xa, oa) = (lo.addr(), xn.addr(), out.addr());
+        launch_k!(self, name, cfg2(embd.div_ceil(8), rows, 256), |b| {
+            b.arg(w).arg(&w_off).arg(&la).arg(&scale).arg(&cols).arg(&xa).arg(&oa).arg(&embd).arg(&hc);
+        });
+        Ok(true)
+    }
+
     pub fn depthwise_conv1d_step(&self, x: &impl DevAddr, state: &impl DevAddr, w: &CudaSlice<u8>, w_off: u64,
                                  out: &impl DevAddr, channels: u32, kern: u32, dil: u32, hist_len: u32,
                                  apply_silu: bool) -> Result<()> {

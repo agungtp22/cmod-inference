@@ -895,3 +895,115 @@ fn gpu_indexer_matches_host() {
     assert!(mismatched * 50 <= checked, "{mismatched}/{checked} posisi berbeda dari host");
     eprintln!("indexer GPU vs host: {checked} posisi, {mismatched} beda tipis");
 }
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn assert_bits(name: &str, a: &[f32], b: &[f32]) {
+    let bad: Vec<usize> = a.iter().zip(b).enumerate().filter(|(_, (x, y))| x.to_bits() != y.to_bits()).map(|(i, _)| i).collect();
+    assert!(bad.is_empty(), "{name}: {} of {} values differ, first at {:?}", bad.len(), a.len(), &bad[..bad.len().min(5)]);
+}
+
+/// hc_combine_rmsnorm_rows = hc_combine_rows then rmsnorm_rows, bit for bit.
+#[test]
+fn hc_combine_rmsnorm_matches_separate() {
+    let Some(d) = dev() else { return };
+    let (embd, hc) = (2048usize, 4usize);
+    let w = d.upload_u8(&f32_bytes(&rnd(hc * embd, 3))).unwrap();
+    for rows in [1usize, 3] {
+        let res0 = rnd(rows * hc * embd, 10 + rows as u64);
+        let (blk, inj) = (up(&d, &rnd(rows * embd, 11)), up(&d, &rnd(rows * hc, 12)));
+        let (ra, rb) = (up(&d, &res0), up(&d, &res0));
+        let (ya, yb) = (d.alloc_f32(rows * hc * embd).unwrap(), d.alloc_f32(rows * hc * embd).unwrap());
+        d.hc_combine_rmsnorm_rows(&ra, &blk, &inj, embd as u32, hc as u32, &w, 0, &ya, 1e-6, rows as u32).unwrap();
+        d.hc_combine_rows(&rb, &blk, &inj, embd as u32, hc as u32, rows as u32).unwrap();
+        d.rmsnorm_rows(&rb, &w, 0, &yb, hc as u32, embd as u32, 1e-6, rows as u32).unwrap();
+        let n = rows * hc * embd;
+        assert_bits(&format!("res rows={rows}"), &down(&d, &ra, n), &down(&d, &rb, n));
+        assert_bits(&format!("normed rows={rows}"), &down(&d, &ya, n), &down(&d, &yb, n));
+    }
+}
+
+/// hc_up_mix_rows = silu_scale_inplace + up matvec + hc_mix_rows, bit for bit.
+#[test]
+fn hc_up_mix_matches_separate() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    let (embd, hc, lr) = (2048usize, 4usize, 256usize);
+    for ty in [T::BF16, T::F32] {
+        let w = d.upload_u8(&rand_weights(ty, hc * embd, lr, 21)).unwrap();
+        for rows in [1usize, 2] {
+            let lo0 = rnd(rows * lr, 30 + rows as u64);
+            let xn = up(&d, &rnd(rows * hc * embd, 31));
+            let (la, lb) = (up(&d, &lo0), up(&d, &lo0));
+            let (oa, ob) = (d.alloc_f32(rows * embd).unwrap(), d.alloc_f32(rows * embd).unwrap());
+            let gate = d.alloc_f32(rows * hc * embd).unwrap();
+            let scale = 1.0 / hc as f32;
+            assert!(d.hc_up_mix_rows(&w, 0, ty, lr as u32, &la, scale, &xn, &oa, embd as u32, hc as u32, rows as u32).unwrap());
+            d.silu_scale_inplace(&lb, (rows * lr) as u32, scale).unwrap();
+            d.launch_matvec_rows(&w, 0, ty, (hc * embd) as u32, lr as u32, &lb, lr, &gate, hc * embd, rows).unwrap();
+            d.hc_mix_rows(&xn, &gate, &ob, embd as u32, hc as u32, rows as u32).unwrap();
+            assert_bits(&format!("{ty:?} rows={rows}"), &down(&d, &oa, rows * embd), &down(&d, &ob, rows * embd));
+            assert_bits(&format!("{ty:?} lo untouched"), &down(&d, &la, rows * lr), &lo0);
+        }
+    }
+}
+
+/// moe_experts_routed_tail = moe_experts_routed + add_sigmoid_scalar_mul_rows + hc_combine_rows.
+#[test]
+fn routed_tail_matches_separate() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    use super::cuda::DevAddr;
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (embd, ff, n_expert, k, hc) = (2048usize, 512usize, 16usize, 8usize, 4usize);
+    let mat = ff * embd / 256 * 210;
+    let d = CudaMoeDevice::new(ord, n_expert, 3 * mat, embd, ff).unwrap();
+    let tref = |r: usize, c: usize| TensorSliceRef {
+        shard_idx: 0,
+        abs_offset: 0,
+        byte_len: (r * c / 256 * 210) as u64,
+        cols: c as u32,
+        rows: r as u32,
+        ggml_type: T::Q6K,
+    };
+    let offsets = SlotTensorOffsets::SplitGateUp {
+        gate_offset: 0,
+        gate: tref(ff, embd),
+        up_offset: mat,
+        up: tref(ff, embd),
+        down_offset: 2 * mat,
+        down: tref(embd, ff),
+    };
+    let mut entries = Vec::new();
+    for e in 0..n_expert {
+        let mut data = rand_weights(T::Q6K, 2 * ff, embd, 300 + e as u64);
+        data.extend(rand_weights(T::Q6K, embd, ff, 400 + e as u64));
+        d.write_slot_for_test(e, &data, 0, e as u16).unwrap();
+        entries.push((0, e, e, offsets));
+    }
+    let r = d.build_routed(1, n_expert, k, 32, &entries).unwrap();
+    for (rows, with_shared) in [(1usize, true), (3, true), (2, false)] {
+        let gx = up(&d, &rnd(embd * rows, 50 + rows as u64));
+        let glog = up(&d, &rnd(n_expert * rows, 51));
+        let (sh_down, sh_sc) = (up(&d, &rnd(embd * rows, 52)), up(&d, &rnd(rows, 53)));
+        let inj = up(&d, &rnd(rows * hc, 54));
+        let res0 = rnd(rows * hc * embd, 55);
+        let (ra, rb) = (up(&d, &res0), up(&d, &res0));
+        let (oa, ob) = (d.alloc_f32(rows * embd).unwrap(), d.alloc_f32(rows * embd).unwrap());
+        d.router_topk(&r, &glog, rows as u32).unwrap();
+        let shared: Option<(&dyn DevAddr, &dyn DevAddr)> = with_shared.then_some((&sh_down, &sh_sc));
+        d.moe_experts_routed_tail(&r, 0, &gx, embd as u32, rows as u32, shared, &oa, &ra, &inj, hc as u32).unwrap();
+        d.moe_experts_routed(&r, 0, &gx, &ob, embd as u32, true, 0.0, rows as u32).unwrap();
+        if with_shared {
+            d.add_sigmoid_scalar_mul_rows(&ob, &sh_down, &sh_sc, embd as u32, rows as u32).unwrap();
+        }
+        d.hc_combine_rows(&rb, &ob, &inj, embd as u32, hc as u32, rows as u32).unwrap();
+        assert_bits(&format!("moe_out rows={rows}"), &down(&d, &oa, rows * embd), &down(&d, &ob, rows * embd));
+        assert_bits(&format!("res_hc rows={rows}"), &down(&d, &ra, rows * hc * embd), &down(&d, &rb, rows * hc * embd));
+    }
+}
