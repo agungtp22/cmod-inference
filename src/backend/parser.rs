@@ -144,6 +144,25 @@ pub struct NativeOutputParser {
     buf: String,
     tool_buf: String,
     tool_count: usize,
+    /// Per-response part of the tool call ids: a conversation sends every earlier call id back,
+    /// so ids must not repeat across responses (clients pair results with calls by id).
+    id_nonce: String,
+}
+
+/// A process-unique, hard-to-collide tag for one response's tool call ids.
+fn call_id_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+    });
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    // splitmix64 of base + n: distinct per response, unlike across restarts
+    let mut z = base.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    format!("{:012x}", (z ^ (z >> 31)) & 0xFFFF_FFFF_FFFF)
 }
 
 impl Default for NativeOutputParser {
@@ -159,7 +178,12 @@ impl NativeOutputParser {
             buf: String::new(),
             tool_buf: String::new(),
             tool_count: 0,
+            id_nonce: call_id_nonce(),
         }
+    }
+
+    fn call_id(&self, idx: usize) -> String {
+        format!("call_{}_{}", self.id_nonce, idx + 1)
     }
 
     /// Use when the prompt template itself already ended with an opening thought tag
@@ -170,6 +194,7 @@ impl NativeOutputParser {
             buf: String::new(),
             tool_buf: String::new(),
             tool_count: 0,
+            id_nonce: call_id_nonce(),
         }
     }
 
@@ -632,7 +657,7 @@ impl NativeOutputParser {
                     if let Some(args_val) = parse_glm_arg_pairs(&args_raw) {
                         let idx = self.tool_count;
                         self.tool_count += 1;
-                        let id = format!("call_native_{}", idx + 1);
+                        let id = self.call_id(idx);
                         let args_str = serde_json::to_string(&args_val)
                             .unwrap_or_else(|_| "{}".to_string());
                         events.push(CanonicalStreamEvent::ToolCallStart {
@@ -653,7 +678,7 @@ impl NativeOutputParser {
             if let Some(name) = parsed.get("name").and_then(Value::as_str) {
                 let idx = self.tool_count;
                 self.tool_count += 1;
-                let id = format!("call_native_{}", idx + 1);
+                let id = self.call_id(idx);
                 let args = parsed
                     .get("arguments")
                     .or_else(|| parsed.get("input"))
@@ -693,7 +718,7 @@ impl NativeOutputParser {
                 if let Some(args_val) = parse_json_lenient(&json_like) {
                     let idx = self.tool_count;
                     self.tool_count += 1;
-                    let id = format!("call_native_{}", idx + 1);
+                    let id = self.call_id(idx);
                     let args_str =
                         serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
                     events.push(CanonicalStreamEvent::ToolCallStart {
@@ -727,7 +752,7 @@ impl NativeOutputParser {
                 if let Some(args_val) = args_val {
                     let idx = self.tool_count;
                     self.tool_count += 1;
-                    let id = format!("call_native_{}", idx + 1);
+                    let id = self.call_id(idx);
                     let args_str =
                         serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
                     events.push(CanonicalStreamEvent::ToolCallStart {
@@ -768,7 +793,7 @@ impl NativeOutputParser {
                 if let Some(name) = item.get("name").and_then(Value::as_str) {
                     let idx = self.tool_count;
                     self.tool_count += 1;
-                    let id = format!("call_native_{}", idx + 1);
+                    let id = self.call_id(idx);
                     let args = item
                         .get("arguments")
                         .or_else(|| item.get("parameters"))
@@ -807,7 +832,7 @@ impl NativeOutputParser {
                     if let Some(args_val) = parse_json_lenient(args_raw) {
                         let idx = self.tool_count;
                         self.tool_count += 1;
-                        let id = format!("call_native_{}", idx + 1);
+                        let id = self.call_id(idx);
                         let args_str =
                             serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
                         events.push(CanonicalStreamEvent::ToolCallStart {
@@ -865,7 +890,7 @@ impl NativeOutputParser {
                 if let Some(args_val) = parse_json_lenient(args_candidate) {
                     let idx = self.tool_count;
                     self.tool_count += 1;
-                    let id = format!("call_native_{}", idx + 1);
+                    let id = self.call_id(idx);
                     let args_str =
                         serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
                     events.push(CanonicalStreamEvent::ToolCallStart {
@@ -902,7 +927,7 @@ impl NativeOutputParser {
                 if let Some(args_val) = parse_json_lenient(args_part.trim()) {
                     let idx = self.tool_count;
                     self.tool_count += 1;
-                    let id = format!("call_native_{}", idx + 1);
+                    let id = self.call_id(idx);
                     let args_str =
                         serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
                     events.push(CanonicalStreamEvent::ToolCallStart {
@@ -934,7 +959,7 @@ impl NativeOutputParser {
                 if let Some(args_val) = parse_json_lenient(msg_body.trim()) {
                     let idx = self.tool_count;
                     self.tool_count += 1;
-                    let id = format!("call_native_{}", idx + 1);
+                    let id = self.call_id(idx);
                     let args_str =
                         serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
                     events.push(CanonicalStreamEvent::ToolCallStart {
@@ -1468,5 +1493,12 @@ mod tests {
         ev_hm.extend(hm.finish());
         assert!(hm.had_tool_calls());
         assert!(ev_hm.iter().any(|e| matches!(e, CanonicalStreamEvent::ThinkingDelta(t) if t.contains("Need git status"))));
+    }
+
+    #[test]
+    fn tool_call_ids_differ_between_responses() {
+        let (a, b) = (NativeOutputParser::new(), NativeOutputParser::new_in_think());
+        assert_ne!(a.call_id(0), b.call_id(0));
+        assert!(a.call_id(1).starts_with("call_") && a.call_id(1).ends_with("_2"));
     }
 }

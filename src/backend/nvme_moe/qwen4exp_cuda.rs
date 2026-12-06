@@ -36,10 +36,10 @@ mod imp {
     use llama_cpp_2::model::LlamaModel;
     use llama_cpp_2::token::LlamaToken;
     use tokio::sync::mpsc;
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
 
     use crate::backend::nvme_moe::qwen4exp_common::{
-        dequant_ple_row, format_qwen4, is_qwen4_template, pick_pair, IndexerParams, IndexerState, LayerPack,
+        dequant_ple_row, format_qwen4, is_qwen4_template, qwen4_continues_assistant, pick_pair, IndexerParams, IndexerState, LayerPack,
     };
 
     use crate::backend::nvme_moe::cache::{ExpertCacheStats, ExpertKey, NvmeExpertCache, SlotTensorOffsets};
@@ -1629,7 +1629,29 @@ mod imp {
         /// `n_copies`), so after a verify step the state after any accepted prefix of its rows
         /// is still there: the host then moves `cur` past the accepted rows (no copy, no rerun).
         cur: usize,
+        /// Prefix-cache snapshot (see `PrefixEntry`); `None` when prefix caching is off.
+        snap: Option<StateSnapshot>,
     }
+
+    /// One copy of a slot's recurrent state taken at a prompt position: GDN conv/ssm and PLE
+    /// conv state of the trunk layers and the indexer ring of every QSA layer (MTP included).
+    /// With the slot's KV pages up to that position it lets a later prompt that starts with the
+    /// same tokens skip them. Kept in pinned host memory (VRAM goes to experts); only the GPU
+    /// queue of the layer's GPU copies to and from it, so its copies stay in queue order.
+    struct StateSnapshot {
+        gdn: Vec<Option<(PinnedBuf<f32>, PinnedBuf<f32>)>>,
+        ple: Vec<Option<PinnedBuf<f32>>>,
+        ring: Vec<Option<PinnedBuf<u16>>>,
+    }
+
+    /// Prefix caching on (`CMOD_QWEN4_PREFIX_CACHE=0` turns it off).
+    fn prefix_cache_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_QWEN4_PREFIX_CACHE").map_or(true, |v| v != "0"))
+    }
+
+    /// Shortest prompt worth a snapshot (the extra prefill step costs more below this).
+    const PREFIX_MIN_TOKENS: usize = 64;
 
     /// Floats of one copy of each per-sequence recurrent state.
     struct StateElems {
@@ -1694,7 +1716,74 @@ mod imp {
                 _ => None,
             });
         }
-        Ok(SeqState { layers, ple, indexer, cur: 0 })
+        let snap = if prefix_cache_on() {
+            let n_layer = inner.layers.len();
+            let mut gdn = Vec::with_capacity(all.len());
+            let mut sple = Vec::with_capacity(all.len());
+            let mut ring = Vec::with_capacity(all.len());
+            for (i, l) in all.iter().copied().enumerate() {
+                let m = &inner.gpus[l.gpu].dev;
+                gdn.push(match l.attn {
+                    LayerAttnKind::Gdn { .. } if i < n_layer => {
+                        Some((m.alloc_pinned::<f32>(se.conv)?, m.alloc_pinned::<f32>(se.ssm)?))
+                    }
+                    _ => None,
+                });
+                sple.push(if l.ple.is_some() && i < n_layer { Some(m.alloc_pinned::<f32>(se.ple)?) } else { None });
+                ring.push(match (&indexer[i], hp.indexer.as_ref()) {
+                    (Some(_), Some(ip)) => Some(m.alloc_pinned::<u16>(ip.kpool * ip.head_dim)?),
+                    _ => None,
+                });
+            }
+            Some(StateSnapshot { gdn, ple: sple, ring })
+        } else {
+            None
+        };
+        Ok(SeqState { layers, ple, indexer, cur: 0, snap })
+    }
+
+    /// Copies the slot's live state (copy `cur`) into its snapshot, queued on each GPU after the
+    /// work already there.
+    fn take_snapshot(inner: &Qwen4EngineInner, st: &SeqState) -> Result<()> {
+        let Some(sn) = st.snap.as_ref() else { return Ok(()) };
+        let se = StateElems::new(&inner.hparams);
+        let all: Vec<&Qwen4LayerResident> = inner.layers.iter().chain(inner.mtp.as_ref().map(|m| &m.layer)).collect();
+        for (i, l) in all.iter().enumerate() {
+            let m = &inner.gpus[l.gpu].dev;
+            if let (Some((sc, ss)), LayerRuntimeState::Gdn { conv_state, ssm_state }) = (&sn.gdn[i], &st.layers[i]) {
+                m.dtoh_pinned_async(&at(conv_state, st.cur * se.conv), sc, 0, se.conv)?;
+                m.dtoh_pinned_async(&at(ssm_state, st.cur * se.ssm), ss, 0, se.ssm)?;
+            }
+            if let (Some(sp), Some(p)) = (&sn.ple[i], &st.ple[i]) {
+                m.dtoh_pinned_async(&at(p, st.cur * se.ple), sp, 0, se.ple)?;
+            }
+            if let (Some(sr), Some(ix)) = (&sn.ring[i], &st.indexer[i]) {
+                m.dtoh_pinned_async(&ix.ring, sr, 0, sr.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the snapshot the slot's live state (copy 0), queued on each GPU.
+    fn restore_snapshot(inner: &Qwen4EngineInner, st: &mut SeqState) -> Result<()> {
+        let Some(sn) = st.snap.as_ref() else { bail!("prefix cache: slot tanpa snapshot") };
+        let se = StateElems::new(&inner.hparams);
+        let all: Vec<&Qwen4LayerResident> = inner.layers.iter().chain(inner.mtp.as_ref().map(|m| &m.layer)).collect();
+        for (i, l) in all.iter().enumerate() {
+            let m = &inner.gpus[l.gpu].dev;
+            if let (Some((sc, ss)), LayerRuntimeState::Gdn { conv_state, ssm_state }) = (&sn.gdn[i], &st.layers[i]) {
+                m.htod_pinned_async(sc, 0, se.conv, conv_state)?;
+                m.htod_pinned_async(ss, 0, se.ssm, ssm_state)?;
+            }
+            if let (Some(sp), Some(p)) = (&sn.ple[i], &st.ple[i]) {
+                m.htod_pinned_async(sp, 0, se.ple, p)?;
+            }
+            if let (Some(sr), Some(ix)) = (&sn.ring[i], &st.indexer[i]) {
+                m.htod_pinned_async(sr, 0, sr.len(), &ix.ring)?;
+            }
+        }
+        st.cur = 0;
+        Ok(())
     }
 
     /// Clears a slot for a new sequence (recurrent + PLE conv state, indexer cache).
@@ -2732,6 +2821,10 @@ mod imp {
         prefill_end: usize,
         /// Tokens already run through the model (they occupy positions `0..fed`).
         fed: usize,
+        /// Prompt tokens taken from the slot's prefix cache.
+        cached: usize,
+        /// Prompt position to snapshot the state at for the prefix cache (0: none, or taken).
+        snap_at: usize,
         max_new: usize,
         output_count: u64,
         temperature: f64,
@@ -2758,11 +2851,42 @@ mod imp {
         }
     }
 
-    /// Tokenizes a request and claims `slot` for it. Errors are reported to the client here.
-    fn admit_job(inner: &Qwen4EngineInner, job: GenJob, slot: usize, st: &mut SeqState) -> Option<ActiveSeq> {
+    /// Picks one of the `free` slots for a prompt: the one whose cached prefix it starts with
+    /// (longest first), else one with nothing cached, else the least recently used. Returns the
+    /// slot and the prompt position its cached state resumes at (0: start over).
+    fn pick_slot(kv: &KvAlloc, free: &[usize], ids: &[u32]) -> (usize, usize) {
+        let hit = free
+            .iter()
+            .filter_map(|&si| {
+                let e = kv.cache[si].as_ref()?;
+                (ids.len() > e.tokens.len() && ids.starts_with(&e.tokens)).then_some((si, e.at))
+            })
+            .max_by_key(|&(_, at)| at);
+        if let Some(h) = hit {
+            return h;
+        }
+        let slot = free
+            .iter()
+            .copied()
+            .min_by_key(|&si| kv.cache[si].as_ref().map(|e| e.used))
+            .expect("at least one free slot");
+        (slot, 0)
+    }
+
+    /// Tokenizes a request and claims one of the `free` slots for it, resuming from that slot's
+    /// cached prefix when the prompt starts with it. Errors are reported to the client here.
+    fn admit_job(
+        inner: &Qwen4EngineInner,
+        job: GenJob,
+        free: &[usize],
+        kv: &mut KvAlloc,
+        slots: &mut [SeqState],
+    ) -> Option<ActiveSeq> {
         let started = Instant::now();
         let req = job.req;
         let lane = lane_name(req.priority);
+        let mut slot = free[0];
+        let mut cached = 0usize;
         let mut setup = || -> Result<Vec<u32>> {
             let prompt = if inner.hparams.qwen4_template { format_qwen4(&req) } else { format_qwen_chatml(&req) };
             tracing::debug!(%prompt, "qwen4exp prompt");
@@ -2774,7 +2898,20 @@ mod imp {
             if ids.len() + 1 >= inner.hparams.max_ctx as usize {
                 bail!("context_length_exceeded");
             }
-            reset_seq_state(inner, st)?;
+            let (si, at) = pick_slot(kv, free, &ids);
+            slot = si;
+            if at > 0 {
+                restore_snapshot(inner, &mut slots[si])?;
+                if let Some(e) = kv.cache[si].as_mut() {
+                    e.used = Instant::now();
+                }
+                cached = at;
+            } else {
+                if kv.cache[si].is_some() {
+                    kv.release(si);
+                }
+                reset_seq_state(inner, &mut slots[si])?;
+            }
             Ok(ids)
         };
         let ids = match setup() {
@@ -2805,12 +2942,21 @@ mod imp {
         inner.telemetry.mark_slot_reading(slot, &req.request_id, &req.model, lane, ids.len() as u64, 0);
         let _ = job.tx.send(Ok(CanonicalStreamEvent::Start { id: req.request_id.clone(), model: req.model.clone() }));
         // The Qwen4 prompt already opens `<think>` when reasoning is on, so output starts inside it.
-        let parser = if inner.hparams.qwen4_template && !req.sampling.non_thinking {
+        let parser = if inner.hparams.qwen4_template && !req.sampling.non_thinking && !qwen4_continues_assistant(&req) {
             NativeOutputParser::new_in_think()
         } else {
             NativeOutputParser::new()
         };
         let prompt_len = ids.len();
+        if cached > 0 {
+            info!(request_id = %req.request_id, slot, cached, prompt = prompt_len, "prefix cache hit");
+        }
+        // Snapshot at the last prompt position but one (see `PrefixEntry`), when it is new.
+        let snap_at = if slots[slot].snap.is_some() && prompt_len >= PREFIX_MIN_TOKENS && prompt_len - 1 > cached {
+            prompt_len - 1
+        } else {
+            0
+        };
         let mut tokens = ids;
         tokens.reserve(max_new);
         Some(ActiveSeq {
@@ -2824,7 +2970,9 @@ mod imp {
             tokens,
             prompt_len,
             prefill_end: prompt_len,
-            fed: 0,
+            fed: cached,
+            cached,
+            snap_at,
             max_new,
             output_count: 0,
             temperature: req.sampling.temperature.unwrap_or(0.2),
@@ -2949,7 +3097,7 @@ mod imp {
         let _ = s.tx.send(Ok(CanonicalStreamEvent::Usage(UsageStats {
             input_tokens: s.prompt_len as u64,
             output_tokens: s.output_count,
-            cached_input_tokens: 0,
+            cached_input_tokens: s.cached as u64,
         })));
         let _ = s.tx.send(Ok(CanonicalStreamEvent::Done { stop_reason }));
     }
@@ -3065,6 +3213,17 @@ mod imp {
         pages: Vec<Vec<u32>>,
         pin: PinnedBuf<u32>,
         max_pages: usize,
+        /// Prefix cache of each slot, valid while the slot holds the pages it needs.
+        cache: Vec<Option<PrefixEntry>>,
+    }
+
+    /// A slot's cached prompt prefix: its snapshot holds the state after `tokens[..at]` and its
+    /// KV pages cells `0..=at` (the MTP cell `at` comes from token `at`, so a prompt reuses the
+    /// entry only when it starts with all of `tokens`, `at + 1` of them).
+    struct PrefixEntry {
+        tokens: Vec<u32>,
+        at: usize,
+        used: Instant,
     }
 
     impl KvAlloc {
@@ -3075,6 +3234,7 @@ mod imp {
                 pages: vec![Vec::new(); inner.n_slots],
                 pin: inner.gpus[inner.first_gpu].dev.alloc_pinned::<u32>(inner.n_slots * max_pages)?,
                 max_pages,
+                cache: (0..inner.n_slots).map(|_| None).collect(),
             })
         }
 
@@ -3107,6 +3267,31 @@ mod imp {
 
         fn release(&mut self, si: usize) {
             self.free.append(&mut self.pages[si]);
+            self.cache[si] = None;
+        }
+
+        /// Pages of a slot whose sequence ended: kept up to its prefix entry, else all freed.
+        fn retire(&mut self, si: usize) {
+            let keep = self.cache[si].as_ref().map_or(0, |e| (e.at + 1).div_ceil(KV_PAGE));
+            if keep == 0 {
+                self.release(si);
+            } else if self.pages[si].len() > keep {
+                let tail = self.pages[si].split_off(keep);
+                self.free.extend(tail);
+            }
+        }
+
+        /// Frees idle slots' cached prefixes, least recently used first, until `want` pages are
+        /// free or none is left.
+        fn evict_idle(&mut self, idle: impl Fn(usize) -> bool, want: usize) {
+            while self.free.len() < want {
+                let lru = (0..self.cache.len())
+                    .filter(|&si| idle(si) && self.cache[si].is_some())
+                    .min_by_key(|&si| self.cache[si].as_ref().map(|e| e.used));
+                let Some(si) = lru else { break };
+                debug!(slot = si, "prefix cache dikosongkan (KV pool dibutuhkan)");
+                self.release(si);
+            }
         }
     }
 
@@ -3167,11 +3352,11 @@ mod imp {
             // Pages of finished sequences go back to the pool (none of their work is queued).
             for si in 0..n_slots {
                 if active[si].is_none() && !kv.pages[si].is_empty() {
-                    kv.release(si);
+                    kv.retire(si);
                 }
             }
             // 1. Admit waiting jobs into free slots (block only when nothing is running).
-            while let Some(free) = active.iter().position(|a| a.is_none()) {
+            while active.iter().any(|a| a.is_none()) {
                 let job = if order.is_empty() && !in_flight.iter().any(|&f| f) {
                     if disconnected {
                         return;
@@ -3192,7 +3377,9 @@ mod imp {
                 };
                 // A slot whose last step may still be running is never handed out: its state
                 // is reset on the GPU queue (stream-ordered after that step) and on the host.
-                if let Some(s) = admit_job(&inner, job, free, &mut slots[free]) {
+                let free: Vec<usize> = (0..n_slots).filter(|&si| active[si].is_none()).collect();
+                if let Some(s) = admit_job(&inner, job, &free, &mut kv, &mut slots) {
+                    let free = s.slot;
                     let mut count = [0usize; N_GROUPS];
                     for &si in &order {
                         count[seq_group[si]] += 1;
@@ -3300,6 +3487,26 @@ mod imp {
                     fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
                     continue;
                 }
+                // Prefix cache: snapshot sequences that just reached their snapshot position
+                // (queued after this step's work and its MTP pass, before the slot's next step).
+                let mut snap_err = None;
+                for si in 0..n_slots {
+                    let Some(s) = active[si].as_mut() else { continue };
+                    if s.snap_at == 0 || s.fed != s.snap_at || seq_group[si] != g {
+                        continue;
+                    }
+                    if let Err(e) = take_snapshot(&inner, &slots[si]) {
+                        snap_err = Some(e);
+                        break;
+                    }
+                    kv.cache[si] =
+                        Some(PrefixEntry { tokens: s.tokens[..s.snap_at + 1].to_vec(), at: s.snap_at, used: Instant::now() });
+                    s.snap_at = 0;
+                }
+                if let Some(err) = snap_err {
+                    fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
+                    continue;
+                }
             }
 
             // 3. Drop this group's sequences whose client went away (none of its rows is in
@@ -3340,7 +3547,9 @@ mod imp {
                 let s = active[si].as_ref().expect("active");
                 if s.fed < s.prefill_end {
                     let budget = row_cap.saturating_sub(row_seq.len());
-                    for _ in 0..budget.min(s.prefill_end - s.fed) {
+                    // a chunk stops at the snapshot position so the state there can be copied
+                    let end = if s.snap_at > s.fed { s.snap_at } else { s.prefill_end };
+                    for _ in 0..budget.min(end - s.fed) {
                         row_seq.push(si);
                     }
                 }
@@ -3351,7 +3560,7 @@ mod imp {
             // KV pages for the rows (see `KvAlloc`), oldest sequence first.
             for si in 0..n_slots {
                 if active[si].is_none() && !kv.pages[si].is_empty() {
-                    kv.release(si);
+                    kv.retire(si);
                 }
             }
             if let Err(err) = alloc_step_pages(
@@ -3437,6 +3646,8 @@ mod imp {
         let reclaim = |kv: &mut KvAlloc, active: &mut [Option<ActiveSeq>], slots: &mut [SeqState], si: usize,
                            need: usize, preempted: &mut Vec<usize>|
          -> Result<()> {
+            // idle slots' cached prefixes go first
+            kv.evict_idle(|v| active[v].is_none(), need);
             for &v in order.iter().rev() {
                 if kv.free.len() >= need || v == si || age(v) <= age(si) {
                     break;

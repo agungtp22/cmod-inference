@@ -177,6 +177,16 @@ pub fn py_json(v: &serde_json::Value, out: &mut String) {
 /// parts cmod's request IR carries: effort line + tools, system/user, assistant (content and
 /// tool calls; past reasoning is not kept in the IR), tool results, generation prompt.
 /// Verified byte-identical to llama.cpp `/apply-template` (b12973).
+/// The request ends with an assistant message of text only (a prefill, e.g. "continue this
+/// answer"): the prompt then ends inside that message and the model carries on writing it.
+pub fn qwen4_continues_assistant(req: &CanonicalRequest) -> bool {
+    req.messages.last().is_some_and(|m| {
+        m.role == Role::Assistant
+            && m.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if !text.is_empty()))
+            && !m.parts.iter().any(|p| matches!(p, ContentPart::ToolUse { .. }))
+    })
+}
+
 pub fn format_qwen4(req: &CanonicalRequest) -> String {
     let effort = if req.sampling.non_thinking { "off" } else { "high" };
     let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
@@ -208,7 +218,18 @@ pub fn format_qwen4(req: &CanonicalRequest) -> String {
         out.push_str(&sys.join("\n\n"));
         out.push_str("<|im_end|>\n");
     }
-    for msg in &req.messages {
+    let prefill = qwen4_continues_assistant(req);
+    for (i, msg) in req.messages.iter().enumerate() {
+        if prefill && i + 1 == req.messages.len() {
+            // Open the final assistant turn with its text and let the model continue it.
+            out.push_str("<|im_start|>assistant\n<think></think>");
+            for p in &msg.parts {
+                if let ContentPart::Text { text } = p {
+                    out.push_str(text);
+                }
+            }
+            return out;
+        }
         match msg.role {
             Role::User => {
                 out.push_str("<|im_start|>user\n");
@@ -512,5 +533,33 @@ mod tests {
         dequant_ple_row(GgmlType::Q8_0, &raw, &mut dst).unwrap();
         assert_eq!(dst[0], -8.0);
         assert_eq!(dst[31], 7.5);
+    }
+
+    #[test]
+    fn trailing_assistant_text_is_continued() {
+        use crate::ir::{CanonicalMessage, PriorityLane, ResponseFormat, SamplingParams};
+        let msg = |role, text: &str| CanonicalMessage { role, parts: vec![ContentPart::Text { text: text.into() }] };
+        let mut req = CanonicalRequest {
+            request_id: "r".into(),
+            model: "qwen4".into(),
+            system: Vec::new(),
+            messages: vec![msg(Role::User, "Write code"), msg(Role::Assistant, "```js\nconst a = 1;\n")],
+            tools: Vec::new(),
+            tool_choice: None,
+            response_format: ResponseFormat::Text,
+            sampling: SamplingParams { temperature: None, top_p: None, max_tokens: None, stop: Vec::new(), non_thinking: true },
+            stream: false,
+            priority: PriorityLane::Interactive,
+            prefix_hash: String::new(),
+            tenant_id: "default".into(),
+            assigned_slot: None,
+        };
+        assert!(qwen4_continues_assistant(&req));
+        let p = format_qwen4(&req);
+        assert!(p.ends_with("<|im_start|>user\nWrite code<|im_end|>\n<|im_start|>assistant\n<think></think>```js\nconst a = 1;\n"), "{p}");
+        // ending with a user turn: the usual generation prompt
+        req.messages.pop();
+        assert!(!qwen4_continues_assistant(&req));
+        assert!(format_qwen4(&req).ends_with("<|im_start|>assistant\n<think></think>"));
     }
 }

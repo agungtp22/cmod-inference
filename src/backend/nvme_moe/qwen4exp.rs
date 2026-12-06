@@ -21,7 +21,7 @@ mod imp {
     use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan};
     use crate::backend::nvme_moe::metal::MetalMoeDevice;
     use crate::backend::nvme_moe::qwen4exp_common::{
-        dequant_ple_row, format_qwen4, is_qwen4_template, pick_pair, IndexerParams, IndexerState, LayerPack,
+        dequant_ple_row, format_qwen4, is_qwen4_template, qwen4_continues_assistant, pick_pair, IndexerParams, IndexerState, LayerPack,
     };
     use crate::backend::parser::NativeOutputParser;
     use crate::backend::{BackendHealth, EventStream, InferenceBackend};
@@ -2108,7 +2108,7 @@ mod imp {
         let top_p = req.sampling.top_p.unwrap_or(0.95);
         let mut rng: u64 = 0x517cc1b727220a95 ^ (req_started.elapsed().as_nanos() as u64);
         // The Qwen4 prompt already opens `<think>` when reasoning is on, so output starts inside it.
-        let mut parser = if inner.hparams.qwen4_template && !req.sampling.non_thinking {
+        let mut parser = if inner.hparams.qwen4_template && !req.sampling.non_thinking && !qwen4_continues_assistant(&req) {
             NativeOutputParser::new_in_think()
         } else {
             NativeOutputParser::new()
