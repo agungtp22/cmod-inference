@@ -347,7 +347,40 @@ __device__ __forceinline__ void matvec_q6_k_split_body(MV_ARGS) {
     if (threadIdx.x == 0) y[row] = s_part[0] + s_part[1] + s_part[2] + s_part[3];
 }
 
+// signed byte i of `w ^ 0x80808080` (= q + 128 as u8) -> float(q), via PRMT into 2^23 + q + 128
+__device__ __forceinline__ float q8_to_f(uint w, uint i) {
+    return __int_as_float(__byte_perm(w, 0x4B000000u, i | 0x7540u)) - 8388736.0f;
+}
+
+// Q8_0, one warp per row: 4 lanes per block (8 weights each, read as u16 pairs: blocks are only
+// 2-byte aligned), 8 blocks per warp step, x as float4. Needs a 16-byte aligned x.
+__device__ __forceinline__ void matvec_q8_0_scalar_body(MV_ARGS);
 __device__ __forceinline__ void matvec_q8_0_body(MV_ARGS) {
+    if ((((ulong)x) & 15u) != 0 || (((ulong)(w_raw + off)) & 1u) != 0) {
+        matvec_q8_0_scalar_body(w_raw, x, y, rows, cols, off);
+        return;
+    }
+    MV_ROW()
+    const uint nb = cols / 32, part = lane & 3;
+    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 34;
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (uint b = lane >> 2; b < nb; b += 8) {
+        const uchar* blk = row_ptr + (ulong)b * 34;
+        const float d = h2f(*(const ushort*)blk);
+        const uint w0 = ld32_a2(blk + 2 + part * 8) ^ 0x80808080u;
+        const uint w1 = ld32_a2(blk + 6 + part * 8) ^ 0x80808080u;
+        const float* xb = x + b * 32 + part * 8;
+        const float4 xa = *(const float4*)xb, xc = *(const float4*)(xb + 4);
+        float s = q8_to_f(w0, 0) * xa.x;
+        s += q8_to_f(w0, 1) * xa.y; s += q8_to_f(w0, 2) * xa.z; s += q8_to_f(w0, 3) * xa.w;
+        s += q8_to_f(w1, 0) * xc.x; s += q8_to_f(w1, 1) * xc.y; s += q8_to_f(w1, 2) * xc.z; s += q8_to_f(w1, 3) * xc.w;
+        acc += d * s;
+    }
+    MV_FINISH()
+}
+
+__device__ __forceinline__ void matvec_q8_0_scalar_body(MV_ARGS) {
     MV_ROW()
     uint nb = cols / 32;
     const uchar* row_ptr = w_raw + off + (ulong)row * nb * 34;
@@ -880,14 +913,17 @@ extern "C" __global__ void hc_combine_add(float* res_hc, const float* blk, const
     res_hc[idx] += blk[i] * w;
 }
 
-// Causal depthwise conv1d (dilation >= 1) + optional SiLU + in-place history shift.
+// Causal depthwise conv1d (dilation >= 1) + optional SiLU + history shift from `state` into
+// `state_out` (the same buffer for an in-place step: each thread owns one channel's history).
 // state: [channels, hist_len], weight: [channels, kern] F32.
-extern "C" __global__ void depthwise_conv1d_step(const float* x, float* state, const uchar* w_raw, ulong w_off,
+extern "C" __global__ void depthwise_conv1d_step(const float* x, const float* state, float* state_out,
+                                                 const uchar* w_raw, ulong w_off,
                                                  float* out, uint channels, uint kern, uint dil, uint hist_len,
                                                  uint apply_silu) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
-    float* st = state + (ulong)c * hist_len;
+    const float* st = state + (ulong)c * hist_len;
+    float* so = state_out + (ulong)c * hist_len;
     const float* wc = (const float*)(w_raw + w_off) + (ulong)c * kern;
     float x_cur = x[c];
     float sum = 0.0f;
@@ -896,8 +932,8 @@ extern "C" __global__ void depthwise_conv1d_step(const float* x, float* state, c
         float val = (back == 0) ? x_cur : st[hist_len - back];
         sum += wc[k] * val;
     }
-    for (uint j = 0; j + 1 < hist_len; j++) st[j] = st[j + 1];
-    if (hist_len > 0) st[hist_len - 1] = x_cur;
+    for (uint j = 0; j + 1 < hist_len; j++) so[j] = st[j + 1];
+    if (hist_len > 0) so[hist_len - 1] = x_cur;
     out[c] = apply_silu ? (sum * safe_sigmoid(sum)) : sum;
 }
 
@@ -925,7 +961,10 @@ extern "C" __global__ void gdn_beta_gate_prep(float* beta, float* alpha, const u
 
 // Gated DeltaNet single-token step. grid = (head_dim, num_v_heads), block = 32 (one warp).
 // state: [num_v_heads, head_dim (v_col), head_dim (k_row)].
-extern "C" __global__ void gdn_recurrent_step(const float* qkv, const float* beta, const float* gate, float* state,
+// `state` is read and the new state written to `state_out` (may be the same buffer: each warp
+// owns one state row and reads every element before it writes it).
+extern "C" __global__ void gdn_recurrent_step(const float* qkv, const float* beta, const float* gate,
+                                              const float* state, float* state_out,
                                               float* out, uint num_k_heads, uint num_v_heads, uint head_dim,
                                               uint q_off, uint k_off, uint v_off) {
     uint v_col = blockIdx.x, vh = blockIdx.y, lane = threadIdx.x;
@@ -936,10 +975,11 @@ extern "C" __global__ void gdn_recurrent_step(const float* qkv, const float* bet
     float v_val = qkv[v_off + (ulong)vh * head_dim + v_col];
     float decay = expf(gate[vh]);
     float b = beta[vh];
-    float* s_row = state + ((ulong)vh * head_dim + v_col) * head_dim;
+    const float* s_in = state + ((ulong)vh * head_dim + v_col) * head_dim;
+    float* s_row = state_out + ((ulong)vh * head_dim + v_col) * head_dim;
     float s_k = 0.0f;
     for (uint j = lane; j < head_dim; j += 32) {
-        float sv = s_row[j] * decay;
+        float sv = s_in[j] * decay;
         s_row[j] = sv;
         s_k += sv * k[j];
     }
@@ -1377,9 +1417,62 @@ extern "C" __global__ void topk_pass(const float* __restrict__ v_in, const uint*
 
 // ---- Batched matvec: y_t = W x_t for NB tokens (t < NB), reading W once ----
 // x_t = x + t*xs, y_t = y + t*ys (floats). Same row mapping as the single-token kernels.
+// v3 layout for NB tokens: each block's 16 weights per lane are decoded once (PRMT, as in
+// q6k_dot_v3) and dotted with every token's x. Per token the arithmetic is q6k_dot_v3's, in the
+// same order, so each y_t is bit-identical to the single-token kernel's.
+template <int NB>
+__device__ __forceinline__ void q6k_dot_v3_batch(const uchar* __restrict__ row_ptr, const float* __restrict__ x,
+                                                 ulong xs, uint nb, uint lane, float* acc) {
+    const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    #pragma unroll 2
+    for (uint b = lane >> 4; b < nb; b += 2) {
+        const uchar* blk = row_ptr + (ulong)b * 210;
+        const uint lo = ld32_a2(blk + n * 64 + l0);
+        const uint hi = ld32_a2(blk + n * 64 + 32 + l0);
+        const uint qh = ld32_a2(blk + 128 + n * 32 + l0);
+        const i8* sc = (const i8*)(blk + 192 + n * 8 + (l0 >> 4));
+        const float d = h2f(*(const ushort*)(blk + 208));
+        const uint q1 = (lo & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
+        const uint q2 = (hi & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
+        const uint q3 = ((lo >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+        const uint q4 = ((hi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+        float w1[4], w2[4], w3[4], w4[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            w1[i] = q6_to_f(q1, i); w2[i] = q6_to_f(q2, i); w3[i] = q6_to_f(q3, i); w4[i] = q6_to_f(q4, i);
+        }
+        const float c1 = (float)sc[0], c2 = (float)sc[2], c3 = (float)sc[4], c4 = (float)sc[6];
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float* xn = x + t * xs + b * 256 + n * 128 + l0;
+            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+            float s1 = w1[0] * x0.x, s2 = w2[0] * x1.x, s3 = w3[0] * x2.x, s4 = w4[0] * x3.x;
+            s1 += w1[1] * x0.y; s2 += w2[1] * x1.y; s3 += w3[1] * x2.y; s4 += w4[1] * x3.y;
+            s1 += w1[2] * x0.z; s2 += w2[2] * x1.z; s3 += w3[2] * x2.z; s4 += w4[2] * x3.z;
+            s1 += w1[3] * x0.w; s2 += w2[3] * x1.w; s3 += w3[3] * x2.w; s4 += w4[3] * x3.w;
+            acc[t] += d * (c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4);
+        }
+    }
+}
+
 template <int NB>
 __device__ __forceinline__ void matvec_q6_k_batch_body(const uchar* __restrict__ w_raw, const float* __restrict__ x,
         ulong xs, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off) {
+    if ((((ulong)(w_raw + off)) & 1u) == 0 && (((ulong)x) & 15u) == 0 && (xs & 3u) == 0) {
+        MV_ROW()
+        const uint nb = cols / 256;
+        float acc[NB];
+        #pragma unroll
+        for (int t = 0; t < NB; t++) acc[t] = 0.0f;
+        q6k_dot_v3_batch<NB>(w_raw + off + (ulong)row * nb * 210, x, xs, nb, lane, acc);
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float v = warp_sum(acc[t]);
+            if (lane == 0) y[t * ys + row] = v;
+        }
+        return;
+    }
     if ((((ulong)x) & 7u) != 0 || (xs & 1u) != 0 || (((ulong)(w_raw + off)) & 1u) != 0) {
         for (int t = 0; t < NB; t++) matvec_q6_k_scalar_body(w_raw, x + t * xs, y + t * ys, rows, cols, off);
         return;
@@ -1623,7 +1716,8 @@ extern "C" __global__ void moe_tail_hc(const float* down, const float* w, uint k
 // (a power of two <= 256, >= dt_len). Same arithmetic order as the separate kernels.
 // (Fusing gdn_recurrent_step with gdn_norm_gated_sigmoid as one block per v-head was tried and
 // dropped: 32 blocks use only 32 SMs, no faster on the 3090 and slower on the 5080.)
-extern "C" __global__ void gdn_prep_conv_l2(const float* x, float* state, const uchar* w_raw, ulong conv_off,
+extern "C" __global__ void gdn_prep_conv_l2(const float* x, const float* state, float* state_out,
+        const uchar* w_raw, ulong conv_off,
         float* out, uint kern, uint hist_len, uint n_qk_heads, float eps,
         float* beta, float* alpha, ulong dt_off, ulong a_off, uint dt_len) {
     __shared__ float sdata[256];
@@ -1635,7 +1729,8 @@ extern "C" __global__ void gdn_prep_conv_l2(const float* x, float* state, const 
         beta[i] = safe_sigmoid(beta[i]);
         alpha[i] = safe_softplus(alpha[i] + ssm_dt[i]) * ssm_a[i];
     }
-    float* st = state + (ulong)c * hist_len;
+    const float* st = state + (ulong)c * hist_len;
+    float* so = state_out + (ulong)c * hist_len;
     const float* wc = (const float*)(w_raw + conv_off) + (ulong)c * kern;
     const float x_cur = x[c];
     float sum = 0.0f;
@@ -1644,12 +1739,24 @@ extern "C" __global__ void gdn_prep_conv_l2(const float* x, float* state, const 
         const float val = (back == 0) ? x_cur : st[hist_len - back];
         sum += wc[k] * val;
     }
-    for (uint j = 0; j + 1 < hist_len; j++) st[j] = st[j + 1];
-    if (hist_len > 0) st[hist_len - 1] = x_cur;
+    for (uint j = 0; j + 1 < hist_len; j++) so[j] = st[j + 1];
+    if (hist_len > 0) so[hist_len - 1] = x_cur;
     float v = sum * safe_sigmoid(sum);
     if (blockIdx.x < 2 * n_qk_heads) {
         const float tot = block_sum(v * v, sdata);
         v *= rsqrtf(tot + eps);
     }
     out[c] = v;
+}
+
+// MTP input rows: out[t][s] = [e[t] ; h[t][s]] for each of the `hc` streams of row t
+// (e: [rows, embd], h: [rows, hc, embd], out: [rows, hc, 2*embd]).
+extern "C" __global__ void mtp_concat_rows(const float* e, const float* h, float* out, uint embd, uint hc,
+                                           uint rows) {
+    const ulong i = (ulong)blockIdx.x * blockDim.x + threadIdx.x;
+    const ulong per_row = (ulong)hc * 2 * embd;
+    if (i >= per_row * rows) return;
+    const ulong t = i / per_row, r = i % per_row;
+    const uint s = (uint)(r / (2 * embd)), j = (uint)(r % (2 * embd));
+    out[i] = j < embd ? e[t * embd + j] : h[(t * hc + s) * embd + (j - embd)];
 }

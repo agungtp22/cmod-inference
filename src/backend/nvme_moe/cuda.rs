@@ -229,6 +229,7 @@ const KERNELS: &[&str] = &[
     "hc_combine_rmsnorm",
     "moe_tail_hc",
     "gdn_prep_conv_l2",
+    "mtp_concat_rows",
 ];
 
 /// Batched matvec entry points (`matvec_<kind>_b<N>`, N = 2..=8).
@@ -406,6 +407,16 @@ impl Drop for GraphExec {
         unsafe {
             cudarc::driver::sys::cuGraphExecDestroy(self.0);
         }
+    }
+}
+
+impl Drop for CudaMoeDevice {
+    fn drop(&mut self) {
+        // The graph execs must go while the context is alive and current (the stream, dropped
+        // before the `graphs` field, may release the context).
+        let _ = self.stream.context().bind_to_thread();
+        let _ = self.stream.synchronize();
+        self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -600,6 +611,21 @@ impl CudaMoeDevice {
         max_rows: usize,
         entries: &[(usize, usize, usize, SlotTensorOffsets)],
     ) -> Result<RoutedExperts> {
+        self.build_routed_with(n_layer, n_expert, k, max_rows, entries, &[])
+    }
+
+    /// `build_routed` plus experts outside the slot pool: `raw` = (global layer, expert, device
+    /// address of the expert's base on this GPU, layout from that base). The memory behind each
+    /// address must outlive the returned table.
+    pub fn build_routed_with(
+        &self,
+        n_layer: usize,
+        n_expert: usize,
+        k: usize,
+        max_rows: usize,
+        entries: &[(usize, usize, usize, SlotTensorOffsets)],
+        raw: &[(usize, usize, u64, SlotTensorOffsets)],
+    ) -> Result<RoutedExperts> {
         use cudarc::driver::DevicePtr;
         if n_expert == 0 || n_expert > 1024 || k == 0 || k > 32 || k > n_expert {
             bail!("routing GPU butuh n_expert <= 1024 dan 0 < k <= 32 (dapat {n_expert}, {k})");
@@ -629,6 +655,22 @@ impl CudaMoeDevice {
             table[layer * n_expert + expert] = ptr;
         }
         drop(st);
+        for &(layer, expert, ptr, off) in raw {
+            if layer >= n_layer || expert >= n_expert || ptr == 0 {
+                bail!("expert ({layer}, {expert}) di luar jangkauan");
+            }
+            match &offsets[layer] {
+                None => offsets[layer] = Some(off),
+                Some(prev) if same_slot_layout(prev, &off) => {}
+                Some(_) => bail!("layout slot expert layer {layer} tidak seragam"),
+            }
+            let ff = match off {
+                SlotTensorOffsets::FusedGateUp { gate_up, .. } => gate_up.rows / 2,
+                SlotTensorOffsets::SplitGateUp { gate, .. } => gate.rows,
+            };
+            max_ff = max_ff.max(ff);
+            table[layer * n_expert + expert] = ptr;
+        }
         let max_rows = max_rows.max(1);
         let rk = max_rows * k;
         let k_ff = rk * max_ff as usize;
@@ -1515,13 +1557,16 @@ impl CudaMoeDevice {
         Ok(true)
     }
 
-    pub fn depthwise_conv1d_step(&self, x: &impl DevAddr, state: &impl DevAddr, w: &CudaSlice<u8>, w_off: u64,
+    /// Reads the history from `state` and writes the shifted one to `state_out` (may be the same).
+    #[allow(clippy::too_many_arguments)]
+    pub fn depthwise_conv1d_step(&self, x: &impl DevAddr, state: &impl DevAddr, state_out: &impl DevAddr,
+                                 w: &CudaSlice<u8>, w_off: u64,
                                  out: &impl DevAddr, channels: u32, kern: u32, dil: u32, hist_len: u32,
                                  apply_silu: bool) -> Result<()> {
         let silu = u32::from(apply_silu);
-        let (xa, sa, oa) = (x.addr(), state.addr(), out.addr());
+        let (xa, sa, soa, oa) = (x.addr(), state.addr(), state_out.addr(), out.addr());
         launch_k!(self, "depthwise_conv1d_step", cfg1(channels.div_ceil(64), 64), |b| {
-            b.arg(&xa).arg(&sa).arg(w).arg(&w_off).arg(&oa).arg(&channels).arg(&kern).arg(&dil).arg(&hist_len).arg(&silu);
+            b.arg(&xa).arg(&sa).arg(&soa).arg(w).arg(&w_off).arg(&oa).arg(&channels).arg(&kern).arg(&dil).arg(&hist_len).arg(&silu);
         });
         Ok(())
     }
@@ -1546,7 +1591,8 @@ impl CudaMoeDevice {
     /// `2*n_qk_heads` heads of `out` (Q then K). Returns false (nothing queued) when
     /// `head_dim` is not a power of two in 32..=256, does not divide `qkv_ch` or is below `dt_len`.
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_prep_conv_l2(&self, x: &impl DevAddr, state: &impl DevAddr, w: &CudaSlice<u8>, conv_off: u64,
+    pub fn gdn_prep_conv_l2(&self, x: &impl DevAddr, state: &impl DevAddr, state_out: &impl DevAddr,
+                            w: &CudaSlice<u8>, conv_off: u64,
                             out: &impl DevAddr, qkv_ch: u32, kern: u32, hist_len: u32, n_qk_heads: u32,
                             head_dim: u32, eps: f32, beta: &impl DevAddr, alpha: &impl DevAddr, dt_off: u64,
                             a_off: u64, dt_len: u32) -> Result<bool> {
@@ -1555,22 +1601,33 @@ impl CudaMoeDevice {
         {
             return Ok(false);
         }
-        let (xa, sa, oa, ba, aa) = (x.addr(), state.addr(), out.addr(), beta.addr(), alpha.addr());
+        let (xa, sa, soa, oa, ba, aa) = (x.addr(), state.addr(), state_out.addr(), out.addr(), beta.addr(), alpha.addr());
         launch_k!(self, "gdn_prep_conv_l2", cfg1(qkv_ch / head_dim, head_dim), |b| {
-            b.arg(&xa).arg(&sa).arg(w).arg(&conv_off).arg(&oa).arg(&kern).arg(&hist_len).arg(&n_qk_heads)
+            b.arg(&xa).arg(&sa).arg(&soa).arg(w).arg(&conv_off).arg(&oa).arg(&kern).arg(&hist_len).arg(&n_qk_heads)
                 .arg(&eps).arg(&ba).arg(&aa).arg(&dt_off).arg(&a_off).arg(&dt_len);
         });
         Ok(true)
     }
+    /// One token: reads the state from `state`, writes the new one to `state_out` (may be the same).
+    #[allow(clippy::too_many_arguments)]
+    /// MTP input rows: `out[t][s] = [e[t] ; h[t][s]]` (`e`: rows×embd, `h`: rows×hc×embd).
+    pub fn mtp_concat_rows(&self, e: &impl DevAddr, h: &impl DevAddr, out: &impl DevAddr, embd: u32, hc: u32,
+                           rows: u32) -> Result<()> {
+        let (ea, ha, oa) = (e.addr(), h.addr(), out.addr());
+        launch_elem!(self, "mtp_concat_rows", rows * hc * 2 * embd, |b| {
+            b.arg(&ea).arg(&ha).arg(&oa).arg(&embd).arg(&hc).arg(&rows);
+        });
+        Ok(())
+    }
     pub fn gdn_recurrent_step(&self, qkv: &impl DevAddr, beta: &impl DevAddr, gate: &impl DevAddr,
-                              state: &impl DevAddr, out: &impl DevAddr, num_k_heads: u32, num_v_heads: u32,
-                              head_dim: u32) -> Result<()> {
+                              state: &impl DevAddr, state_out: &impl DevAddr, out: &impl DevAddr,
+                              num_k_heads: u32, num_v_heads: u32, head_dim: u32) -> Result<()> {
         let k_total = num_k_heads * head_dim;
         let (q_off, k_off, v_off) = (0u32, k_total, k_total * 2);
         let cfg = LaunchConfig { grid_dim: (head_dim, num_v_heads, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
-        let (qa, ba, ga, sa, oa) = (qkv.addr(), beta.addr(), gate.addr(), state.addr(), out.addr());
+        let (qa, ba, ga, sa, soa, oa) = (qkv.addr(), beta.addr(), gate.addr(), state.addr(), state_out.addr(), out.addr());
         launch_k!(self, "gdn_recurrent_step", cfg, |b| {
-            b.arg(&qa).arg(&ba).arg(&ga).arg(&sa).arg(&oa).arg(&num_k_heads).arg(&num_v_heads).arg(&head_dim)
+            b.arg(&qa).arg(&ba).arg(&ga).arg(&sa).arg(&soa).arg(&oa).arg(&num_k_heads).arg(&num_v_heads).arg(&head_dim)
                 .arg(&q_off).arg(&k_off).arg(&v_off);
         });
         Ok(())

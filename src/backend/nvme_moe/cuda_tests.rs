@@ -115,7 +115,7 @@ fn conv_case(d: &CudaMoeDevice, channels: usize, kern: usize, dil: usize, silu: 
     for step in 0..6u64 {
         let x = rnd(channels, 10 + step);
         let gx = up(d, &x);
-        d.depthwise_conv1d_step(&gx, &state, &wb, 0, &out, channels as u32, kern as u32, dil as u32, hist as u32, silu)
+        d.depthwise_conv1d_step(&gx, &state, &state, &wb, 0, &out, channels as u32, kern as u32, dil as u32, hist as u32, silu)
             .unwrap();
         let mut cpu = vec![0.0f32; channels];
         for c in 0..channels {
@@ -157,7 +157,7 @@ fn gdn_recurrent_step_matches_cpu() {
     for step in 0..3u64 {
         let qkv = rnd(qkv_len, 20 + step);
         let gqkv = up(&d, &qkv);
-        d.gdn_recurrent_step(&gqkv, &gbeta, &ggate, &gs, &gout, nk as u32, nv as u32, hd as u32).unwrap();
+        d.gdn_recurrent_step(&gqkv, &gbeta, &ggate, &gs, &gs, &gout, nk as u32, nv as u32, hd as u32).unwrap();
         let mut cpu = vec![0.0f32; nv * hd];
         for vh in 0..nv {
             let kh = vh % nk;
@@ -669,7 +669,13 @@ fn matvec_rows_matches_per_row() {
             }
             let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
             for t in 0..n {
-                close(&format!("{ty:?} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 1e-4);
+                let (b, r) = (&gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows]);
+                if ty == T::Q6K {
+                    // v3 batch: same arithmetic per token as the single-token kernel
+                    assert_bits(&format!("{ty:?} n={n} row {t}"), b, r);
+                } else {
+                    close(&format!("{ty:?} n={n} row {t}"), b, r, 1e-4);
+                }
             }
         }
     }
@@ -1029,11 +1035,11 @@ fn gdn_prep_conv_l2_matches_separate() {
         let x = up(&d, &rnd(qkv_ch, 70 + step));
         let (b0, a0) = (rnd(dt, 80 + step), rnd(dt, 90 + step));
         let (ba, aa, bb, ab) = (up(&d, &b0), up(&d, &a0), up(&d, &b0), up(&d, &a0));
-        let ok = d.gdn_prep_conv_l2(&x, &sa, &w, 0, &oa, qkv_ch as u32, kern as u32, hist as u32, n_group as u32,
+        let ok = d.gdn_prep_conv_l2(&x, &sa, &sa, &w, 0, &oa, qkv_ch as u32, kern as u32, hist as u32, n_group as u32,
             hd as u32, 1e-6, &ba, &aa, dt_off, a_off, dt as u32).unwrap();
         assert!(ok);
         d.gdn_beta_gate_prep(&bb, &ab, &w, dt_off, a_off, dt as u32).unwrap();
-        d.depthwise_conv1d_step(&x, &sb, &w, 0, &ob, qkv_ch as u32, kern as u32, 1, hist as u32, true).unwrap();
+        d.depthwise_conv1d_step(&x, &sb, &sb, &w, 0, &ob, qkv_ch as u32, kern as u32, 1, hist as u32, true).unwrap();
         d.gdn_l2_norm(&ob, 0, n_group as u32, hd as u32, 1e-6).unwrap();
         d.gdn_l2_norm(&ob, (n_group * hd) as u32, n_group as u32, hd as u32, 1e-6).unwrap();
         assert_bits(&format!("out step {step}"), &down(&d, &oa, qkv_ch), &down(&d, &ob, qkv_ch));
@@ -1094,4 +1100,103 @@ fn graph_capture_replays_like_direct_launches() {
         queue(&yb);
         assert_bits(&format!("iteration {it}"), &down(&d, &ya, rows), &down(&d, &yb, rows));
     }
+}
+
+/// MTP verification keeps every intermediate recurrent state: a row reads state copy i and writes
+/// copy i+1. That must give exactly the in-place results and leave the copy it read untouched.
+#[test]
+fn recurrent_state_copies_match_in_place() {
+    let Some(d) = dev() else { return };
+    let nc = 3usize;
+    // GDN recurrent step
+    let (nk, nv, hd) = (2usize, 4usize, 64usize);
+    let qkv_len = nk * hd * 2 + nv * hd;
+    let se = nv * hd * hd;
+    let s0 = rnd(se, 101);
+    let inplace = up(&d, &s0);
+    let mut copies0 = s0.clone();
+    copies0.resize(se * nc, 0.0);
+    let copies = up(&d, &copies0);
+    let beta = up(&d, &rnd(nv, 102).iter().map(|v| (v + 1.0) / 2.0).collect::<Vec<_>>());
+    let gate = up(&d, &rnd(nv, 103).iter().map(|v| -0.5 * (v + 1.0)).collect::<Vec<_>>());
+    let (oa, ob) = (d.alloc_f32(nv * hd).unwrap(), d.alloc_f32(nv * hd).unwrap());
+    for step in 0..5usize {
+        let qkv = up(&d, &rnd(qkv_len, 110 + step as u64));
+        let before = down(&d, &copies, se * nc);
+        let (i, o) = (step % nc, (step + 1) % nc);
+        d.gdn_recurrent_step(&qkv, &beta, &gate, &inplace, &inplace, &oa, nk as u32, nv as u32, hd as u32).unwrap();
+        d.gdn_recurrent_step(&qkv, &beta, &gate, &at(&copies, i * se), &at(&copies, o * se), &ob, nk as u32, nv as u32,
+            hd as u32).unwrap();
+        let after = down(&d, &copies, se * nc);
+        assert_bits(&format!("gdn out {step}"), &down(&d, &oa, nv * hd), &down(&d, &ob, nv * hd));
+        assert_bits(&format!("gdn state {step}"), &down(&d, &inplace, se), &after[o * se..(o + 1) * se]);
+        assert_bits(&format!("gdn read copy kept {step}"), &before[i * se..(i + 1) * se], &after[i * se..(i + 1) * se]);
+    }
+    // depthwise conv (PLE style, dilation 3) and the fused GDN prep conv
+    let (channels, kern, dil) = (130usize, 4usize, 3usize);
+    let hist = (kern - 1) * dil;
+    let w = d.upload_u8(&bytes(&rnd(channels * kern, 120))).unwrap();
+    let cs = channels * hist;
+    let inplace = up(&d, &rnd(cs, 121));
+    let mut c0 = down(&d, &inplace, cs);
+    c0.resize(cs * nc, 0.0);
+    let copies = up(&d, &c0);
+    for step in 0..5usize {
+        let x = up(&d, &rnd(channels, 130 + step as u64));
+        let (i, o) = (step % nc, (step + 1) % nc);
+        d.depthwise_conv1d_step(&x, &inplace, &inplace, &w, 0, &oa, channels as u32, kern as u32, dil as u32, hist as u32,
+            true).unwrap();
+        d.depthwise_conv1d_step(&x, &at(&copies, i * cs), &at(&copies, o * cs), &w, 0, &ob, channels as u32, kern as u32,
+            dil as u32, hist as u32, true).unwrap();
+        assert_bits(&format!("conv out {step}"), &down(&d, &oa, channels), &down(&d, &ob, channels));
+        let after = down(&d, &copies, cs * nc);
+        assert_bits(&format!("conv state {step}"), &down(&d, &inplace, cs), &after[o * cs..(o + 1) * cs]);
+    }
+    let (n_group, hd, n_v, kern, dt) = (4usize, 64usize, 8usize, 4usize, 8usize);
+    let qkv_ch = 2 * n_group * hd + n_v * hd;
+    let hist = kern - 1;
+    let mut wbytes = f32_bytes(&rnd(qkv_ch * kern, 140));
+    let dt_off = wbytes.len() as u64;
+    wbytes.extend(f32_bytes(&rnd(dt, 141)));
+    let a_off = wbytes.len() as u64;
+    wbytes.extend(f32_bytes(&rnd(dt, 142)));
+    let w = d.upload_u8(&wbytes).unwrap();
+    let cs = qkv_ch * hist;
+    let inplace = up(&d, &rnd(cs, 143));
+    let mut c0 = down(&d, &inplace, cs);
+    c0.resize(cs * nc, 0.0);
+    let copies = up(&d, &c0);
+    let (oa, ob) = (d.alloc_f32(qkv_ch).unwrap(), d.alloc_f32(qkv_ch).unwrap());
+    for step in 0..5usize {
+        let x = up(&d, &rnd(qkv_ch, 150 + step as u64));
+        let (b0, a0) = (rnd(dt, 160 + step as u64), rnd(dt, 170 + step as u64));
+        let (ba, aa, bb, ab) = (up(&d, &b0), up(&d, &a0), up(&d, &b0), up(&d, &a0));
+        let (i, o) = (step % nc, (step + 1) % nc);
+        assert!(d.gdn_prep_conv_l2(&x, &inplace, &inplace, &w, 0, &oa, qkv_ch as u32, kern as u32, hist as u32,
+            n_group as u32, hd as u32, 1e-6, &ba, &aa, dt_off, a_off, dt as u32).unwrap());
+        assert!(d.gdn_prep_conv_l2(&x, &at(&copies, i * cs), &at(&copies, o * cs), &w, 0, &ob, qkv_ch as u32, kern as u32,
+            hist as u32, n_group as u32, hd as u32, 1e-6, &bb, &ab, dt_off, a_off, dt as u32).unwrap());
+        assert_bits(&format!("prep out {step}"), &down(&d, &oa, qkv_ch), &down(&d, &ob, qkv_ch));
+        let after = down(&d, &copies, cs * nc);
+        assert_bits(&format!("prep state {step}"), &down(&d, &inplace, cs), &after[o * cs..(o + 1) * cs]);
+    }
+}
+
+/// mtp_concat_rows: out[t][s] = [e[t] ; h[t][s]].
+#[test]
+fn mtp_concat_rows_layout() {
+    let Some(d) = dev() else { return };
+    let (embd, hc, rows) = (96usize, 4usize, 3usize);
+    let e = rnd(rows * embd, 180);
+    let h = rnd(rows * hc * embd, 181);
+    let out = d.alloc_f32(rows * hc * 2 * embd).unwrap();
+    d.mtp_concat_rows(&up(&d, &e), &up(&d, &h), &out, embd as u32, hc as u32, rows as u32).unwrap();
+    let mut cpu = Vec::new();
+    for t in 0..rows {
+        for s in 0..hc {
+            cpu.extend_from_slice(&e[t * embd..(t + 1) * embd]);
+            cpu.extend_from_slice(&h[(t * hc + s) * embd..(t * hc + s + 1) * embd]);
+        }
+    }
+    assert_bits("concat", &down(&d, &out, rows * hc * 2 * embd), &cpu);
 }

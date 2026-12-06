@@ -12,6 +12,11 @@
 //!   one decode row per generating sequence plus prompt chunks (up to `STEP_ROWS` rows): weight
 //!   matvecs are batched over the rows, stateful ops (conv, recurrent, KV, attention) run per row.
 //! * Expert slots live in device memory and are uploaded on cache miss (no unified memory).
+//! * **MTP speculative decoding** (`--mtp`, `--draft-max N`): the sidecar GGUF's next-token block
+//!   drafts N tokens per sequence; the next step feeds the last token plus the drafts as rows and
+//!   keeps samples while they match (exact for any temperature). Recurrent / conv states keep
+//!   `1 + N` copies per sequence so a partial accept needs no rollback copy. On 5080 + 3090:
+//!   decode 160 -> ~181 tok/s with N = 1 (~74% of drafts accepted on English and Indonesian prose).
 
 #[cfg(all(feature = "nvme-cuda", feature = "native"))]
 mod imp {
@@ -41,7 +46,7 @@ mod imp {
     use crate::backend::nvme_moe::cuda::{
         at, logits_topk_cand_len, At, CudaMoeDevice, DevAddr, PinnedBuf, PinnedF32, RoutedExperts, LOGITS_TOPK,
     };
-    use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan};
+    use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan, TensorSliceRef};
     use crate::backend::nvme_moe::placement::{self, Assignment, GpuOrder, LayerSplit};
     use crate::backend::nvme_moe::{resolve_candidates, BenchGpuOptions, GPU_RESERVE_MB};
     use crate::backend::parser::NativeOutputParser;
@@ -133,6 +138,7 @@ mod imp {
     }
 
     enum LayerRuntimeState {
+        /// `n_copies` copies of each state back to back (see `SeqState::cur`).
         Gdn {
             conv_state: CudaSlice<f32>,
             ssm_state: CudaSlice<f32>,
@@ -489,9 +495,46 @@ mod imp {
         routed: Option<RoutedExperts>,
     }
 
+    /// The MTP (multi-token prediction) block of the sidecar GGUF, on one GPU: from the trunk's
+    /// last residual `h` at position p and the token at p+1 it predicts the token at p+2. Runs as
+    /// global layer `n_layer` (QSA attention + MoE) between an input projection and its own
+    /// hyper-connection head, then the trunk's output matrix.
+    struct MtpModel {
+        /// Index into `Qwen4EngineInner::gpus`.
+        gpu: usize,
+        /// The block; its buffer also holds `eh_proj`, `enorm`, `hnorm` and the head mixer.
+        layer: Qwen4LayerResident,
+        eh_proj: TensorRef,
+        enorm: TensorRef,
+        hnorm: TensorRef,
+        hc_head: HcRefs,
+        /// Routed experts `[gate | up | down]`, addressed from the GPU's routing table.
+        _experts: CudaSlice<u8>,
+        /// Token embedding / output matrix on this GPU when the trunk's live on another one.
+        tok_embd: Option<CudaSlice<u8>>,
+        output: Option<CudaSlice<u8>>,
+        /// Most draft tokens per sequence and verify step.
+        n_draft: usize,
+        /// Trunk residual rows of each group's last step (`BUF_ROWS × hc_dim`, group regions).
+        h_in: CudaSlice<f32>,
+        /// Block outputs of the rows that drafted, kept for the next draft pass (`STEP_ROWS × hc_dim`).
+        h_keep: CudaSlice<f32>,
+        /// Pass scratch: gathered and normed `h`, normed embeddings, `[e ; h_s]` rows.
+        h_c: CudaSlice<f32>,
+        h_n: CudaSlice<f32>,
+        e_n: CudaSlice<f32>,
+        cat: CudaSlice<f32>,
+        zero_h: CudaSlice<f32>,
+    }
+
     struct Qwen4EngineInner {
         /// Sequences decoded concurrently (one KV/recurrent state set each).
         n_slots: usize,
+        /// Copies of each recurrent / conv state per sequence (1 + MTP draft tokens).
+        n_copies: usize,
+        /// Logits rows per group step (`n_slots`; with MTP, `n_slots × n_copies` up to `STEP_ROWS`).
+        logit_rows: usize,
+        mtp: Option<MtpModel>,
         _llama_backend: LlamaBackend,
         vocab_model: LlamaModel,
         model_id: String,
@@ -554,6 +597,21 @@ mod imp {
         }
     }
 
+    /// Q8_0 blocks (f16 scale + 32 × i8) -> F16 values, little endian.
+    fn q8_0_to_f16_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+        if raw.len() % 34 != 0 {
+            bail!("data Q8_0 {} byte bukan kelipatan 34", raw.len());
+        }
+        let mut out = Vec::with_capacity(raw.len() / 34 * 64);
+        for blk in raw.chunks_exact(34) {
+            let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+            for &q in &blk[2..] {
+                out.extend_from_slice(&f16::from_f32(d * (q as i8) as f32).to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+
     fn is_f32_vector_tensor(name: &str) -> bool {
         name.ends_with("_norm.weight")
             || name.ends_with("norm_key.weight")
@@ -573,6 +631,8 @@ mod imp {
         is_first: bool,
         is_last: bool,
         n_slots: usize,
+        n_copies: usize,
+        logit_rows: usize,
     ) -> usize {
         let mut total = SCRATCH_SLACK_BYTES;
         let mut qsa_layers = 0usize;
@@ -603,10 +663,11 @@ mod imp {
         let idx_per_layer = hp.indexer.map_or(0, |ip| (ip.kpool + ip.max_blocks(hp.max_ctx)) * ip.head_dim * 2);
         total += hp.indexer.map_or(0, |ip| ip.max_blocks(hp.max_ctx) * 4);
         // One KV / recurrent / PLE-conv / indexer state set per concurrent sequence.
-        total += n_slots * (qsa_layers * (kv_per_layer + idx_per_layer) + gdn_layers * (gdn_per_layer + ple_per_layer));
+        total += n_slots
+            * (qsa_layers * (kv_per_layer + idx_per_layer) + gdn_layers * n_copies * (gdn_per_layer + ple_per_layer));
         // Step buffers (all GPUs) and GPU-routing scratch for STEP_ROWS tokens.
         let d = RowDims::new(hp);
-        total += BUF_ROWS * d.bytes_per_row(plan.block_count) + N_GROUPS * n_slots * d.bytes_per_logits_row();
+        total += BUF_ROWS * d.bytes_per_row(plan.block_count + 1) + N_GROUPS * logit_rows * d.bytes_per_logits_row();
         total += STEP_ROWS * plan.expert_used_count * (4 * plan.expert_ffn_length + hp.n_embd as usize + 2) * 4;
         let size_of = |n: &str| plan.tensors.get(n).map(|t| t.byte_len as usize).unwrap_or(0);
         if is_first {
@@ -617,6 +678,66 @@ mod imp {
             total += size_of(out) + size_of("output_hc_norm.weight") + size_of("output_hc_down.weight") + size_of("output_hc_up.weight");
         }
         total
+    }
+
+    /// VRAM of the MTP block on its GPU: the sidecar's tensors minus its own embedding / head (the
+    /// trunk's are used; copied here when they live on another GPU), dense matrices widened to
+    /// F16, its KV + indexer cache per sequence, and the pass buffers.
+    fn estimate_mtp_bytes(
+        plan: &MoeModelPlan,
+        hp: &Qwen4Hparams,
+        ix: &GgufIndex,
+        is_first: bool,
+        is_last: bool,
+        n_slots: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for t in &ix.tensors {
+            if t.name == "token_embd.weight" || t.name == "output.weight" {
+                continue;
+            }
+            let widen = if t.ggml_type == GgmlType::Q8_0 && t.dims.len() == 2 { 2 } else { 1 };
+            total += t.byte_len as usize * widen + RESIDENT_ALIGN;
+        }
+        let kv = 2 * (hp.n_head_kv as usize) * (hp.max_ctx as usize) * (hp.head_dim as usize) * 2;
+        let idx = hp.indexer.map_or(0, |ip| (ip.kpool + ip.max_blocks(hp.max_ctx)) * ip.head_dim * 2);
+        total += n_slots * (kv + idx);
+        let size_of = |n: &str| plan.tensors.get(n).map(|t| t.byte_len as usize).unwrap_or(0);
+        if !is_first {
+            total += size_of("token_embd.weight");
+        }
+        if !is_last {
+            let out = if plan.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
+            total += size_of(out);
+        }
+        let d = RowDims::new(hp);
+        total + (BUF_ROWS + 6 * STEP_ROWS) * d.hc_dim * 4
+    }
+
+    /// The MTP sidecar GGUF: `--draft-model` when given, else a `*mtp*.gguf` in the model's
+    /// directory or its `MTP/` subdirectory.
+    fn find_mtp_sidecar(cfg: &BackendConfig, model: &Path) -> Option<std::path::PathBuf> {
+        let explicit = cfg.draft_model_path.trim();
+        if !explicit.is_empty() {
+            let p = std::path::PathBuf::from(explicit);
+            return p.exists().then_some(p);
+        }
+        let dir = if model.is_dir() { model.to_path_buf() } else { model.parent()?.to_path_buf() };
+        for d in [dir.join("MTP"), dir.join("mtp"), dir] {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            let mut found: Vec<std::path::PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    p.is_file() && name.ends_with(".gguf") && name.contains("mtp")
+                })
+                .collect();
+            found.sort();
+            if let Some(p) = found.into_iter().next() {
+                return Some(p);
+            }
+        }
+        None
     }
 
     fn merge_cache_stats(all: &[ExpertCacheStats]) -> ExpertCacheStats {
@@ -833,6 +954,31 @@ mod imp {
                 indexer,
             };
 
+            // MTP sidecar (`--mtp`): its block drafts tokens that one batched step then verifies.
+            let mtp_idx = if cfg.enable_mtp {
+                match find_mtp_sidecar(cfg, path) {
+                    Some(p) => match GgufIndex::open(&p) {
+                        Ok(ix) => Some(ix),
+                        Err(e) => {
+                            warn!(path = %p.display(), "MTP sidecar tidak bisa dibaca, MTP nonaktif: {e:#}");
+                            None
+                        }
+                    },
+                    None => {
+                        warn!("--mtp: file MTP sidecar tidak ditemukan (MTP/*mtp*.gguf di samping model, atau --draft-model)");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let n_draft = if mtp_idx.is_some() { (cfg.draft_max as usize).clamp(1, 7) } else { 0 };
+            let n_copies = 1 + n_draft;
+            // Logits rows of a group step: every decoding sequence's rows plus prompt-final rows.
+            let logit_rows = if mtp_idx.is_some() { (n_slots * n_copies).min(STEP_ROWS) } else { n_slots };
+            let mtp_on_last = std::env::var("CMOD_QWEN4_MTP_GPU").is_ok_and(|v| v == "last");
+            let n_layer_bufs = n_layer + usize::from(mtp_idx.is_some());
+
             // --- GPU placement (pipeline layer split over the selected GPUs) ---
             let gpu_opts = BenchGpuOptions {
                 gpus: Some(cfg.gpus.clone()),
@@ -857,7 +1003,14 @@ mod imp {
             let free_mb: HashMap<usize, usize> =
                 cands.iter().map(|c| (c.ordinal, c.free_bytes / (1024 * 1024))).collect();
             for (i, a) in assignments.iter_mut().enumerate() {
-                let resident = estimate_gpu_resident_bytes(&plan, &hparams, a, i == 0, i + 1 == n_gpu, n_slots);
+                let (is_first, is_last) = (i == 0, i + 1 == n_gpu);
+                let mtp_here = if mtp_on_last { is_last } else { is_first };
+                let mtp_bytes = match (&mtp_idx, mtp_here) {
+                    (Some(ix), true) => estimate_mtp_bytes(&plan, &hparams, ix, is_first, is_last, n_slots),
+                    _ => 0,
+                };
+                let resident = estimate_gpu_resident_bytes(&plan, &hparams, a, is_first, is_last, n_slots, n_copies, logit_rows)
+                    + mtp_bytes;
                 let resident_mb = resident.div_ceil(1 << 20);
                 let free = *free_mb.get(&a.ordinal).unwrap_or(&0);
                 let room = free.saturating_sub(GPU_RESERVE_MB + resident_mb);
@@ -910,7 +1063,7 @@ mod imp {
             for a in &assignments {
                 let cache = NvmeExpertCache::new(plan.clone(), a.cache_mb, true, 8)?;
                 let dev = CudaMoeDevice::from_cache(a.ordinal, &cache, n_embd as usize, max_ff)?;
-                let bufs = StepBufs::new(&dev, &hparams, n_layer, N_GROUPS * n_slots)?;
+                let bufs = StepBufs::new(&dev, &hparams, n_layer_bufs, N_GROUPS * logit_rows)?;
                 let last = if a.end_layer == usize::MAX { "end".to_string() } else { (a.end_layer - 1).to_string() };
                 info!(
                     gpu = a.ordinal,
@@ -947,24 +1100,30 @@ mod imp {
                 .map(|p| File::open(p).with_context(|| format!("gagal buka shard {}", p.display())))
                 .collect::<Result<Vec<_>>>()?;
 
-            let read_raw = |info: &GgufTensorInfo| -> Result<Vec<u8>> {
+            let read_raw_in = |files: &[File], info: &GgufTensorInfo| -> Result<Vec<u8>> {
                 let mut raw = vec![0u8; info.byte_len as usize];
-                shard_files[info.shard_idx as usize]
+                files[info.shard_idx as usize]
                     .read_exact_at(&mut raw, info.abs_offset)
                     .with_context(|| format!("gagal baca resident tensor {}", info.name))?;
                 Ok(raw)
             };
+            let read_raw = |info: &GgufTensorInfo| read_raw_in(&shard_files, info);
 
             let tok_embd_buf = gpus[first_gpu].dev.upload_u8(&read_raw(tok_embd_info)?)?;
             let output_buf = gpus[last_gpu].dev.upload_u8(&read_raw(output_info)?)?;
 
-            let pack_tensors = |gpu: usize, infos: &[&GgufTensorInfo]| -> Result<(CudaSlice<u8>, Vec<TensorRef>)> {
+            // Packs tensors into one upload; returns their refs and packed byte sizes. With `q8_to_f16`,
+            // Q8_0 matrices are widened to F16 (batched multi-row kernels exist for F16, not Q8_0).
+            let pack_tensors = |gpu: usize, files: &[File], infos: &[&GgufTensorInfo], q8_to_f16: bool|
+             -> Result<(CudaSlice<u8>, Vec<TensorRef>, Vec<usize>)> {
                 let mut payloads: Vec<(Vec<u8>, GgmlType, u32, u32)> = Vec::with_capacity(infos.len());
                 let mut total = 0usize;
                 let mut offsets = Vec::with_capacity(infos.len());
                 for &info in infos {
                     let (bytes, eff_type) = if is_f32_vector_tensor(&info.name) {
-                        (read_tensor_as_f32_bytes(&shard_files, info)?, GgmlType::F32)
+                        (read_tensor_as_f32_bytes(files, info)?, GgmlType::F32)
+                    } else if q8_to_f16 && info.ggml_type == GgmlType::Q8_0 && info.dims.len() == 2 {
+                        (q8_0_to_f16_bytes(&read_raw_in(files, info)?)?, GgmlType::F16)
                     } else {
                         if !CudaMoeDevice::supports_matvec(info.ggml_type) {
                             bail!(
@@ -973,7 +1132,7 @@ mod imp {
                                 info.ggml_type
                             );
                         }
-                        (read_raw(info)?, info.ggml_type)
+                        (read_raw_in(files, info)?, info.ggml_type)
                     };
                     offsets.push(total);
                     total = align_up(total + bytes.len(), RESIDENT_ALIGN);
@@ -983,11 +1142,13 @@ mod imp {
                 }
                 let mut packed = vec![0u8; total];
                 let mut refs = Vec::with_capacity(infos.len());
+                let mut lens = Vec::with_capacity(infos.len());
                 for ((bytes, eff_type, rows, cols), off) in payloads.into_iter().zip(offsets) {
                     packed[off..off + bytes.len()].copy_from_slice(&bytes);
                     refs.push(TensorRef { offset: off as u64, rows, cols, ggml_type: eff_type });
+                    lens.push(bytes.len());
                 }
-                Ok((gpus[gpu].dev.upload_u8(&packed)?, refs))
+                Ok((gpus[gpu].dev.upload_u8(&packed)?, refs, lens))
             };
 
             let req_global = |name: &str| -> Result<&GgufTensorInfo> {
@@ -995,13 +1156,15 @@ mod imp {
                     .get(name)
                     .ok_or_else(|| anyhow!("Tensor global tidak ditemukan: {name}"))
             };
-            let (hc_head_buf, hc_head_refs) = pack_tensors(
+            let (hc_head_buf, hc_head_refs, _) = pack_tensors(
                 last_gpu,
+                &shard_files,
                 &[
                     req_global("output_hc_norm.weight")?,
                     req_global("output_hc_down.weight")?,
                     req_global("output_hc_up.weight")?,
                 ],
+                false,
             )?;
             let hc_head = HcRefs {
                 norm: hc_head_refs[0],
@@ -1012,22 +1175,24 @@ mod imp {
 
             let ple_table_info = plan.tensors.get("per_layer_token_embd.weight").cloned();
 
-            let mut layers = Vec::with_capacity(n_layer);
-            for l in 0..n_layer {
-                let gpu = gpu_of_layer(l);
+            // One block `blk.{l}` of `tensors` (read from `files`) onto `gpu`. `extra` = more tensor
+            // suffixes of the block to pack into the same buffer; their refs are returned too.
+            let load_layer = |l: usize,
+                              gpu: usize,
+                              tensors: &HashMap<String, GgufTensorInfo>,
+                              files: &[File],
+                              extra: &[&str],
+                              q8_to_f16: bool|
+             -> Result<(Qwen4LayerResident, Vec<TensorRef>)> {
                 let req_t = |suffix: &str| -> Result<&GgufTensorInfo> {
                     let name = format!("blk.{l}.{suffix}");
-                    plan.tensors
-                        .get(&name)
-                        .ok_or_else(|| anyhow!("Tensor layer tidak ditemukan: {name}"))
+                    tensors.get(&name).ok_or_else(|| anyhow!("Tensor layer tidak ditemukan: {name}"))
                 };
-                let opt_t = |suffix: &str| -> Option<&GgufTensorInfo> {
-                    plan.tensors.get(&format!("blk.{l}.{suffix}"))
-                };
+                let opt_t = |suffix: &str| -> Option<&GgufTensorInfo> { tensors.get(&format!("blk.{l}.{suffix}")) };
 
                 // Merged `[a | b]` weight if the converter wrote one, else the two separate tensors.
                 let mut pk = LayerPack::default();
-                let pick = |merged: &str, a: &str, b: &str| pick_pair(|n| plan.tensors.get(n), l, merged, a, b);
+                let pick = |merged: &str, a: &str, b: &str| pick_pair(|n| tensors.get(n), l, merged, a, b);
                 pk.one(req_t("hc_attn_norm.weight")?);
                 pk.pair(pick("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight")?, hc_lr, hc)?;
                 pk.one(req_t("hc_attn_up.weight")?);
@@ -1084,7 +1249,11 @@ mod imp {
                     pk.one(req_t("ffn_down_shexp.weight")?);
                 }
 
-                let (buf, packed_refs) = pack_tensors(gpu, &pk.list)?;
+                let extra_start = pk.len();
+                for e in extra {
+                    pk.one(req_t(e)?);
+                }
+                let (buf, packed_refs, packed_lens) = pack_tensors(gpu, files, &pk.list, q8_to_f16)?;
                 let refs = pk
                     .want
                     .iter()
@@ -1092,7 +1261,14 @@ mod imp {
                         let t = packed_refs[i];
                         Ok(match sub {
                             None => t,
-                            Some((first, n)) => TensorRef { offset: t.offset + pk.row_offset(i, first)?, rows: n, ..t },
+                            Some((first, n)) => {
+                                // rows of the packed copy (its type may differ from the file's)
+                                let rows = crate::backend::nvme_moe::qwen4exp_common::tensor_rows(pk.list[i]) as usize;
+                                if rows == 0 || packed_lens[i] % rows != 0 {
+                                    bail!("Tensor {}: ukuran tidak habis dibagi {rows} baris", pk.list[i].name);
+                                }
+                                TensorRef { offset: t.offset + (packed_lens[i] / rows * first as usize) as u64, rows: n, ..t }
+                            }
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1161,31 +1337,163 @@ mod imp {
                     (None, None, None, None)
                 };
 
-                layers.push(Qwen4LayerResident {
-                    layer_idx: l,
-                    gpu,
-                    buf,
-                    hc_attn,
-                    hc_ffn,
-                    ple,
-                    attn,
-                    router_weight,
-                    shexp_gate_inp,
-                    shexp_gate,
-                    shexp_up,
-                    shexp_down,
-                });
+                Ok((
+                    Qwen4LayerResident {
+                        layer_idx: l,
+                        gpu,
+                        buf,
+                        hc_attn,
+                        hc_ffn,
+                        ple,
+                        attn,
+                        router_weight,
+                        shexp_gate_inp,
+                        shexp_gate,
+                        shexp_up,
+                        shexp_down,
+                    },
+                    refs[extra_start..].to_vec(),
+                ))
+            };
+            let mut layers = Vec::with_capacity(n_layer);
+            for l in 0..n_layer {
+                layers.push(load_layer(l, gpu_of_layer(l), &plan.tensors, &shard_files, &[], false)?.0);
+            }
+
+            // MTP block onto its GPU (the first one by default: it holds the token embedding and
+            // usually has VRAM to spare; `CMOD_QWEN4_MTP_GPU=last` puts it next to the head).
+            let mtp_gpu = if mtp_on_last { last_gpu } else { first_gpu };
+            let mut mtp_raw: Vec<(usize, usize, u64, SlotTensorOffsets)> = Vec::new();
+            let mut mtp: Option<MtpModel> = None;
+            if let Some(midx) = mtp_idx.as_ref() {
+                let t_mtp = Instant::now();
+                let res = (|| -> Result<(MtpModel, Vec<(usize, usize, u64, SlotTensorOffsets)>)> {
+                    let files: Vec<File> = midx
+                        .shard_paths
+                        .iter()
+                        .map(|p| File::open(p).with_context(|| format!("gagal buka {}", p.display())))
+                        .collect::<Result<Vec<_>>>()?;
+                    let mt: HashMap<String, GgufTensorInfo> =
+                        midx.tensors.iter().map(|t| (t.name.clone(), t.clone())).collect();
+                    let ml = n_layer;
+                    let extra = [
+                        "nextn.eh_proj.weight",
+                        "nextn.enorm.weight",
+                        "nextn.hnorm.weight",
+                        "nextn.hc_head_norm.weight",
+                        "nextn.hc_head_down.weight",
+                        "nextn.hc_head_up.weight",
+                    ];
+                    let (layer, ex) = load_layer(ml, mtp_gpu, &mt, &files, &extra, true)?;
+                    if !matches!(layer.attn, LayerAttnKind::Qsa { .. }) || layer.ple.is_some() {
+                        bail!("blok MTP blk.{ml} bukan layer attention tanpa PLE");
+                    }
+                    let (eh, hd) = (ex[0], hparams.n_embd);
+                    if eh.cols != 2 * hd || eh.rows != hd || ex[1].cols != hd || ex[2].cols != hd * hparams.hc {
+                        bail!("bentuk tensor nextn MTP tidak cocok dengan model");
+                    }
+                    // Routed experts: the three stacked tensors back to back, so every expert sits at
+                    // one fixed layout from its own base address.
+                    let get = |n: &str| {
+                        mt.get(&format!("blk.{ml}.{n}")).ok_or_else(|| anyhow!("tensor MTP blk.{ml}.{n} tidak ada"))
+                    };
+                    let parts = [get("ffn_gate_exps.weight")?, get("ffn_up_exps.weight")?, get("ffn_down_exps.weight")?];
+                    let ne = plan.expert_count;
+                    let per = parts[0].byte_len as usize / ne;
+                    for t in parts {
+                        if t.byte_len as usize != per * ne
+                            || t.dims.len() != 3
+                            || t.dims[2] != ne as u64
+                            || !CudaMoeDevice::supports_matvec(t.ggml_type)
+                        {
+                            bail!("tensor expert MTP {} tidak didukung ({:?} {:?})", t.name, t.dims, t.ggml_type);
+                        }
+                    }
+                    let region = align_up(per * ne, RESIDENT_ALIGN);
+                    let mut packed = vec![0u8; 3 * region];
+                    for (i, t) in parts.iter().enumerate() {
+                        files[t.shard_idx as usize]
+                            .read_exact_at(&mut packed[i * region..i * region + per * ne], t.abs_offset)
+                            .with_context(|| format!("gagal baca {}", t.name))?;
+                    }
+                    let m = &gpus[mtp_gpu].dev;
+                    let experts = m.upload_u8(&packed)?;
+                    drop(packed);
+                    let sref = |t: &GgufTensorInfo| TensorSliceRef {
+                        shard_idx: 0,
+                        abs_offset: 0,
+                        byte_len: per as u64,
+                        cols: t.dims[0] as u32,
+                        rows: t.dims[1] as u32,
+                        ggml_type: t.ggml_type,
+                    };
+                    let off = SlotTensorOffsets::SplitGateUp {
+                        gate_offset: 0,
+                        gate: sref(parts[0]),
+                        up_offset: region,
+                        up: sref(parts[1]),
+                        down_offset: 2 * region,
+                        down: sref(parts[2]),
+                    };
+                    let base = experts.addr();
+                    let raw = (0..ne).map(|e| (ml, e, base + (e * per) as u64, off)).collect();
+                    let d = RowDims::new(&hparams);
+                    let tok_embd = if mtp_gpu == first_gpu { None } else { Some(m.upload_u8(&read_raw(tok_embd_info)?)?) };
+                    let output = if mtp_gpu == last_gpu { None } else { Some(m.upload_u8(&read_raw(output_info)?)?) };
+                    Ok((
+                        MtpModel {
+                            gpu: mtp_gpu,
+                            layer,
+                            eh_proj: ex[0],
+                            enorm: ex[1],
+                            hnorm: ex[2],
+                            hc_head: HcRefs { norm: ex[3], down: ex[4], up: ex[5], inject: None },
+                            _experts: experts,
+                            tok_embd,
+                            output,
+                            n_draft,
+                            h_in: m.alloc_f32(BUF_ROWS * d.hc_dim)?,
+                            h_keep: m.alloc_f32(STEP_ROWS * d.hc_dim)?,
+                            h_c: m.alloc_f32(STEP_ROWS * d.hc_dim)?,
+                            h_n: m.alloc_f32(STEP_ROWS * d.hc_dim)?,
+                            e_n: m.alloc_f32(STEP_ROWS * d.embd)?,
+                            cat: m.alloc_f32(STEP_ROWS * 2 * d.hc_dim)?,
+                            zero_h: m.alloc_f32(d.hc_dim)?,
+                        },
+                        raw,
+                    ))
+                })();
+                match res {
+                    Ok((mm, raw)) => {
+                        info!(
+                            gpu = gpus[mtp_gpu].ordinal,
+                            draft = n_draft,
+                            load_ms = t_mtp.elapsed().as_millis(),
+                            "Blok MTP dimuat (speculative decoding)"
+                        );
+                        mtp = Some(mm);
+                        mtp_raw = raw;
+                    }
+                    Err(e) => warn!("Blok MTP gagal dimuat, MTP nonaktif: {e:#}"),
+                }
             }
 
             enable_gpu_routing(
                 &mut gpus,
                 &layers,
-                n_layer,
+                n_layer_bufs,
                 plan.expert_count,
                 plan.expert_used_count,
                 NvmeExpertCache::slot_bytes_for(&plan),
                 STEP_ROWS,
+                (mtp_gpu, &mtp_raw),
             );
+            // The MTP block needs GPU routing on its GPU (its experts are not in the slot pool).
+            if mtp.as_ref().is_some_and(|mm| !gpus[mm.gpu].routed.as_ref().is_some_and(|r| r.has_layer(n_layer))) {
+                warn!("MTP nonaktif: routing expert di GPU-nya tidak aktif (naikkan --vram-cache-mb)");
+                mtp = None;
+            }
+            let (n_copies, logit_rows) = if mtp.is_some() { (n_copies, logit_rows) } else { (1, n_slots) };
 
             let mut ple_gpus: Vec<usize> = layers.iter().filter(|l| l.ple.is_some()).map(|l| l.gpu).collect();
             ple_gpus.sort_unstable();
@@ -1198,6 +1506,9 @@ mod imp {
             };
             let inner = Arc::new(Qwen4EngineInner {
                 n_slots,
+                n_copies,
+                logit_rows,
+                mtp,
                 _llama_backend: llama_backend,
                 vocab_model,
                 model_id,
@@ -1246,12 +1557,37 @@ mod imp {
 
     /// State of one sequence slot: per-layer recurrent/KV state and PLE conv state on the GPU
     /// owning the layer, plus the lightning-indexer cache of each QSA layer (same GPU).
+    /// Per-layer vectors are indexed by global layer; with MTP, index `n_layer` is the MTP block.
     struct SeqState {
         layers: Vec<LayerRuntimeState>,
-        /// `None` for layers without PLE.
+        /// `None` for layers without PLE (`n_copies` conv-state copies otherwise).
         ple: Vec<Option<CudaSlice<f32>>>,
         /// `None` for layers without an indexer.
         indexer: Vec<Option<GpuIndexer>>,
+        /// Which of the `n_copies` recurrent / conv state copies holds the live state. A step's
+        /// i-th row of this sequence reads copy `cur + i` and writes copy `cur + i + 1` (mod
+        /// `n_copies`), so after a verify step the state after any accepted prefix of its rows
+        /// is still there: the host then moves `cur` past the accepted rows (no copy, no rerun).
+        cur: usize,
+    }
+
+    /// Floats of one copy of each per-sequence recurrent state.
+    struct StateElems {
+        conv: usize,
+        ssm: usize,
+        ple: usize,
+    }
+
+    impl StateElems {
+        fn new(hp: &Qwen4Hparams) -> Self {
+            let conv_channels = (hp.ssm_d_state * hp.ssm_n_group * 2 + hp.ssm_d_inner) as usize;
+            let hist = (hp.ple_conv_kernel.saturating_sub(1) as usize) * hp.ple_ngram_size;
+            Self {
+                conv: conv_channels * hp.ssm_d_conv.saturating_sub(1) as usize,
+                ssm: (hp.ssm_dt_rank as usize) * (hp.ssm_d_state as usize) * (hp.ssm_d_state as usize),
+                ple: (hp.n_embd * hp.hc) as usize * hist.max(1),
+            }
+        }
     }
 
     /// One sequence's indexer cache of one layer: the last `kpool` raw keys and one pooled key
@@ -1263,25 +1599,23 @@ mod imp {
 
     fn alloc_seq_state(inner: &Qwen4EngineInner) -> Result<SeqState> {
         let hp = &inner.hparams;
-        let conv_channels = hp.ssm_d_state * hp.ssm_n_group * 2 + hp.ssm_d_inner;
-        let conv_hist = hp.ssm_d_conv.saturating_sub(1);
-        let ssm_elems = (hp.ssm_dt_rank as usize) * (hp.ssm_d_state as usize) * (hp.ssm_d_state as usize);
+        let se = StateElems::new(hp);
+        let nc = inner.n_copies;
+        let all: Vec<&Qwen4LayerResident> = inner.layers.iter().chain(inner.mtp.as_ref().map(|m| &m.layer)).collect();
 
-        let mut layers = Vec::with_capacity(inner.layers.len());
-        let mut ple = Vec::with_capacity(inner.layers.len());
-        for l in &inner.layers {
+        let mut layers = Vec::with_capacity(all.len());
+        let mut ple = Vec::with_capacity(all.len());
+        for l in all.iter().copied() {
             let m = &inner.gpus[l.gpu].dev;
             if l.ple.is_some() {
-                let hist = (hp.ple_conv_kernel.saturating_sub(1) as usize) * hp.ple_ngram_size;
-                let hc_dim = (hp.n_embd * hp.hc) as usize;
-                ple.push(Some(m.alloc_f32(hc_dim * hist.max(1))?));
+                ple.push(Some(m.alloc_f32(se.ple * nc)?));
             } else {
                 ple.push(None);
             }
             match l.attn {
                 LayerAttnKind::Gdn { .. } => layers.push(LayerRuntimeState::Gdn {
-                    conv_state: m.alloc_f32((conv_channels * conv_hist) as usize)?,
-                    ssm_state: m.alloc_f32(ssm_elems)?,
+                    conv_state: m.alloc_f32(se.conv * nc)?,
+                    ssm_state: m.alloc_f32(se.ssm * nc)?,
                 }),
                 LayerAttnKind::Qsa { .. } => {
                     let elems = (hp.n_head_kv as usize) * (hp.max_ctx as usize) * (hp.head_dim as usize);
@@ -1293,8 +1627,8 @@ mod imp {
                 }
             }
         }
-        let mut indexer = Vec::with_capacity(inner.layers.len());
-        for l in &inner.layers {
+        let mut indexer = Vec::with_capacity(all.len());
+        for l in all.iter().copied() {
             let has = matches!(l.attn, LayerAttnKind::Qsa { indexer: Some(_), .. });
             indexer.push(match (has, hp.indexer.as_ref()) {
                 (true, Some(ip)) => {
@@ -1307,7 +1641,7 @@ mod imp {
                 _ => None,
             });
         }
-        Ok(SeqState { layers, ple, indexer })
+        Ok(SeqState { layers, ple, indexer, cur: 0 })
     }
 
     /// Clears a slot for a new sequence (recurrent + PLE conv state, indexer cache).
@@ -1328,6 +1662,7 @@ mod imp {
         for g in &inner.gpus {
             g.dev.synchronize()?;
         }
+        st.cur = 0;
         Ok(())
     }
 
@@ -1468,6 +1803,8 @@ mod imp {
     /// Preloads every expert of each GPU's layers into its slot pool when the pool can hold
     /// them all, and turns on GPU-side routing for that GPU (a step then needs no host round
     /// trip per layer). A GPU whose pool is too small keeps host routing with NVMe streaming.
+    /// `extra` = (GPU index, experts outside the slot pool for that GPU's table: the MTP block's).
+    #[allow(clippy::too_many_arguments)]
     fn enable_gpu_routing(
         gpus: &mut [GpuCtx],
         layers: &[Qwen4LayerResident],
@@ -1476,6 +1813,7 @@ mod imp {
         k: usize,
         slot_bytes: usize,
         max_rows: usize,
+        extra: (usize, &[(usize, usize, u64, SlotTensorOffsets)]),
     ) {
         for (gi, g) in gpus.iter_mut().enumerate() {
             let own: Vec<usize> = layers.iter().filter(|l| l.gpu == gi).map(|l| l.layer_idx).collect();
@@ -1510,7 +1848,8 @@ mod imp {
                         }
                     }
                 }
-                g.dev.build_routed(n_layer, n_expert, k, max_rows, &entries)
+                let raw = if extra.0 == gi { extra.1 } else { &[] };
+                g.dev.build_routed_with(n_layer, n_expert, k, max_rows, &entries, raw)
             };
             match preload() {
                 Ok(r) => {
@@ -1595,12 +1934,12 @@ mod imp {
             let m = &inner.gpus[inner.first_gpu].dev;
             Ok(Self {
                 r_base: g * STEP_ROWS,
-                lt_base: g * inner.n_slots,
+                lt_base: g * inner.logit_rows,
                 rows: Vec::with_capacity(STEP_ROWS),
                 ple_win: vec![0; STEP_ROWS * hp.ple_ngram_size.max(1)],
                 ple_pin: m.alloc_pinned::<f32>(STEP_ROWS * d.embd)?,
-                top_v: m.alloc_pinned::<f32>(inner.n_slots * LOGITS_TOPK)?,
-                top_i: m.alloc_pinned::<u32>(inner.n_slots * LOGITS_TOPK)?,
+                top_v: m.alloc_pinned::<f32>(inner.logit_rows * LOGITS_TOPK)?,
+                top_i: m.alloc_pinned::<u32>(inner.logit_rows * LOGITS_TOPK)?,
                 n_logits: 0,
                 done: None,
             })
@@ -1670,14 +2009,23 @@ mod imp {
 
     /// Queues one layer for every row of the step: PLE, attention (per-row stateful ops in row
     /// order, batched weight matvecs), routed + shared experts, hyper-connection combines.
+    /// `ri[t]` = index of row t among its sequence's rows of the whole step (picks the state copies).
+    #[allow(clippy::too_many_arguments)]
     fn encode_layer_rows(
         inner: &Qwen4EngineInner,
         layer: &Qwen4LayerResident,
         rows: &[RowIn],
+        ri: &[usize],
         r0: usize,
         slots: &mut [SeqState],
         host: &mut StepHost,
     ) -> Result<()> {
+        let nc = inner.n_copies;
+        let se = StateElems::new(&inner.hparams);
+        // (read, write) addresses of row t's state copy in a buffer of `nc` copies of `elems` floats
+        let st_io = |buf: &CudaSlice<f32>, elems: usize, t: usize, cur: usize| -> (At, At) {
+            (at(buf, (cur + ri[t]) % nc * elems), at(buf, (cur + ri[t] + 1) % nc * elems))
+        };
         let g = &inner.gpus[layer.gpu];
         let view = g.bufs.view(r0);
         let (m, b, hp) = (&g.dev, &view, &inner.hparams);
@@ -1699,9 +2047,11 @@ mod imp {
             let hist = hp.ple_conv_kernel.saturating_sub(1) * (hp.ple_ngram_size as u32);
             for (t, r) in rows.iter().enumerate() {
                 let state = slots[r.slot].ple[l].as_ref().ok_or_else(|| anyhow!("layer {l}: state PLE hilang"))?;
+                let (s_in, s_out) = st_io(state, se.ple, t, slots[r.slot].cur);
                 m.depthwise_conv1d_step(
                     &row(&b.ple_normed, t, d.hc_dim),
-                    state,
+                    &s_in,
+                    &s_out,
                     w,
                     ple.conv1d.offset,
                     &row(&b.ple_conv_out, t, d.hc_dim),
@@ -1728,18 +2078,22 @@ mod imp {
                     let LayerRuntimeState::Gdn { conv_state, ssm_state } = &slots[r.slot].layers[l] else {
                         bail!("Mismatch runtime state untuk layer {l}");
                     };
+                    let cur = slots[r.slot].cur;
+                    let (conv_in, conv_out) = st_io(conv_state, se.conv, t, cur);
+                    let (ssm_in, ssm_out) = st_io(ssm_state, se.ssm, t, cur);
                     let (beta, alpha) = (row(&b.gdn_beta, t, d.dt_rank), row(&b.gdn_alpha, t, d.dt_rank));
                     let conv = row(&b.gdn_qkv_conv, t, d.qkv_ch);
                     let hist = hp.ssm_d_conv.saturating_sub(1);
                     // beta/alpha prep, the conv step and the Q/K L2 norms in one launch if possible
-                    let fused = m.gdn_prep_conv_l2(&row(&b.gdn_qkv, t, d.qkv_ch), conv_state, w, ssm_conv1d.offset,
+                    let fused = m.gdn_prep_conv_l2(&row(&b.gdn_qkv, t, d.qkv_ch), &conv_in, &conv_out, w, ssm_conv1d.offset,
                         &conv, d.qkv_ch as u32, hp.ssm_d_conv, hist, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps,
                         &beta, &alpha, ssm_dt.offset, ssm_a.offset, hp.ssm_dt_rank)?;
                     if !fused {
                         m.gdn_beta_gate_prep(&beta, &alpha, w, ssm_dt.offset, ssm_a.offset, hp.ssm_dt_rank)?;
                         m.depthwise_conv1d_step(
                             &row(&b.gdn_qkv, t, d.qkv_ch),
-                            conv_state,
+                            &conv_in,
+                            &conv_out,
                             w,
                             ssm_conv1d.offset,
                             &conv,
@@ -1754,7 +2108,7 @@ mod imp {
                         m.gdn_l2_norm(&conv, k_floats, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps)?;
                     }
                     let raw = row(&b.gdn_raw, t, d.d_inner);
-                    m.gdn_recurrent_step(&conv, &beta, &alpha, ssm_state, &raw, hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state)?;
+                    m.gdn_recurrent_step(&conv, &beta, &alpha, &ssm_in, &ssm_out, &raw, hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state)?;
                     m.gdn_norm_gated_sigmoid(
                         &raw,
                         w,
@@ -1966,10 +2320,19 @@ mod imp {
 
         static NO_PIPE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let pipe_ok = !*NO_PIPE.get_or_init(|| std::env::var_os("CMOD_QWEN4_NO_PIPELINE").is_some());
-        static NO_GRAPHS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let graphs_ok = !*NO_GRAPHS.get_or_init(|| std::env::var_os("CMOD_QWEN4_NO_GRAPHS").is_some());
+        // Index of each row among its sequence's rows of this step (rows of a sequence are
+        // consecutive): picks the recurrent state copies the row reads and writes.
+        let mut ri = vec![0usize; n];
+        for t in 1..n {
+            if grp.rows[t].slot == grp.rows[t - 1].slot {
+                ri[t] = ri[t - 1] + 1;
+            }
+        }
         let stages = 1 + inner.layers.windows(2).filter(|w| w[0].gpu != w[1].gpu).count();
-        let n_mb = if pipe_ok && split { stages.min(n) } else { 1 };
+        // Micro-batches re-read every weight: worth it only for prompt-sized steps, not for a few
+        // decode / verify rows.
+        const MIN_SPLIT_ROWS: usize = 8;
+        let n_mb = if pipe_ok && split && n >= MIN_SPLIT_ROWS { stages.min(n) } else { 1 };
         let mut l_base = 0usize;
         let mut cur = inner.first_gpu;
         for mb in 0..n_mb {
@@ -1993,22 +2356,7 @@ mod imp {
                     hop_rows(inner, cur, layer.gpu, r0, nm)?;
                     cur = layer.gpu;
                 }
-                // A layer with GPU expert routing queues only kernels: capture it as a CUDA graph
-                // and replay that (the stored graph is updated with this step's parameters).
-                let g = &inner.gpus[layer.gpu];
-                if graphs_ok && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
-                    g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
-                    g.dev.capture_begin()?;
-                    match encode_layer_rows(inner, layer, mrows, r0, slots, host) {
-                        Ok(()) => g.dev.capture_end_launch(((l as u64) << 8) | nm as u64)?,
-                        Err(e) => {
-                            g.dev.capture_abort();
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    encode_layer_rows(inner, layer, mrows, r0, slots, host)?;
-                }
+                run_layer(inner, layer, mrows, &ri[t0..t1], r0, slots, host)?;
             }
 
             // Output head for the rows that need logits (numbered across the group's step)
@@ -2065,10 +2413,161 @@ mod imp {
             gl.dev.dtoh_pinned_async(&row(&b.topk_i, grp.lt_base, LOGITS_TOPK), &grp.top_i, 0, l_base * LOGITS_TOPK)?;
         }
         grp.n_logits = l_base;
+        // The MTP block reads the trunk's last residual of every row: keep a copy for its GPU
+        // (the step buffers' rows are rewritten by the MTP pass itself). Across GPUs it goes to
+        // pinned memory here and on to the MTP GPU when the pass starts (`mtp_draft`): a wait
+        // on this step here would stall the other group's work queued on that GPU.
+        if let Some(mt) = &inner.mtp {
+            let lg = &inner.gpus[inner.last_gpu];
+            let hd = lg.bufs.d.hc_dim;
+            let src = at(&lg.bufs.res_hc, rb * hd);
+            if mt.gpu == inner.last_gpu {
+                lg.dev.dtod_f32(&at(&mt.h_in, rb * hd), &src, n * hd)?;
+            } else {
+                lg.dev.dtoh_pinned_async(&src, &lg.hop_pin, rb * hd, n * hd)?;
+            }
+        }
         // The last stage's queue ends after every earlier stage's work of this step (each hop
         // waits for its source), so one event covers the whole step.
-        grp.done = Some(gl.dev.record_event()?);
+        grp.done = Some(inner.gpus[inner.last_gpu].dev.record_event()?);
         Ok(())
+    }
+
+    /// Queues one layer for `rows` (see `encode_layer_rows`). A layer with GPU expert routing
+    /// queues only kernels: it is captured as a CUDA graph and that is replayed (the stored graph
+    /// is updated with this call's parameters).
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer(
+        inner: &Qwen4EngineInner,
+        layer: &Qwen4LayerResident,
+        rows: &[RowIn],
+        ri: &[usize],
+        r0: usize,
+        slots: &mut [SeqState],
+        host: &mut StepHost,
+    ) -> Result<()> {
+        static NO_GRAPHS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let graphs_ok = !*NO_GRAPHS.get_or_init(|| std::env::var_os("CMOD_QWEN4_NO_GRAPHS").is_some());
+        let hp = &inner.hparams;
+        let g = &inner.gpus[layer.gpu];
+        if graphs_ok && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
+            g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
+            g.dev.capture_begin()?;
+            match encode_layer_rows(inner, layer, rows, ri, r0, slots, host) {
+                Ok(()) => g.dev.capture_end_launch(((layer.layer_idx as u64) << 8) | rows.len() as u64),
+                Err(e) => {
+                    g.dev.capture_abort();
+                    Err(e)
+                }
+            }
+        } else {
+            encode_layer_rows(inner, layer, rows, ri, r0, slots, host)
+        }
+    }
+
+    /// Tokens the MTP head drafts from: the first `CMOD_QWEN4_MTP_VOCAB` ids (BPE ids are roughly
+    /// in frequency order), default all.
+    fn mtp_draft_vocab(n_vocab: u32) -> u32 {
+        static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        V.get_or_init(|| std::env::var("CMOD_QWEN4_MTP_VOCAB").ok().and_then(|v| v.parse().ok()))
+            .map_or(n_vocab, |v| v.clamp(1024, n_vocab))
+    }
+
+    /// Where an MTP row's `h` (residual of the position before it) comes from.
+    #[derive(Clone, Copy)]
+    enum HSrc {
+        /// Trunk row t of the group's last step.
+        Trunk(usize),
+        /// Block output of drafting row k of the previous MTP pass (`MtpModel::h_keep`).
+        Keep(usize),
+        /// Position 0 has no previous position.
+        Zero,
+    }
+
+    struct MtpRow {
+        slot: usize,
+        tok: u32,
+        pos: u32,
+        src: HSrc,
+        /// Draft the next token from this row.
+        logits: bool,
+    }
+
+    /// Runs the MTP block over `rows` (rows of one sequence consecutive, in position order) in
+    /// the group's buffer region: writes their positions into the block's KV / indexer cache and
+    /// returns the greedy next token of each `logits` row, in order. Logits row k's block output
+    /// goes to `h_keep` row k (input of a further draft pass).
+    fn mtp_pass(
+        inner: &Qwen4EngineInner,
+        grp: &mut GroupStep,
+        rows: &[MtpRow],
+        slots: &mut [SeqState],
+        host: &mut StepHost,
+    ) -> Result<Vec<u32>> {
+        let mt = inner.mtp.as_ref().ok_or_else(|| anyhow!("MTP tidak aktif"))?;
+        let g = &inner.gpus[mt.gpu];
+        let (m, hp) = (&g.dev, &inner.hparams);
+        let d = g.bufs.d;
+        let r0 = grp.r_base;
+        let v = g.bufs.view(r0);
+        let w = &mt.layer.buf;
+        let tok_buf = mt.tok_embd.as_ref().unwrap_or(&inner.tok_embd_buf);
+        let out_buf = mt.output.as_ref().unwrap_or(&inner.output_buf);
+        let mut n_keep = 0usize;
+        for chunk in rows.chunks(STEP_ROWS) {
+            let n = chunk.len();
+            for (j, r) in chunk.iter().enumerate() {
+                let dst = row(&mt.h_c, j, d.hc_dim);
+                match r.src {
+                    HSrc::Trunk(t) => m.dtod_f32(&dst, &row(&mt.h_in, r0 + t, d.hc_dim), d.hc_dim)?,
+                    HSrc::Keep(k) => m.dtod_f32(&dst, &row(&mt.h_keep, k, d.hc_dim), d.hc_dim)?,
+                    HSrc::Zero => m.dtod_f32(&dst, &mt.zero_h, d.hc_dim)?,
+                }
+                m.embed_row(inner.tok_embd_type, tok_buf, &row(&v.tok_x, j, d.embd), r.tok, hp.n_embd, 1.0)?;
+            }
+            // res_hc[t][s] = eh_proj · [enorm(e_t) ; hnorm(h_t,s)]
+            m.rmsnorm_rows(&v.tok_x, w, mt.enorm.offset, &mt.e_n, 1, hp.n_embd, hp.rms_eps, n as u32)?;
+            m.rmsnorm_rows(&mt.h_c, w, mt.hnorm.offset, &mt.h_n, hp.hc, hp.n_embd, hp.rms_eps, n as u32)?;
+            m.mtp_concat_rows(&mt.e_n, &mt.h_n, &mt.cat, hp.n_embd, hp.hc, n as u32)?;
+            mvr(m, w, &mt.eh_proj, &mt.cat, 2 * d.embd, &v.res_hc, d.embd, n * d.hc)?;
+            let lrows: Vec<RowIn> =
+                chunk.iter().map(|r| RowIn { slot: r.slot, tok: r.tok, pos: r.pos, logits: r.logits }).collect();
+            run_layer(inner, &mt.layer, &lrows, &vec![0; n], r0, slots, host)?;
+
+            let lsel: Vec<usize> = chunk.iter().enumerate().filter(|(_, r)| r.logits).map(|(j, _)| j).collect();
+            if lsel.is_empty() {
+                continue;
+            }
+            if n_keep + lsel.len() > STEP_ROWS.min(inner.logit_rows) {
+                bail!("MTP: {} baris draft > kapasitas", n_keep + lsel.len());
+            }
+            let lb = grp.lt_base;
+            encode_hc_mix_rows(m, hp, w, &mt.hc_head, &v, n, false)?;
+            for (i, &j) in lsel.iter().enumerate() {
+                m.dtod_f32(&row(&g.bufs.out_x, lb + i, d.embd), &row(&v.hc_mixed, j, d.embd), d.embd)?;
+                m.dtod_f32(&row(&mt.h_keep, n_keep + i, d.hc_dim), &row(&v.res_hc, j, d.hc_dim), d.hc_dim)?;
+            }
+            let nl = lsel.len();
+            // Draft over the first `nv` tokens only (the output rows are contiguous): a draft
+            // outside them is just a miss, the trunk still verifies over the whole vocabulary.
+            let nv = mtp_draft_vocab(hp.n_vocab);
+            m.launch_matvec_rows(out_buf, 0, inner.output_type, nv, hp.n_embd, &row(&g.bufs.out_x, lb, d.embd),
+                d.embd, &row(&g.bufs.logits, lb, d.n_vocab), d.n_vocab, nl)?;
+            let cand = logits_topk_cand_len(hp.n_vocab);
+            let b = &g.bufs;
+            for j in lb..lb + nl {
+                m.logits_topk(&row(&b.logits, j, d.n_vocab), nv, &row(&b.topk_cand_v, j, cand),
+                    &row(&b.topk_cand_i, j, cand), &row(&b.topk_v, j, LOGITS_TOPK), &row(&b.topk_i, j, LOGITS_TOPK))?;
+            }
+            m.dtoh_pinned_async(&row(&b.topk_i, lb, LOGITS_TOPK), &grp.top_i, n_keep * LOGITS_TOPK, nl * LOGITS_TOPK)?;
+            n_keep += nl;
+        }
+        if n_keep == 0 {
+            return Ok(Vec::new());
+        }
+        m.record_event()?.synchronize().map_err(|e| anyhow!("sync MTP gagal: {e:?}"))?;
+        // candidates are sorted by logit: the first is the greedy token
+        Ok((0..n_keep).map(|k| grp.top_i.as_slice()[k * LOGITS_TOPK]).collect())
     }
 
     /// Waits for a group's queued step. The sampling candidates are then in `grp.top_v/top_i`.
@@ -2182,6 +2681,11 @@ mod imp {
         prefill_t0: Option<Instant>,
         prefill_ms: u64,
         decode_started: Option<Instant>,
+        /// MTP draft tokens for positions `tokens.len()..`, verified by the next step.
+        draft: Vec<u32>,
+        /// Draft tokens verified / accepted so far.
+        drafted: u64,
+        accepted: u64,
     }
 
     fn lane_name(p: PriorityLane) -> &'static str {
@@ -2269,6 +2773,9 @@ mod imp {
             prefill_t0: None,
             prefill_ms: 0,
             decode_started: None,
+            draft: Vec::new(),
+            drafted: 0,
+            accepted: 0,
         })
     }
 
@@ -2341,6 +2848,12 @@ mod imp {
         };
         let ec = engine_cache_stats(inner);
         inner.telemetry.update_expert_cache(ec.clone());
+        if trace_on() {
+            let v: Vec<u64> = TRACE.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+            let ms = |x: u64| format!("{:.1}", x as f64 / 1e6);
+            info!(steps = v[4], enqueue_ms = ms(v[0]), wait_ms = ms(v[1]), mtp_catchup_ms = ms(v[2]),
+                mtp_chain_ms = ms(v[3]), "trace fase worker");
+        }
         info!(
             model = %inner.model_id,
             slot = s.slot,
@@ -2348,6 +2861,7 @@ mod imp {
             out_tok = s.output_count,
             prefill_ms = s.prefill_ms,
             decode_tps = format!("{decode_tps:.1}"),
+            mtp_accept = format!("{}/{}", s.accepted, s.drafted),
             exp_hit = format!("{:.1}%", ec.hit_rate_pct),
             exp_cached = format!("{}/{}", ec.cached_experts, ec.capacity_experts),
             gpus = inner.gpus.len(),
@@ -2382,6 +2896,100 @@ mod imp {
         *V.get_or_init(|| {
             std::env::var("CMOD_QWEN4_PREFILL_ROWS_MIXED").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, STEP_ROWS)
         })
+    }
+
+    /// Wall-time counters (ns) of the worker's phases, logged per request with
+    /// `CMOD_QWEN4_MTP_TRACE`: enqueue, step wait, MTP catch-up pass, MTP draft chain, steps.
+    static TRACE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+    fn trace_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var_os("CMOD_QWEN4_MTP_TRACE").is_some())
+    }
+    fn trace_add(i: usize, t0: Instant) {
+        if trace_on() {
+            TRACE[i].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// MTP after a step: runs the block over `rows` (the step's kept rows paired with the token
+    /// after each), flagging each decoding sequence's last row to draft from, then chains further
+    /// single-row passes until each sequence has its draft tokens (`ActiveSeq::draft`).
+    fn mtp_draft(
+        inner: &Qwen4EngineInner,
+        grp: &mut GroupStep,
+        rows: &mut [MtpRow],
+        active: &mut [Option<ActiveSeq>],
+        slots: &mut [SeqState],
+        host: &mut StepHost,
+    ) -> Result<()> {
+        let Some(mt) = inner.mtp.as_ref() else { return Ok(()) };
+        let max_ctx = inner.hparams.max_ctx as usize;
+        // Draft tokens a sequence may still use: the verify step's own sample always counts too.
+        let budget = |s: &ActiveSeq| {
+            mt.n_draft
+                .min(s.max_new.saturating_sub(s.output_count as usize + 1))
+                .min(max_ctx.saturating_sub(s.tokens.len() + 2))
+        };
+        rows.iter_mut().for_each(|r| r.logits = false);
+        let mut drafting: Vec<usize> = Vec::new();
+        let mut i = rows.len();
+        while i > 0 {
+            i -= 1;
+            let r = &mut rows[i];
+            let Some(s) = active[r.slot].as_ref() else { continue };
+            // the row of the unfed last token of a decoding sequence predicts the next one
+            if r.pos as usize + 1 == s.tokens.len() && s.fed + 1 == s.tokens.len() && budget(s) > 0 {
+                r.logits = true;
+                drafting.push(r.slot);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if mt.gpu != inner.last_gpu {
+            // the step is done (its event waited on): its residual rows are in pinned memory
+            let lg = &inner.gpus[inner.last_gpu];
+            let hd = lg.bufs.d.hc_dim;
+            let (rb, n) = (grp.r_base, grp.rows.len());
+            inner.gpus[mt.gpu].dev.htod_pinned_async(&lg.hop_pin, rb * hd, n * hd, &at(&mt.h_in, rb * hd))?;
+        }
+        let t_pass = Instant::now();
+        let toks = mtp_pass(inner, grp, rows, slots, host)?;
+        trace_add(2, t_pass);
+        let t_chain = Instant::now();
+        // `toks` follows row order; `drafting` was filled back to front.
+        drafting.reverse();
+        for (&si, &tok) in drafting.iter().zip(&toks) {
+            if let Some(s) = active[si].as_mut() {
+                s.draft.push(tok);
+            }
+        }
+        let mut chain: Vec<(usize, usize)> = drafting.iter().copied().enumerate().map(|(k, si)| (si, k)).collect();
+        while !chain.is_empty() {
+            let mut next: Vec<MtpRow> = Vec::new();
+            let mut who: Vec<usize> = Vec::new();
+            for &(si, k) in &chain {
+                let Some(s) = active[si].as_ref() else { continue };
+                if s.draft.is_empty() || s.draft.len() >= budget(s) {
+                    continue;
+                }
+                let pos = s.tokens.len() - 1 + s.draft.len();
+                next.push(MtpRow { slot: si, tok: *s.draft.last().unwrap_or(&0), pos: pos as u32, src: HSrc::Keep(k), logits: true });
+                who.push(si);
+            }
+            if next.is_empty() {
+                break;
+            }
+            let toks = mtp_pass(inner, grp, &next, slots, host)?;
+            for (&si, &tok) in who.iter().zip(&toks) {
+                if let Some(s) = active[si].as_mut() {
+                    s.draft.push(tok);
+                }
+            }
+            chain = who.into_iter().enumerate().map(|(k, si)| (si, k)).collect();
+        }
+        trace_add(3, t_chain);
+        Ok(())
     }
 
     /// Continuous-batching scheduler: up to `n_slots` requests are served at once. Each step
@@ -2446,18 +3054,37 @@ mod imp {
             let g = turn;
             turn = (turn + 1) % N_GROUPS;
 
-            // 2. Finish this group's step in flight: advance its sequences, sample, stream.
+            // 2. Finish this group's step in flight: advance its sequences, sample, stream. With
+            //    MTP, a decoding sequence's rows are its last token then its draft tokens: each
+            //    row's sample is accepted while it matches the next row's draft (sampling stays
+            //    exact: a draft row only stands in for the token the sampler then picks), and the
+            //    rows after a mismatch are void. Then the MTP block catches up on the kept rows and
+            //    drafts the next tokens.
             if in_flight[g] {
                 in_flight[g] = false;
                 let grp = &mut groups[g];
-                if let Err(err) = complete_step(grp) {
+                let t_wait = Instant::now();
+                let waited = complete_step(grp);
+                trace_add(1, t_wait);
+                if let Err(err) = waited {
                     fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
                     continue;
                 }
                 let mut li = 0usize;
                 let mut finished: Vec<(usize, SeqOutcome)> = Vec::new();
+                let mut kept = vec![0usize; n_slots];
+                let mut void = vec![false; n_slots];
+                let mut mtp_rows: Vec<MtpRow> = Vec::new();
                 for (t, r) in grp.rows.iter().enumerate() {
+                    let cand = r.logits.then(|| {
+                        li += 1;
+                        li - 1
+                    });
+                    if void[r.slot] {
+                        continue;
+                    }
                     let Some(s) = active[r.slot].as_mut() else { continue };
+                    kept[r.slot] += 1;
                     s.fed = r.pos as usize + 1;
                     let last_of_seq = grp.rows.get(t + 1).is_none_or(|nx| nx.slot != r.slot);
                     if s.fed <= s.prompt_len && last_of_seq {
@@ -2467,16 +3094,47 @@ mod imp {
                             s.prefill_ms = s.started.elapsed().as_millis() as u64;
                         }
                     }
-                    if !r.logits {
-                        continue;
+                    if let Some(c) = cand {
+                        let k = LOGITS_TOPK;
+                        let (tv, ti) = (&grp.top_v.as_slice()[c * k..(c + 1) * k], &grp.top_i.as_slice()[c * k..(c + 1) * k]);
+                        let tok = sample_token(tv, ti, s.temperature, s.top_p, &mut s.rng);
+                        let next_draft = grp.rows.get(t + 1).filter(|nx| nx.slot == r.slot).map(|nx| nx.tok);
+                        match accept_token(&inner, s, tok) {
+                            SeqOutcome::Continue => {
+                                if let Some(dt) = next_draft {
+                                    s.drafted += 1;
+                                    if dt == tok {
+                                        s.accepted += 1;
+                                    } else {
+                                        void[r.slot] = true;
+                                    }
+                                }
+                            }
+                            other => {
+                                finished.push((r.slot, other));
+                                void[r.slot] = true;
+                                continue;
+                            }
+                        }
                     }
-                    let k = LOGITS_TOPK;
-                    let (tv, ti) = (&grp.top_v.as_slice()[li * k..(li + 1) * k], &grp.top_i.as_slice()[li * k..(li + 1) * k]);
-                    li += 1;
-                    let tok = sample_token(tv, ti, s.temperature, s.top_p, &mut s.rng);
-                    match accept_token(&inner, s, tok) {
-                        SeqOutcome::Continue => {}
-                        other => finished.push((r.slot, other)),
+                    // MTP row of the next position: its token is known now (prompt or sampled).
+                    if inner.mtp.is_some() && (r.pos as usize + 1) < s.tokens.len() {
+                        if r.pos == 0 {
+                            mtp_rows.push(MtpRow { slot: r.slot, tok: s.tokens[0], pos: 0, src: HSrc::Zero, logits: false });
+                        }
+                        let p1 = r.pos as usize + 1;
+                        mtp_rows.push(MtpRow { slot: r.slot, tok: s.tokens[p1], pos: p1 as u32, src: HSrc::Trunk(t), logits: false });
+                    }
+                }
+                // Each sequence's live state copy moves past its kept rows.
+                let mut seen = vec![false; n_slots];
+                for r in &grp.rows {
+                    if !seen[r.slot] {
+                        seen[r.slot] = true;
+                        slots[r.slot].cur = (slots[r.slot].cur + kept[r.slot]) % inner.n_copies;
+                        if let Some(s) = active[r.slot].as_mut() {
+                            s.draft.clear();
+                        }
                     }
                 }
                 inner.telemetry.update_expert_cache(engine_cache_stats(&inner));
@@ -2485,6 +3143,10 @@ mod imp {
                         finish_seq(&inner, s, outcome);
                     }
                     order.retain(|&x| x != si);
+                }
+                if let Err(err) = mtp_draft(&inner, grp, &mut mtp_rows, &mut active, &mut slots, &mut host) {
+                    fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
+                    continue;
                 }
             }
 
@@ -2505,9 +3167,18 @@ mod imp {
             row_seq.clear();
             let mine = |si: &usize| seq_group[*si] == g;
             for &si in order.iter().filter(|si| mine(si)) {
-                let s = active[si].as_ref().expect("active");
+                let s = active[si].as_mut().expect("active");
                 if s.fed >= s.prompt_len && s.fed < s.tokens.len() {
-                    row_seq.push(si);
+                    // the last token, then the draft tokens that fit
+                    let room = STEP_ROWS.saturating_sub(row_seq.len());
+                    if room == 0 {
+                        s.draft.clear();
+                        continue;
+                    }
+                    s.draft.truncate(room - 1);
+                    for _ in 0..=s.draft.len() {
+                        row_seq.push(si);
+                    }
                 }
             }
             let anyone_decoding = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed >= s.prompt_len));
@@ -2539,16 +3210,24 @@ mod imp {
                     s.prefill_t0 = Some(Instant::now());
                 }
                 let t = grp.rows.len();
-                grp.rows.push(RowIn { slot: si, tok: s.tokens[pos], pos: pos as u32, logits: pos + 1 == s.tokens.len() });
+                // positions past the sampled tokens hold draft tokens
+                let tok_at = |p: usize| if p < s.tokens.len() { s.tokens[p] } else { s.draft[p - s.tokens.len()] };
+                grp.rows.push(RowIn { slot: si, tok: tok_at(pos), pos: pos as u32, logits: pos + 1 >= s.tokens.len() });
                 for k in 0..n_gram {
-                    grp.ple_win[t * n_gram + k] = if pos >= k { s.tokens[pos - k] as i64 } else { -1 };
+                    grp.ple_win[t * n_gram + k] = if pos >= k { tok_at(pos - k) as i64 } else { -1 };
                 }
             }
 
             // 5. Queue it. Split into per-GPU micro-batches only when no other group's step is
             //    there to fill the pipeline.
             let split = !in_flight.iter().enumerate().any(|(o, &f)| o != g && f);
-            if let Err(err) = enqueue_step(&inner, grp, &mut slots, &mut host, split) {
+            let t_enq = Instant::now();
+            let enq = enqueue_step(&inner, grp, &mut slots, &mut host, split);
+            trace_add(0, t_enq);
+            if trace_on() {
+                TRACE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Err(err) = enq {
                 fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
                 continue;
             }
