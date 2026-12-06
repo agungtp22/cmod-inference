@@ -1408,6 +1408,28 @@ mod imp {
         m.launch_matvec_rows(w, t.offset as usize, t.ggml_type, t.rows, t.cols, x, xs, y, ys, n)
     }
 
+    /// `mvr` for several matrices that share the input `x` (`xs` floats per row): `outs[i] =
+    /// (W_i, y_i, y_i's row stride)`. One token on matrices of one type stored back to back is a
+    /// single segmented launch (bit-identical); anything else is one `mvr` each.
+    fn mvr_segs(
+        m: &CudaMoeDevice,
+        w: &CudaSlice<u8>,
+        outs: &[(&TensorRef, &dyn DevAddr, usize)],
+        x: &impl DevAddr,
+        xs: usize,
+        n: usize,
+    ) -> Result<()> {
+        let t0 = outs[0].0;
+        if n == 1 && outs.iter().all(|o| o.0.ggml_type == t0.ggml_type && o.0.cols == t0.cols) {
+            let segs: Vec<(usize, u32, u64)> = outs.iter().map(|o| (o.0.offset as usize, o.0.rows, o.1.addr())).collect();
+            return m.launch_matvec_segs(w, t0.ggml_type, t0.cols, &segs, x);
+        }
+        for &(t, y, ys) in outs {
+            mvr(m, w, t, x, xs, &At(y.addr()), ys, n)?;
+        }
+        Ok(())
+    }
+
     /// Hyper-connection mix of `n` rows: `res_hc` -> `hc_mixed` (and `hc_inject`).
     fn encode_hc_mix_rows(
         m: &CudaMoeDevice,
@@ -1419,13 +1441,14 @@ mod imp {
     ) -> Result<()> {
         let d = b.d;
         m.rmsnorm_rows(&b.res_hc, w_buf, hc_ref.norm.offset, &b.hc_xn, hp.hc, hp.n_embd, hp.rms_eps, n as u32)?;
-        mvr(m, w_buf, &hc_ref.down, &b.hc_xn, d.hc_dim, &b.hc_lo, d.hc_lr, n)?;
+        // `inject` reads hc_xn like `down`, so both go in one launch when they sit back to back.
+        match &hc_ref.inject {
+            Some(inj) => mvr_segs(m, w_buf, &[(&hc_ref.down, &b.hc_lo, d.hc_lr), (inj, &b.hc_inject, d.hc)], &b.hc_xn, d.hc_dim, n)?,
+            None => mvr(m, w_buf, &hc_ref.down, &b.hc_xn, d.hc_dim, &b.hc_lo, d.hc_lr, n)?,
+        }
         m.silu_scale_inplace(&b.hc_lo, (d.hc_lr * n) as u32, 1.0 / (hp.hc as f32))?;
         mvr(m, w_buf, &hc_ref.up, &b.hc_lo, d.hc_lr, &b.hc_gate, d.hc_dim, n)?;
         m.hc_mix_rows(&b.hc_xn, &b.hc_gate, &b.hc_mixed, hp.n_embd, hp.hc, n as u32)?;
-        if let Some(inj) = hc_ref.inject {
-            mvr(m, w_buf, &inj, &b.hc_xn, d.hc_dim, &b.hc_inject, d.hc, n)?;
-        }
         Ok(())
     }
 
@@ -1685,10 +1708,8 @@ mod imp {
         // 2. Attention (Gated DeltaNet or Qwen sparse attention)
         match &layer.attn {
             LayerAttnKind::Gdn { wqkv, wqkv_gate, ssm_conv1d, ssm_dt, ssm_a, ssm_beta, ssm_alpha, ssm_norm, ssm_out } => {
-                mvr(m, w, wqkv, &b.hc_mixed, d.embd, &b.gdn_qkv, d.qkv_ch, n)?;
-                mvr(m, w, wqkv_gate, &b.hc_mixed, d.embd, &b.gdn_z, d.d_inner, n)?;
-                mvr(m, w, ssm_beta, &b.hc_mixed, d.embd, &b.gdn_beta, d.dt_rank, n)?;
-                mvr(m, w, ssm_alpha, &b.hc_mixed, d.embd, &b.gdn_alpha, d.dt_rank, n)?;
+                mvr_segs(m, w, &[(wqkv, &b.gdn_qkv, d.qkv_ch), (wqkv_gate, &b.gdn_z, d.d_inner)], &b.hc_mixed, d.embd, n)?;
+                mvr_segs(m, w, &[(ssm_beta, &b.gdn_beta, d.dt_rank), (ssm_alpha, &b.gdn_alpha, d.dt_rank)], &b.hc_mixed, d.embd, n)?;
                 let k_floats = hp.ssm_n_group * hp.ssm_d_state;
                 for (t, r) in rows.iter().enumerate() {
                     let LayerRuntimeState::Gdn { conv_state, ssm_state } = &slots[r.slot].layers[l] else {
@@ -1732,9 +1753,14 @@ mod imp {
                 if let (Some(ix), Some(ip)) = (indexer, hp.indexer.as_ref()) {
                     encode_indexer_rows(inner, layer, ix, ip, rows, b, slots, &mut n_sel[..n])?;
                 }
-                mvr(m, w, wq, &b.hc_mixed, d.embd, &b.qsa_q_full, 2 * d.q_dim, n)?;
-                mvr(m, w, wk, &b.hc_mixed, d.embd, &b.qsa_k, d.kv_dim, n)?;
-                mvr(m, w, wv, &b.hc_mixed, d.embd, &b.qsa_v, d.kv_dim, n)?;
+                mvr_segs(
+                    m,
+                    w,
+                    &[(wq, &b.qsa_q_full, 2 * d.q_dim), (wk, &b.qsa_k, d.kv_dim), (wv, &b.qsa_v, d.kv_dim)],
+                    &b.hc_mixed,
+                    d.embd,
+                    n,
+                )?;
                 let kq_scale = 1.0 / (hp.head_dim as f32).sqrt();
                 for (t, r) in rows.iter().enumerate() {
                     let LayerRuntimeState::Qsa { k_buf, v_buf, max_seq } = &slots[r.slot].layers[l] else {
@@ -1799,8 +1825,7 @@ mod imp {
         if let (Some(sg_inp), Some(sg), Some(su), Some(sd)) =
             (layer.shexp_gate_inp, layer.shexp_gate, layer.shexp_up, layer.shexp_down)
         {
-            mvr(m, w, &sg, &b.hc_mixed, d.embd, &b.sh_gate, d.ff_sh, n)?;
-            mvr(m, w, &su, &b.hc_mixed, d.embd, &b.sh_up, d.ff_sh, n)?;
+            mvr_segs(m, w, &[(&sg, &b.sh_gate, d.ff_sh), (&su, &b.sh_up, d.ff_sh)], &b.hc_mixed, d.embd, n)?;
             m.swiglu_separate(&b.sh_gate, &b.sh_up, &b.sh_mid, (d.ff_sh * n) as u32, 0.0)?;
             mvr(m, w, &sd, &b.sh_mid, d.ff_sh, &b.sh_down, d.embd, n)?;
             mvr(m, w, &sg_inp, &b.hc_mixed, d.embd, &b.sh_scalar, 1, n)?;

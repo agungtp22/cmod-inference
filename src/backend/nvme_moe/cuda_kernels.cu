@@ -264,11 +264,10 @@ __device__ __forceinline__ uint ld32_a2(const uchar* p) {
 __device__ __forceinline__ float q6_to_f(uint q4, uint i) {
     return __int_as_float(__byte_perm(q4, 0x4B000000u, i | 0x7540u)) - 8388640.0f;
 }
+// Per-lane partial dot of one Q6_K row with x (v3 layout); warp_sum gives the row's result.
 template <int UNR>
-__device__ __forceinline__ void matvec_q6_k_v3_body(MV_ARGS) {
-    MV_ROW()
-    const uint nb = cols / 256;
-    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 210;
+__device__ __forceinline__ float q6k_dot_v3(const uchar* __restrict__ row_ptr, const float* __restrict__ x,
+                                            uint nb, uint lane) {
     const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
     float acc = 0.0f;
     #pragma unroll UNR
@@ -293,15 +292,20 @@ __device__ __forceinline__ void matvec_q6_k_v3_body(MV_ARGS) {
         s1 += q6_to_f(q1, 3) * x0.w; s2 += q6_to_f(q2, 3) * x1.w; s3 += q6_to_f(q3, 3) * x2.w; s4 += q6_to_f(q4, 3) * x3.w;
         acc += d * ((float)sc[0] * s1 + (float)sc[2] * s2 + (float)sc[4] * s3 + (float)sc[6] * s4);
     }
-    MV_FINISH()
+    return acc;
+}
+__device__ __forceinline__ float q6k_dot_v3_auto(const uchar* row_ptr, const float* x, uint nb, uint lane) {
+    return nb >= 8 ? q6k_dot_v3<4>(row_ptr, x, nb, lane) : q6k_dot_v3<2>(row_ptr, x, nb, lane);
 }
 
 // Q6_K matvec, one warp per row (4 rows per 128-thread block). v3 needs a 16-byte aligned x and a
 // 2-byte aligned row base; otherwise v1 (8-byte aligned x) or the scalar kernel.
 __device__ __forceinline__ void matvec_q6_k_body(MV_ARGS) {
     if ((((ulong)(w_raw + off)) & 1u) == 0 && (((ulong)x) & 15u) == 0) {
-        if (cols >= 2048) matvec_q6_k_v3_body<4>(w_raw, x, y, rows, cols, off);
-        else matvec_q6_k_v3_body<2>(w_raw, x, y, rows, cols, off);
+        MV_ROW()
+        const uint nb = cols / 256;
+        float acc = q6k_dot_v3_auto(w_raw + off + (ulong)row * nb * 210, x, nb, lane);
+        MV_FINISH()
         return;
     }
     matvec_q6_k_v1_body(w_raw, x, y, rows, cols, off);
@@ -1439,3 +1443,33 @@ MVB_ALL(5)
 MVB_ALL(6)
 MVB_ALL(7)
 MVB_ALL(8)
+
+
+// ---- segmented matvec (decode, one token) ----
+// One launch over up to 4 matrices stored back to back (same type and cols) that share x: rows
+// [end[i-1], end[i]) are written to y[i] (from index 0). Saves launches and gives the small
+// matrices a larger grid. Unused entries have end = 0xffffffff.
+struct MvSegs { ulong y[4]; uint end[4]; };
+// Constant indices only: dynamic indexing would put the struct in local memory (seen as a
+// ~50% slowdown of large Q6_K launches on an RTX 3090).
+__device__ __forceinline__ float* seg_y(const MvSegs& s, uint row) {
+    if (row < s.end[0]) return (float*)s.y[0];
+    if (row < s.end[1]) return (float*)s.y[1] - s.end[0];
+    if (row < s.end[2]) return (float*)s.y[2] - s.end[1];
+    return (float*)s.y[3] - s.end[2];
+}
+#define MVS_ARGS const uchar* __restrict__ w_raw, const float* __restrict__ x, MvSegs segs, \
+                 uint rows, uint cols, ulong off
+extern "C" __global__ void matvec_q6_k_seg(MVS_ARGS) {
+    const uint row = min(blockIdx.x * 4 + (threadIdx.x >> 5), rows - 1);
+    matvec_q6_k_body(w_raw, x, seg_y(segs, row), rows, cols, off);
+}
+#define MVS_DENSE(T, DT, ES) \
+extern "C" __global__ void matvec_##T##_wide_seg(MVS_ARGS) { \
+    matvec_dense_wide<DT, ES>(w_raw, x, seg_y(segs, min(blockIdx.x, rows - 1)), rows, cols, off); } \
+extern "C" __global__ void matvec_##T##_tall_seg(MVS_ARGS) { \
+    const uint row = min(blockIdx.x * 8 + (threadIdx.x >> 5), rows - 1); \
+    matvec_dense_tall<DT, ES>(w_raw, x, seg_y(segs, row), rows, cols, off); }
+MVS_DENSE(f32, DT_F32, 4)
+MVS_DENSE(f16, DT_F16, 2)
+MVS_DENSE(bf16, DT_BF16, 2)

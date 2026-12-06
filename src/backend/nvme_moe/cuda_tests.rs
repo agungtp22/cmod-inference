@@ -675,6 +675,49 @@ fn matvec_rows_matches_per_row() {
     }
 }
 
+/// A segmented launch over matrices stored back to back gives exactly the results of one launch
+/// per matrix (Q6_K and the dense wide/tall kernels), also when it falls back (gap between them).
+#[test]
+fn matvec_segs_match_separate() {
+    use super::cuda::DevAddr;
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    let cases: [(T, usize, &[usize], usize); 6] = [
+        (T::Q6K, 2048, &[300, 17, 64], 0),
+        (T::Q6K, 512, &[8, 2048], 0),
+        (T::BF16, 8192, &[256, 4], 0),
+        (T::BF16, 2048, &[32, 32], 0),
+        (T::F32, 256, &[5, 7, 9, 11], 0),
+        (T::Q6K, 1024, &[40, 24], 3), // 3-row gap: not contiguous, falls back
+    ];
+    for (ty, cols, rows, gap) in cases {
+        let (e, bb) = ty.block_geometry().unwrap();
+        let rb = cols / e as usize * bb as usize;
+        let total: usize = rows.iter().sum::<usize>() + gap;
+        let w = d.upload_u8(&rand_weights(ty, total, cols, 5)).unwrap();
+        let x = up(&d, &rnd(cols, 77));
+        let ys: Vec<_> = rows.iter().map(|&r| d.alloc_f32(r).unwrap()).collect();
+        let mut segs = Vec::new();
+        let mut row0 = 0usize;
+        for (i, &r) in rows.iter().enumerate() {
+            segs.push((row0 * rb, r as u32, ys[i].addr()));
+            row0 += r + if i == 0 { gap } else { 0 };
+        }
+        d.launch_matvec_segs(&w, ty, cols as u32, &segs, &x).unwrap();
+        for (i, &(off, r, _)) in segs.iter().enumerate() {
+            let yr = d.alloc_f32(r as usize).unwrap();
+            d.launch_matvec(&w, off, ty, r, cols as u32, &x, &yr).unwrap();
+            let (a, b) = (down(&d, &ys[i], r as usize), down(&d, &yr, r as usize));
+            if ty == T::Q6K && r <= 1024 && cols >= 1024 {
+                // separate launch used the split kernel (other summation order)
+                close(&format!("{ty:?} seg {i}"), &a, &b, 1e-4);
+            } else {
+                assert_eq!(a, b, "{ty:?} cols {cols} seg {i}");
+            }
+        }
+    }
+}
+
 #[test]
 fn logits_topk_matches_host_sort() {
     use crate::backend::nvme_moe::cuda::{logits_topk_cand_len, LOGITS_TOPK};

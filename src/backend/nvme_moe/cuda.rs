@@ -49,6 +49,16 @@ pub fn at<T>(buf: &CudaSlice<T>, elems: usize) -> At {
     At(buf.addr() + (elems * std::mem::size_of::<T>()) as u64)
 }
 
+/// Argument of the `matvec_*_seg` kernels: rows `[end[i-1], end[i])` of the launch go to `y[i]`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MvSegs {
+    y: [u64; 4],
+    end: [u32; 4],
+}
+// SAFETY: plain #[repr(C)] data, laid out like `struct MvSegs` in cuda_kernels.cu.
+unsafe impl cudarc::driver::DeviceRepr for MvSegs {}
+
 /// Batched matvec kernels exist for 2..=MAX_MV_BATCH tokens per launch.
 pub const MAX_MV_BATCH: usize = 8;
 
@@ -206,6 +216,13 @@ const KERNELS: &[&str] = &[
     "add_sigmoid_scalar_mul",
     "ple_compute_gated",
     "add_three_inplace",
+    "matvec_q6_k_seg",
+    "matvec_f32_wide_seg",
+    "matvec_f16_wide_seg",
+    "matvec_bf16_wide_seg",
+    "matvec_f32_tall_seg",
+    "matvec_f16_tall_seg",
+    "matvec_bf16_tall_seg",
 ];
 
 /// Batched matvec entry points (`matvec_<kind>_b<N>`, N = 2..=8).
@@ -819,6 +836,72 @@ impl CudaMoeDevice {
         if t == GgmlType::IQ3S {
             b.arg(&self.iq3s_grid);
         }
+        unsafe { b.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| anyhow!("launch {name} gagal: {e:?}"))
+    }
+
+    /// `y_i = W_i x` for up to 4 matrices `segs[i] = (offset, rows, y_i)` of one type and column
+    /// count. When they are stored back to back in `w`, this is one launch (bit-identical to one
+    /// launch each, and faster: fewer launches, and small matrices get a larger grid); otherwise,
+    /// or for types without a segmented kernel, one launch per matrix.
+    pub fn launch_matvec_segs(
+        &self,
+        w: &CudaSlice<u8>,
+        t: GgmlType,
+        cols: u32,
+        segs: &[(usize, u32, u64)],
+        x: &impl DevAddr,
+    ) -> Result<()> {
+        let xa = x.addr();
+        let row_bytes = t.block_geometry().filter(|g| g.0 > 0 && cols as u64 % g.0 == 0).map(|(e, b)| cols as u64 / e * b);
+        let contiguous = row_bytes.is_some_and(|rb| {
+            segs.windows(2).all(|p| p[1].0 as u64 == p[0].0 as u64 + p[0].1 as u64 * rb)
+        });
+        let total: u32 = segs.iter().map(|s| s.1).sum();
+        let kernel = if !(2..=4).contains(&segs.len()) || !contiguous || segs.iter().any(|s| s.1 == 0) {
+            None
+        } else if t == GgmlType::Q6K && cols % 256 == 0 {
+            Some((
+                "matvec_q6_k_seg",
+                LaunchConfig {
+                    grid_dim: (total.div_ceil(ROWS_PER_BLOCK), 1, 1),
+                    block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            ))
+        } else if xa % 16 == 0 {
+            Self::dense_vec_kernel(t, total, cols, segs[0].0).map(|(name, cfg)| {
+                let seg = match name {
+                    "matvec_f32_wide" => "matvec_f32_wide_seg",
+                    "matvec_f16_wide" => "matvec_f16_wide_seg",
+                    "matvec_bf16_wide" => "matvec_bf16_wide_seg",
+                    "matvec_f32_tall" => "matvec_f32_tall_seg",
+                    "matvec_f16_tall" => "matvec_f16_tall_seg",
+                    _ => "matvec_bf16_tall_seg",
+                };
+                (seg, cfg)
+            })
+        } else {
+            None
+        };
+        let Some((name, cfg)) = kernel else {
+            for &(off, rows, y) in segs {
+                self.launch_matvec(w, off, t, rows, cols, x, &At(y))?;
+            }
+            return Ok(());
+        };
+        let mut arg = MvSegs { y: [0; 4], end: [u32::MAX; 4] };
+        let mut end = 0u32;
+        for (i, &(_, rows, y)) in segs.iter().enumerate() {
+            end += rows;
+            arg.y[i] = y;
+            arg.end[i] = end;
+        }
+        let f = self.func(name)?;
+        let off = segs[0].0 as u64;
+        let mut b = self.stream.launch_builder(f);
+        b.arg(w).arg(&xa).arg(&arg).arg(&total).arg(&cols).arg(&off);
         unsafe { b.launch(cfg) }
             .map(|_| ())
             .map_err(|e| anyhow!("launch {name} gagal: {e:?}"))
