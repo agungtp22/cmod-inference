@@ -1007,3 +1007,65 @@ fn routed_tail_matches_separate() {
         assert_bits(&format!("res_hc rows={rows}"), &down(&d, &ra, rows * hc * embd), &down(&d, &rb, rows * hc * embd));
     }
 }
+
+/// gdn_prep_conv_l2 = gdn_beta_gate_prep + depthwise_conv1d_step(SiLU) + Q/K gdn_l2_norm, bit for bit,
+/// including the conv state update, over several steps.
+#[test]
+fn gdn_prep_conv_l2_matches_separate() {
+    let Some(d) = dev() else { return };
+    let (n_group, hd, n_v, kern, dt) = (16usize, 128usize, 32usize, 4usize, 32usize);
+    let qkv_ch = 2 * n_group * hd + n_v * hd;
+    let hist = kern - 1;
+    let mut wbytes = f32_bytes(&rnd(qkv_ch * kern, 61));
+    let dt_off = wbytes.len() as u64;
+    wbytes.extend(f32_bytes(&rnd(dt, 62)));
+    let a_off = wbytes.len() as u64;
+    wbytes.extend(f32_bytes(&rnd(dt, 63)));
+    let w = d.upload_u8(&wbytes).unwrap();
+    let st0 = rnd(qkv_ch * hist, 64);
+    let (sa, sb) = (up(&d, &st0), up(&d, &st0));
+    let (oa, ob) = (d.alloc_f32(qkv_ch).unwrap(), d.alloc_f32(qkv_ch).unwrap());
+    for step in 0..3u64 {
+        let x = up(&d, &rnd(qkv_ch, 70 + step));
+        let (b0, a0) = (rnd(dt, 80 + step), rnd(dt, 90 + step));
+        let (ba, aa, bb, ab) = (up(&d, &b0), up(&d, &a0), up(&d, &b0), up(&d, &a0));
+        let ok = d.gdn_prep_conv_l2(&x, &sa, &w, 0, &oa, qkv_ch as u32, kern as u32, hist as u32, n_group as u32,
+            hd as u32, 1e-6, &ba, &aa, dt_off, a_off, dt as u32).unwrap();
+        assert!(ok);
+        d.gdn_beta_gate_prep(&bb, &ab, &w, dt_off, a_off, dt as u32).unwrap();
+        d.depthwise_conv1d_step(&x, &sb, &w, 0, &ob, qkv_ch as u32, kern as u32, 1, hist as u32, true).unwrap();
+        d.gdn_l2_norm(&ob, 0, n_group as u32, hd as u32, 1e-6).unwrap();
+        d.gdn_l2_norm(&ob, (n_group * hd) as u32, n_group as u32, hd as u32, 1e-6).unwrap();
+        assert_bits(&format!("out step {step}"), &down(&d, &oa, qkv_ch), &down(&d, &ob, qkv_ch));
+        assert_bits(&format!("state step {step}"), &down(&d, &sa, qkv_ch * hist), &down(&d, &sb, qkv_ch * hist));
+        assert_bits(&format!("beta step {step}"), &down(&d, &ba, dt), &down(&d, &bb, dt));
+        assert_bits(&format!("alpha step {step}"), &down(&d, &aa, dt), &down(&d, &ab, dt));
+    }
+}
+
+/// router_topk (register path for n <= 256, shared-memory path above) picks what the host
+/// reference picks, lower index first on ties.
+#[test]
+fn router_topk_matches_reference_all_sizes() {
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for (n_expert, k, rows) in [(256usize, 8usize, 3usize), (100, 8, 2), (7, 4, 1), (300, 8, 2), (256, 32, 1)] {
+        let d = CudaMoeDevice::new(ord, 8, 1 << 16, 512, 512).unwrap();
+        let r = d.build_routed(1, n_expert, k, rows, &[]).unwrap();
+        let mut logits = rnd(n_expert * rows, n_expert as u64);
+        logits[3] = 2.5;
+        logits[n_expert - 2] = 2.5; // tie: the lower index wins
+        let gl = up(&d, &logits);
+        d.router_topk(&r, &gl, rows as u32).unwrap();
+        let (idx, w) = d.routed_selection(&r).unwrap();
+        for t in 0..rows {
+            let want = topk_softmax_ref(&logits[t * n_expert..(t + 1) * n_expert], k);
+            for (j, &(e, p)) in want.iter().enumerate() {
+                assert_eq!(idx[t * k + j] as usize, e, "n={n_expert} row {t} pick {j}");
+                assert!((w[t * k + j] - p).abs() < 1e-6, "n={n_expert} row {t} weight {j}");
+            }
+        }
+    }
+}

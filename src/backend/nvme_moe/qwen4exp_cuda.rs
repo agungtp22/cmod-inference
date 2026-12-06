@@ -1730,22 +1730,29 @@ mod imp {
                     };
                     let (beta, alpha) = (row(&b.gdn_beta, t, d.dt_rank), row(&b.gdn_alpha, t, d.dt_rank));
                     let conv = row(&b.gdn_qkv_conv, t, d.qkv_ch);
-                    m.gdn_beta_gate_prep(&beta, &alpha, w, ssm_dt.offset, ssm_a.offset, hp.ssm_dt_rank)?;
-                    m.depthwise_conv1d_step(
-                        &row(&b.gdn_qkv, t, d.qkv_ch),
-                        conv_state,
-                        w,
-                        ssm_conv1d.offset,
-                        &conv,
-                        d.qkv_ch as u32,
-                        hp.ssm_d_conv,
-                        1,
-                        hp.ssm_d_conv.saturating_sub(1),
-                        true,
-                    )?;
-                    // L2-normalise Q then K heads inside gdn_qkv_conv ([Q | K | V])
-                    m.gdn_l2_norm(&conv, 0, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps)?;
-                    m.gdn_l2_norm(&conv, k_floats, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps)?;
+                    let hist = hp.ssm_d_conv.saturating_sub(1);
+                    // beta/alpha prep, the conv step and the Q/K L2 norms in one launch if possible
+                    let fused = m.gdn_prep_conv_l2(&row(&b.gdn_qkv, t, d.qkv_ch), conv_state, w, ssm_conv1d.offset,
+                        &conv, d.qkv_ch as u32, hp.ssm_d_conv, hist, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps,
+                        &beta, &alpha, ssm_dt.offset, ssm_a.offset, hp.ssm_dt_rank)?;
+                    if !fused {
+                        m.gdn_beta_gate_prep(&beta, &alpha, w, ssm_dt.offset, ssm_a.offset, hp.ssm_dt_rank)?;
+                        m.depthwise_conv1d_step(
+                            &row(&b.gdn_qkv, t, d.qkv_ch),
+                            conv_state,
+                            w,
+                            ssm_conv1d.offset,
+                            &conv,
+                            d.qkv_ch as u32,
+                            hp.ssm_d_conv,
+                            1,
+                            hist,
+                            true,
+                        )?;
+                        // L2-normalise Q then K heads inside gdn_qkv_conv ([Q | K | V])
+                        m.gdn_l2_norm(&conv, 0, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps)?;
+                        m.gdn_l2_norm(&conv, k_floats, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps)?;
+                    }
                     let raw = row(&b.gdn_raw, t, d.d_inner);
                     m.gdn_recurrent_step(&conv, &beta, &alpha, ssm_state, &raw, hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state)?;
                     m.gdn_norm_gated_sigmoid(

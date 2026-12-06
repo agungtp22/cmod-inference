@@ -604,7 +604,62 @@ extern "C" __global__ void matvec_iq3_s_multi(MVM_ARGS, const uint* __restrict__
 // MoE router on the GPU: softmax over n logits, the k largest (ties -> lower index), weights
 // renormalised over the k (same as the host select_topk_softmax). One block of 256 threads,
 // n <= 1024, k <= 32.
+// router_topk_softmax for n <= 256: lane l keeps logits l, l+32, ... in registers instead of shared
+// memory (the shared-memory version is latency-bound: ~5 us on an RTX 3090 for n = 256, k = 8).
+// Same picks, tie order and summation order, so the results are bit-identical.
+__device__ __forceinline__ void router_topk_softmax_reg(const float* logits, uint n, uint k, uint* out_idx,
+                                                        float* out_w) {
+    const uint lane = threadIdx.x;
+    float v[8], orig[8];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) {
+        const uint i = lane + 32 * r;
+        orig[r] = i < n ? logits[i] : 0.0f;
+        v[r] = orig[r];
+    }
+    float my_v = 0.0f, mx = 0.0f;
+    uint my_i = 0;
+    for (uint step = 0; step < k; step++) {
+        float bv = -3.0e38f;
+        uint bi = 0xffffffffu;
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            const uint i = lane + 32 * r;
+            if (i < n && v[r] > bv) { bv = v[r]; bi = i; }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            uint oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (step == 0) mx = bv;
+        if (lane == step) { my_v = bv; my_i = bi; }
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (lane + 32 * r == bi) v[r] = -3.4e38f;  // taken
+        }
+    }
+    float part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; r++) {
+        if (lane + 32 * r < n) part += expf(orig[r] - mx);
+    }
+    const float sum_all = fmaxf(warp_sum(part), 1e-12f);
+    const float p = lane < k ? expf(my_v - mx) / sum_all : 0.0f;
+    const float sum_top = fmaxf(warp_sum(p), 6.1035156e-5f);
+    if (lane < k) {
+        out_idx[lane] = my_i;
+        out_w[lane] = p / sum_top;
+    }
+}
+
 extern "C" __global__ void router_topk_softmax(const float* logits, uint n, uint k, uint* out_idx, float* out_w) {
+    if (n <= 256) {
+        router_topk_softmax_reg(logits + (ulong)blockIdx.x * n, n, k, out_idx + (ulong)blockIdx.x * k,
+                                out_w + (ulong)blockIdx.x * k);
+        return;
+    }
     // One warp (n <= 1024, k <= 32): no block barriers, k rounds of shuffle argmax.
     __shared__ float s_v[1024];
     __shared__ float s_sel_v[32];
@@ -1559,4 +1614,42 @@ extern "C" __global__ void moe_tail_hc(const float* down, const float* w, uint k
         const float wc = 2.0f * safe_sigmoid(inject[c] / (float)hc);
         res_hc[(ulong)c * embd + i] += acc * wc;
     }
+}
+
+// ---- fused Gated DeltaNet input prep (one token) ----
+// Block b: depthwise_conv1d_step (+SiLU, dilation 1) of the head_dim channels of head b of
+// [Q | K | V], then for Q and K heads (b < 2*n_qk_heads) the head's L2 norm (gdn_l2_norm_heads);
+// block 0 also does gdn_beta_gate_prep. Launch qkv_ch / head_dim blocks of head_dim threads
+// (a power of two <= 256, >= dt_len). Same arithmetic order as the separate kernels.
+// (Fusing gdn_recurrent_step with gdn_norm_gated_sigmoid as one block per v-head was tried and
+// dropped: 32 blocks use only 32 SMs, no faster on the 3090 and slower on the 5080.)
+extern "C" __global__ void gdn_prep_conv_l2(const float* x, float* state, const uchar* w_raw, ulong conv_off,
+        float* out, uint kern, uint hist_len, uint n_qk_heads, float eps,
+        float* beta, float* alpha, ulong dt_off, ulong a_off, uint dt_len) {
+    __shared__ float sdata[256];
+    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockIdx.x == 0 && threadIdx.x < dt_len) {
+        const uint i = threadIdx.x;
+        const float* ssm_dt = (const float*)(w_raw + dt_off);
+        const float* ssm_a = (const float*)(w_raw + a_off);
+        beta[i] = safe_sigmoid(beta[i]);
+        alpha[i] = safe_softplus(alpha[i] + ssm_dt[i]) * ssm_a[i];
+    }
+    float* st = state + (ulong)c * hist_len;
+    const float* wc = (const float*)(w_raw + conv_off) + (ulong)c * kern;
+    const float x_cur = x[c];
+    float sum = 0.0f;
+    for (uint k = 0; k < kern; k++) {
+        const uint back = kern - 1 - k;
+        const float val = (back == 0) ? x_cur : st[hist_len - back];
+        sum += wc[k] * val;
+    }
+    for (uint j = 0; j + 1 < hist_len; j++) st[j] = st[j + 1];
+    if (hist_len > 0) st[hist_len - 1] = x_cur;
+    float v = sum * safe_sigmoid(sum);
+    if (blockIdx.x < 2 * n_qk_heads) {
+        const float tot = block_sum(v * v, sdata);
+        v *= rsqrtf(tot + eps);
+    }
+    out[c] = v;
 }

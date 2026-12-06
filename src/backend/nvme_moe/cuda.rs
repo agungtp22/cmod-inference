@@ -228,6 +228,7 @@ const KERNELS: &[&str] = &[
     "hc_up_mix_bf16",
     "hc_combine_rmsnorm",
     "moe_tail_hc",
+    "gdn_prep_conv_l2",
 ];
 
 /// Batched matvec entry points (`matvec_<kind>_b<N>`, N = 2..=8).
@@ -1431,6 +1432,27 @@ impl CudaMoeDevice {
             b.arg(&ba).arg(&aa).arg(w).arg(&dt_off).arg(&a_off).arg(&len);
         });
         Ok(())
+    }
+    /// For one token, in one launch: `gdn_beta_gate_prep(beta, alpha)`, the SiLU depthwise conv step
+    /// (dilation 1) of all `qkv_ch` channels of `x` into `out`, and the L2 norm of the first
+    /// `2*n_qk_heads` heads of `out` (Q then K). Returns false (nothing queued) when
+    /// `head_dim` is not a power of two in 32..=256, does not divide `qkv_ch` or is below `dt_len`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_prep_conv_l2(&self, x: &impl DevAddr, state: &impl DevAddr, w: &CudaSlice<u8>, conv_off: u64,
+                            out: &impl DevAddr, qkv_ch: u32, kern: u32, hist_len: u32, n_qk_heads: u32,
+                            head_dim: u32, eps: f32, beta: &impl DevAddr, alpha: &impl DevAddr, dt_off: u64,
+                            a_off: u64, dt_len: u32) -> Result<bool> {
+        if !head_dim.is_power_of_two() || !(32..=256).contains(&head_dim) || qkv_ch % head_dim != 0
+            || dt_len > head_dim || 2 * n_qk_heads * head_dim > qkv_ch
+        {
+            return Ok(false);
+        }
+        let (xa, sa, oa, ba, aa) = (x.addr(), state.addr(), out.addr(), beta.addr(), alpha.addr());
+        launch_k!(self, "gdn_prep_conv_l2", cfg1(qkv_ch / head_dim, head_dim), |b| {
+            b.arg(&xa).arg(&sa).arg(w).arg(&conv_off).arg(&oa).arg(&kern).arg(&hist_len).arg(&n_qk_heads)
+                .arg(&eps).arg(&ba).arg(&aa).arg(&dt_off).arg(&a_off).arg(&dt_len);
+        });
+        Ok(true)
     }
     pub fn gdn_recurrent_step(&self, qkv: &impl DevAddr, beta: &impl DevAddr, gate: &impl DevAddr,
                               state: &impl DevAddr, out: &impl DevAddr, num_k_heads: u32, num_v_heads: u32,
