@@ -313,6 +313,18 @@
       color: var(--muted); max-height: 280px; overflow-y: auto;
     }
 
+    details.web-box .web-steps { padding: 2px 12px 10px; display: flex; flex-direction: column; gap: 6px; }
+    .web-step { display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 500; }
+    .web-step a { color: inherit; }
+    .web-step .muted { margin-left: auto; font-weight: 400; font-size: 12px; }
+    .web-sources { display: flex; flex-direction: column; gap: 1px; margin: -2px 0 2px 22px; }
+    .web-sources a { display: flex; align-items: baseline; gap: 8px; text-decoration: none; color: var(--text); padding: 3px 6px; border-radius: 6px; }
+    .web-sources a:hover { background: var(--surface-2); }
+    .web-src-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+    .web-sources a .muted { flex: none; font-size: 11.5px; }
+    .msg-row.web-only .msg-actions { display: none; }
+    .msg-row.tool.web-hidden { display: none; }
+
     .code-wrap { margin: 10px 0 14px; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); background: var(--code-bg); }
     .code-head {
       display: flex; justify-content: space-between; align-items: center; padding: 4px 6px 4px 12px;
@@ -1522,7 +1534,7 @@ const DEFAULT_PREFS = {
   rf: 'text',
   schema: JSON.stringify(EXAMPLE_SCHEMA, null, 2),
   toolsOn: false,
-  webSearch: false,
+  webSearch: true, // the model searches on its own when it needs to (server must have a provider)
   toolsJson: '',
   toolChoice: 'auto',
   userPrompts: [],
@@ -1660,6 +1672,13 @@ function loadPrefs() {
   if (typeof prefs.sys === 'string') { prefs.defaultSystem = prefs.sys; delete prefs.sys; }
   if (!Array.isArray(prefs.userPrompts)) prefs.userPrompts = [];
   migrateMaxTok();
+  migrateWeb();
+}
+// Web search became on by default: turn it on once for prefs saved before.
+function migrateWeb() {
+  if (prefs.webV === 1) return;
+  prefs.webSearch = true;
+  prefs.webV = 1;
 }
 // The output slider used to stop at 8192 (default 2048): move old saved values to Max once.
 function migrateMaxTok() {
@@ -1732,6 +1751,7 @@ function applyParamUI() {
   $('tools-input').value = prefs.toolsJson;
   $('tool-choice').value = prefs.toolChoice;
   setThinking(!!prefs.think, false);
+  setWebSearch(!!prefs.webSearch, false);
   validateSchema();
   validateTools();
   renderPromptLib();
@@ -1896,7 +1916,7 @@ const WEB_TOOLS = [
 ];
 const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch']);
 const WEB_MAX_ROUNDS = 6;
-const web = { enabled: false, provider: null };
+const web = { enabled: false, provider: null, running: new Set() };
 function webActive() { return !!prefs.webSearch && web.enabled; }
 function setWebSearch(on, save = true) {
   prefs.webSearch = on;
@@ -1917,12 +1937,13 @@ async function loadWebStatus() {
   try {
     const s = await studioFetch('GET', '/studio/v1/web/status');
     web.enabled = !!s?.enabled;
-    web.provider = s?.provider || null;
+    web.provider = (s?.providers || []).join(' → ') || s?.provider || null;
   } catch (_) { web.enabled = false; }
   setWebSearch(!!prefs.webSearch, false);
 }
 function webSystemHint() {
-  const today = new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   return 'Today is ' + today + '. You can search the web with the web_search tool and read a page with web_fetch. '
     + 'Use them for recent events, facts you are unsure of, or when asked to look something up; '
     + 'then answer in the user\'s language and cite the sources you used as markdown links.';
@@ -1944,7 +1965,7 @@ async function execWebTool(tc) {
 async function runWebTools(thread, msg) {
   const v = cur(msg);
   if (!webActive() || v.error || v.meta === 'Stopped') return;
-  const calls = (v.toolCalls || []).filter((tc) => WEB_TOOL_NAMES.has(tc.name) && tc.id && !hasToolResult(thread, tc.id));
+  const calls = (v.toolCalls || []).filter((tc) => WEB_TOOL_NAMES.has(tc.name) && tc.id && !hasToolResult(thread, tc.id, msg));
   if (!calls.length) return;
   let rounds = 0;
   for (let i = thread.messages.length - 1; i >= 0 && thread.messages[i].role !== 'user'; i--) {
@@ -1952,7 +1973,10 @@ async function runWebTools(thread, msg) {
   }
   if (rounds > WEB_MAX_ROUNDS) { toast('Web search stopped after ' + WEB_MAX_ROUNDS + ' rounds', 'error'); return; }
   $('live-tps-pill').textContent = 'searching the web…';
-  const results = await Promise.all(calls.map(execWebTool));
+  calls.forEach((tc) => web.running.add(tc.id));
+  renderMessages();
+  let results;
+  try { results = await Promise.all(calls.map(execWebTool)); } finally { calls.forEach((tc) => web.running.delete(tc.id)); }
   // continue only in the chat on screen (runCompletion renders into it)
   if (state.abortCtrl || !thread.messages.includes(msg) || getActiveThread() !== thread) return;
   calls.forEach((tc, i) => submitToolResult(thread, msg, tc, results[i]));
@@ -2354,6 +2378,7 @@ async function loadServerPrefs() {
     prefs = { ...prefs, ...remote };
     if (!Array.isArray(prefs.userPrompts)) prefs.userPrompts = [];
     if (remote.maxTokV !== 2) { delete prefs.maxTokV; migrateMaxTok(); saveServerPrefs(); }
+    if (remote.webV !== 1) { delete prefs.webV; migrateWeb(); saveServerPrefs(); }
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch (_) {}
     applyAppearance();
     applyParamUI();
@@ -3027,6 +3052,8 @@ function createUserDom(thread, msg, idx) {
 }
 
 function createToolResultDom(thread, msg, idx) {
+  // web tool results are shown inside the assistant's web activity block
+  if (WEB_TOOL_NAMES.has(msg.name)) return { row: el('div', 'msg-row tool web-hidden') };
   const row = el('div', 'msg-row tool');
   const d = el('details');
   const s = el('summary');
@@ -3038,7 +3065,92 @@ function createToolResultDom(thread, msg, idx) {
   return { row };
 }
 
-function hasToolResult(thread, id) { return thread.messages.some((m) => m.role === 'tool' && m.toolCallId === id); }
+// The web tool calls of one assistant message as one activity block (like a thought block):
+// what was searched / read and the sources found, live while it runs.
+function toolResultFor(thread, msg, id) {
+  for (let j = thread.messages.indexOf(msg) + 1; j > 0 && thread.messages[j]?.role === 'tool'; j++) {
+    if (thread.messages[j].toolCallId === id) return thread.messages[j];
+  }
+  return null;
+}
+function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return u || ''; } }
+function parseSearchResults(text) {
+  const out = [];
+  const re = /^\[(\d+)\] (.*)\n(https?:\/\/\S+)/gm;
+  let m;
+  while ((m = re.exec(text || ''))) out.push({ title: m[2], url: m[3] });
+  return out;
+}
+function webActivityDom(thread, msg, calls, streaming) {
+  const box = el('details', 'think-box web-box');
+  const sum = el('summary');
+  const label = el('span', 't-label');
+  sum.append(icon('search', 'i sm'), label, icon('chev', 'i sm chev'));
+  const list = el('div', 'web-steps');
+  let pending = 0, sources = 0, queries = 0, pages = 0, reading = false;
+  for (const tc of calls) {
+    let args = {};
+    try { args = JSON.parse(tc.args || '{}'); } catch (_) {}
+    const res = tc.id ? toolResultFor(thread, msg, tc.id) : null;
+    const failed = !!res && /^Error/.test(res.content || '');
+    if (!res) { pending++; if (tc.name === 'web_fetch') reading = true; }
+    const step = el('div', 'web-step');
+    if (tc.name === 'web_search') {
+      queries++;
+      const found = res ? parseSearchResults(res.content) : [];
+      sources += found.length;
+      step.append(icon('search', 'i sm'), el('span', null, args.query || '…'));
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : found.length + ' results'));
+      list.append(step);
+      if (found.length) {
+        const srcs = el('div', 'web-sources');
+        for (const f of found) {
+          const a = el('a');
+          a.href = f.url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = f.url;
+          a.append(el('span', 'web-src-title', f.title), el('span', 'muted', hostOf(f.url)));
+          srcs.append(a);
+        }
+        list.append(srcs);
+      }
+    } else {
+      pages++;
+      const a = el('a', null, hostOf(args.url));
+      a.href = args.url || '#'; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = args.url || '';
+      step.append(icon('file', 'i sm'), el('span', null, 'Read'), a);
+      if (failed) step.append(el('span', 'muted', 'failed'));
+      list.append(step);
+    }
+  }
+  const live = pending > 0 && (streaming || calls.some((tc) => web.running.has(tc.id)));
+  if (live) label.textContent = reading ? 'Reading sources…' : 'Searching the web…';
+  else if (pending) label.textContent = 'Web search not run';
+  else {
+    const parts = [];
+    if (queries) parts.push(queries + (queries > 1 ? ' queries' : ' query'));
+    if (sources) parts.push(sources + ' sources');
+    if (pages) parts.push('read ' + pages + (pages > 1 ? ' pages' : ' page'));
+    label.textContent = (queries ? 'Searched the web' : 'Read the web') + (parts.length ? ' · ' + parts.join(' · ') : '');
+  }
+  box.classList.toggle('live', live);
+  box.append(sum, list);
+  if (pending && !live && !state.abortCtrl && webActive()) {
+    const b = el('button', 'btn sm primary');
+    b.append(icon('search', 'i sm'), 'Run');
+    b.addEventListener('click', (e) => { e.preventDefault(); runWebTools(thread, msg); });
+    list.append(b);
+    box.open = true;
+  }
+  return box;
+}
+
+// Results answering assistant message `msg`'s tool calls: the tool messages right after it (ids
+// alone are not enough: some servers reuse call ids across turns).
+function hasToolResult(thread, id, msg) {
+  for (let j = thread.messages.indexOf(msg) + 1; j > 0 && thread.messages[j]?.role === 'tool'; j++) {
+    if (thread.messages[j].toolCallId === id) return true;
+  }
+  return false;
+}
 
 function createAssistantDom(thread, msg, idx) {
   const row = el('div', 'msg-row assistant');
@@ -3087,7 +3199,11 @@ function createAssistantDom(thread, msg, idx) {
     if (key === lastTools) return;
     lastTools = key;
     toolsWrap.replaceChildren();
+    const webCalls = (v.toolCalls || []).filter((tc) => WEB_TOOL_NAMES.has(tc.name));
+    if (webCalls.length) toolsWrap.append(webActivityDom(thread, msg, webCalls, streaming));
+    row.classList.toggle('web-only', !v.text && webCalls.length > 0 && webCalls.length === (v.toolCalls || []).length);
     for (const tc of v.toolCalls || []) {
+      if (WEB_TOOL_NAMES.has(tc.name)) continue;
       const card = el('div', 'tool-card');
       const head = el('div', 'tool-head');
       head.append(icon('wrench', 'i sm'), 'Tool call ', el('code', null, tc.name || '…'), el('span', 'muted', tc.id || ''));
@@ -3096,9 +3212,7 @@ function createAssistantDom(thread, msg, idx) {
       const pre = el('pre');
       pre.append(highlight(pretty || '{}', 'json'));
       card.append(head, pre);
-      if (!streaming && tc.id && !hasToolResult(thread, tc.id) && WEB_TOOL_NAMES.has(tc.name) && webActive()) {
-        card.append(el('div', 'tool-form muted', tc.name === 'web_search' ? 'Searching the web…' : 'Reading the page…'));
-      } else if (!streaming && tc.id && !hasToolResult(thread, tc.id) && !state.abortCtrl) {
+      if (!streaming && tc.id && !hasToolResult(thread, tc.id, msg) && !state.abortCtrl) {
         const form = el('div', 'tool-form');
         const ta = el('textarea');
         ta.placeholder = 'Paste the result of ' + (tc.name || 'this tool') + ' (any text or JSON)…';
@@ -3125,7 +3239,7 @@ function createAssistantDom(thread, msg, idx) {
       if (isLast) {
         const b = el('button', 'btn sm');
         b.append(icon('play', 'i sm'), 'Continue');
-        b.addEventListener('click', () => sendText('Continue exactly where you left off.'));
+        b.addEventListener('click', () => continueMessage(thread, msg));
         n.append(b);
       }
       noticeSlot.append(n);
@@ -3267,7 +3381,7 @@ function submitToolResult(thread, assistantMsg, tc, content) {
   while (thread.messages[insertAt]?.role === 'tool') insertAt++;
   thread.messages.splice(insertAt, 0, { role: 'tool', toolCallId: tc.id, name: tc.name, content: content.trim() || '(empty result)' });
   saveThreads();
-  const pending = cur(assistantMsg).toolCalls.filter((t) => t.id && !hasToolResult(thread, t.id));
+  const pending = cur(assistantMsg).toolCalls.filter((t) => t.id && !hasToolResult(thread, t.id, assistantMsg));
   if (pending.length) { renderMessages(); return; }
   const next = { role: 'assistant', variants: [emptyVariant()], vi: 0 };
   thread.messages.push(next);
@@ -3381,12 +3495,23 @@ function setBusy(busy) {
   $('live-tps-pill').className = 'pill' + (busy ? ' live' : '');
 }
 
-async function runCompletion(thread, msg) {
+// Continues a reply cut at the output limit in the same message: its text goes back as the start
+// of the assistant turn (prefill) and the new tokens are appended to it.
+function continueMessage(thread, msg) {
+  if (state.abortCtrl) return;
+  if (!cur(msg).text) { sendText('Continue exactly where you left off.'); return; }
+  runCompletion(thread, msg, { cont: true });
+}
+async function runCompletion(thread, msg, opts = {}) {
   const idx = thread.messages.indexOf(msg);
   const ui = state.handles[idx];
   const v = cur(msg);
   const headers = authHeaders({ 'Content-Type': 'application/json', 'X-Cmod-Priority': prefs.lane });
   const reqBody = buildRequestBody(thread, idx);
+  if (opts.cont) {
+    reqBody.messages.push({ role: 'assistant', content: v.text });
+    v.finish = null;
+  }
   state.abortCtrl = new AbortController();
   setBusy(true);
   $('live-tps-pill').textContent = 'waiting…';
@@ -3462,6 +3587,10 @@ async function runCompletion(thread, msg) {
     }
     v.toolCalls = v.toolCalls.filter(Boolean);
     v.toolCalls.forEach((tc, i) => { if (!tc.id) tc.id = 'call_' + Date.now().toString(36) + '_' + i; });
+    // Keep call ids unique in the thread (results are paired with calls by id).
+    const usedIds = new Set();
+    thread.messages.forEach((m) => { if (m !== msg && m.role === 'assistant') (m.variants || []).forEach((x) => (x.toolCalls || []).forEach((t) => usedIds.add(t.id))); });
+    v.toolCalls.forEach((tc, i) => { while (usedIds.has(tc.id)) tc.id += '_' + Date.now().toString(36) + i; usedIds.add(tc.id); });
     if (v.thinking && !v.thinkSecs) v.thinkSecs = (performance.now() - t0) / 1000;
     const totalSec = Math.max((performance.now() - t0) / 1000, 0.01);
     const outTok = usage?.completion_tokens ?? chunkTokens;

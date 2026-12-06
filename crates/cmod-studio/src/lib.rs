@@ -259,11 +259,34 @@ mod tests {
             db: None,
             db_error: None,
             api_keys: vec![],
-            web: web::WebConfig { provider: Some(web::Provider::Searxng(format!("http://{addr}"))) },
+            web: web::WebConfig {
+                // the unreachable second provider is never asked: the first one has results
+                providers: vec![web::Provider::Searxng(format!("http://{addr}")), web::Provider::Searxng("http://127.0.0.1:9".into())],
+            },
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust", "max_results": 1}))).await;
         assert_eq!(s, StatusCode::OK, "{r}");
         assert_eq!(r["provider"], "searxng");
         assert_eq!(r["results"], json!([{ "title": "About rust", "url": "https://one.example/", "snippet": "first hit" }]));
+
+        // A provider that is down is skipped for the next one; all down is an error.
+        let app = router_with(Studio {
+            db: None,
+            db_error: None,
+            api_keys: vec![],
+            web: web::WebConfig {
+                providers: vec![web::Provider::Searxng("http://127.0.0.1:9".into()), web::Provider::Searxng(format!("http://{addr}"))],
+            },
+        });
+        let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
+        assert_eq!((s, r["results"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)));
+        let app = router_with(Studio {
+            db: None,
+            db_error: None,
+            api_keys: vec![],
+            web: web::WebConfig { providers: vec![web::Provider::Searxng("http://127.0.0.1:9".into())] },
+        });
+        let (s, _) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
     }
 }

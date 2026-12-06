@@ -1,8 +1,8 @@
 //! `/studio/v1/web/*`: web search and page reading for the UI's built-in `web_search` and
 //! `web_fetch` tools.
 //!
-//! Search goes through an official search API configured on the server (no scraping), the first
-//! one set of:
+//! Search goes through the official search APIs configured on the server (no scraping), tried
+//! in this order until one answers with results:
 //! - `CMOD_SEARXNG_URL`: a SearXNG instance (JSON format enabled), e.g. `http://localhost:8888`;
 //! - `CMOD_BRAVE_API_KEY`: Brave Search API;
 //! - `CMOD_TAVILY_API_KEY`: Tavily.
@@ -51,23 +51,30 @@ impl Provider {
 
 #[derive(Debug, Clone, Default)]
 pub struct WebConfig {
-    pub provider: Option<Provider>,
+    /// Configured providers, in the order they are tried.
+    pub providers: Vec<Provider>,
 }
 
 impl WebConfig {
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let provider = var("CMOD_SEARXNG_URL")
-            .map(|u| Provider::Searxng(u.trim_end_matches('/').to_string()))
-            .or_else(|| var("CMOD_BRAVE_API_KEY").map(Provider::Brave))
-            .or_else(|| var("CMOD_TAVILY_API_KEY").map(Provider::Tavily));
-        match &provider {
-            Some(p) => tracing::info!(provider = p.name(), "cmod-studio: web search aktif"),
-            None => tracing::info!(
+        let providers: Vec<Provider> = [
+            var("CMOD_SEARXNG_URL").map(|u| Provider::Searxng(u.trim_end_matches('/').to_string())),
+            var("CMOD_BRAVE_API_KEY").map(Provider::Brave),
+            var("CMOD_TAVILY_API_KEY").map(Provider::Tavily),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if providers.is_empty() {
+            tracing::info!(
                 "cmod-studio: web search nonaktif (set CMOD_SEARXNG_URL, CMOD_BRAVE_API_KEY atau CMOD_TAVILY_API_KEY)"
-            ),
+            );
+        } else {
+            let names: Vec<&str> = providers.iter().map(Provider::name).collect();
+            tracing::info!(providers = %names.join(" > "), "cmod-studio: web search aktif");
         }
-        Self { provider }
+        Self { providers }
     }
 }
 
@@ -93,8 +100,8 @@ fn upstream(e: impl std::fmt::Display) -> ApiError {
 
 pub async fn status(State(s): State<Arc<Studio>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     s.tenant(&headers)?;
-    let p = s.web.provider.as_ref();
-    Ok(Json(json!({ "enabled": p.is_some(), "provider": p.map(|p| p.name()) })))
+    let names: Vec<&str> = s.web.providers.iter().map(Provider::name).collect();
+    Ok(Json(json!({ "enabled": !names.is_empty(), "provider": names.first(), "providers": names })))
 }
 
 #[derive(Deserialize)]
@@ -109,20 +116,36 @@ pub async fn search(
     Json(req): Json<SearchReq>,
 ) -> ApiResult<Json<Value>> {
     s.tenant(&headers)?;
-    let Some(provider) = s.web.provider.clone() else {
+    if s.web.providers.is_empty() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable_error",
             "web search is not configured on the server (CMOD_SEARXNG_URL, CMOD_BRAVE_API_KEY or CMOD_TAVILY_API_KEY)",
         ));
-    };
+    }
     let query = req.query.trim();
     if query.is_empty() || query.chars().count() > 400 {
         return Err(ApiError::bad_request("query must be 1-400 characters"));
     }
     let n = req.max_results.unwrap_or(5).clamp(1, MAX_RESULTS);
-    let results = run_search(&provider, query, n).await?;
-    Ok(Json(json!({ "provider": provider.name(), "query": query, "results": results })))
+    // First provider that answers with results; the last error if none does.
+    let (mut last_err, mut answered) = (None, false);
+    for provider in &s.web.providers {
+        match run_search(provider, query, n).await {
+            Ok(results) if !results.is_empty() => {
+                return Ok(Json(json!({ "provider": provider.name(), "query": query, "results": results })));
+            }
+            Ok(_) => answered = true,
+            Err(e) => {
+                tracing::warn!(provider = provider.name(), "web search gagal: {}", e.message());
+                last_err = Some(e);
+            }
+        }
+    }
+    match last_err {
+        Some(e) if !answered => Err(e),
+        _ => Ok(Json(json!({ "provider": Value::Null, "query": query, "results": [] }))),
+    }
 }
 
 async fn run_search(provider: &Provider, query: &str, n: u32) -> ApiResult<Vec<SearchResult>> {
