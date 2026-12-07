@@ -20,6 +20,7 @@ pub mod placement;
 pub mod quant;
 pub mod qwen4exp;
 pub mod qwen4exp_common;
+pub mod vision;
 #[cfg(feature = "nvme-cuda")]
 pub mod qwen4exp_cuda;
 

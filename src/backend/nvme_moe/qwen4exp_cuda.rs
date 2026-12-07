@@ -23,7 +23,7 @@ mod imp {
     use std::collections::HashMap;
     use std::fs::File;
     use std::os::unix::fs::FileExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::sync::Arc;
     use std::time::Instant;
@@ -39,12 +39,21 @@ mod imp {
     use tracing::{debug, info, warn};
 
     use crate::backend::nvme_moe::qwen4exp_common::{
-        dequant_ple_row, format_qwen4, is_qwen4_template, qwen4_continues_assistant, pick_pair, IndexerParams, IndexerState, LayerPack,
+        dequant_ple_row, format_qwen4, format_qwen4_media, is_qwen4_template, qwen4_continues_assistant, qwen4_request_images,
+        pick_pair, IndexerParams, IndexerState, LayerPack,
     };
+    use crate::backend::nvme_moe::vision::{MmPrompt, MEDIA_MARKER};
+    #[cfg(feature = "multimodal")]
+    use crate::backend::nvme_moe::vision::VisionEncoder;
+    /// The mmproj encoder (vision input), when built with `multimodal`.
+    #[cfg(feature = "multimodal")]
+    type Vision = Arc<VisionEncoder>;
+    #[cfg(not(feature = "multimodal"))]
+    type Vision = ();
 
     use crate::backend::nvme_moe::cache::{ExpertCacheStats, ExpertKey, NvmeExpertCache, SlotTensorOffsets};
     use crate::backend::nvme_moe::cuda::{
-        at, logits_topk_cand_len, At, CudaMoeDevice, DevAddr, KvPages, PinnedBuf, PinnedF32, RoutedExperts, LOGITS_TOPK,
+        at, logits_topk_cand_len, At, CudaMoeDevice, DevAddr, KvPages, PinnedBuf, RopePos, PinnedF32, RoutedExperts, LOGITS_TOPK,
     };
     use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan, TensorSliceRef};
     use crate::backend::nvme_moe::placement::{self, Assignment, GpuOrder, LayerSplit};
@@ -176,6 +185,10 @@ mod imp {
         ple_head_dim: usize,
         ple_conv_kernel: u32,
         ple_eos_token_id: i64,
+        /// Token id of image tokens (0: none).
+        image_token_id: u32,
+        /// Packed M-RoPE sections (0: plain RoPE), see `RopePos`.
+        rope_sect: u32,
         ple_layer_multipliers: Vec<u64>,
         ple_head_vocab_sizes: Vec<u64>,
         ple_head_offsets: Vec<u64>,
@@ -187,10 +200,12 @@ mod imp {
 
     /// Rows (tokens) one forward step can carry: decode rows of every active sequence plus a
     /// chunk of one or more prompts being prefilled.
-    const STEP_ROWS: usize = 32;
+    const STEP_ROWS: usize = 512;
     /// Sequence groups whose steps are in flight at the same time (with the layers split over
     /// two GPUs, one group's step runs on one GPU while the other's runs on the other).
     const N_GROUPS: usize = 2;
+    /// Consecutive rows of one sequence from which the GDN state update runs as one launch.
+    const GDN_MULTI_MIN: usize = 8;
     /// Rows of the step buffers: one `STEP_ROWS` region per group.
     const BUF_ROWS: usize = STEP_ROWS * N_GROUPS;
     /// KV cells per page of the shared KV pool (`1 << KV_PAGE_SHIFT`).
@@ -593,12 +608,99 @@ mod imp {
 
     struct GenJob {
         req: CanonicalRequest,
+        /// The prompt with its images already encoded (requests with images).
+        mm: Option<Arc<MmPrompt>>,
         tx: mpsc::UnboundedSender<Result<CanonicalStreamEvent>>,
     }
 
     pub struct Qwen4ExpCudaBackend {
         inner: Arc<Qwen4EngineInner>,
         worker_tx: std::sync::mpsc::Sender<GenJob>,
+        vision: Option<Vision>,
+    }
+
+    /// mmproj file to load: `--mmproj`, else an `mmproj*.gguf` next to the model.
+    fn find_mmproj(cfg: &BackendConfig, model: &Path) -> Option<PathBuf> {
+        let explicit = cfg.mmproj_path.trim();
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+        let dir = model.parent()?;
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.starts_with("mmproj") && n.ends_with(".gguf")
+                })
+            })
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    }
+
+    /// Loads the vision encoder on the engine GPU with the most free VRAM (after the model and
+    /// the runtime state took theirs). Failures leave the engine text-only.
+    #[cfg(feature = "multimodal")]
+    fn load_vision(inner: &Qwen4EngineInner, cfg: &BackendConfig) -> Option<Vision> {
+        let path = find_mmproj(cfg, Path::new(cfg.model_path.trim()))?;
+        if inner.hparams.image_token_id == 0 {
+            warn!(mmproj = %path.display(), "model tanpa image_token_id: mmproj diabaikan");
+            return None;
+        }
+        let ords: Vec<usize> = inner.gpus.iter().map(|g| g.ordinal).collect();
+        let gpu = crate::backend::nvme_moe::cuda::probe_gpus(Some(&ords))
+            .ok()
+            .and_then(|v| v.into_iter().max_by_key(|g| g.free_bytes).map(|g| g.ordinal))
+            .unwrap_or(ords[0]);
+        match VisionEncoder::load(&path, Path::new(cfg.model_path.trim()), gpu, inner.hparams.n_embd as usize,
+                                  inner.hparams.image_token_id) {
+            Ok(v) => Some(Arc::new(v)),
+            Err(e) => {
+                warn!(mmproj = %path.display(), "vision (mmproj) tidak aktif: {e:#}");
+                None
+            }
+        }
+    }
+    #[cfg(not(feature = "multimodal"))]
+    fn load_vision(_inner: &Qwen4EngineInner, cfg: &BackendConfig) -> Option<Vision> {
+        if find_mmproj(cfg, Path::new(cfg.model_path.trim())).is_some() {
+            warn!("mmproj ditemukan tapi binary dibangun tanpa fitur `multimodal`: input gambar tidak aktif");
+        }
+        None
+    }
+
+    /// Builds the prompt of a request with images and encodes them (blocking: ViT on a GPU).
+    #[cfg(feature = "multimodal")]
+    fn prepare_mm(inner: &Qwen4EngineInner, vision: Option<&Vision>, req: &CanonicalRequest) -> Result<MmPrompt> {
+        use base64::Engine as _;
+        let Some(v) = vision else {
+            bail!("model ini belum mendukung gambar: jalankan server dengan --mmproj <mmproj.gguf>");
+        };
+        if !inner.hparams.qwen4_template {
+            bail!("input gambar butuh template Qwen4");
+        }
+        let images = qwen4_request_images(req)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, b64))| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| anyhow!("gambar {} bukan base64 yang valid: {e}", i + 1))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let prompt = format_qwen4_media(req, Some(MEDIA_MARKER));
+        let t0 = Instant::now();
+        let mm = v.prepare(&prompt, &images)?;
+        info!(images = images.len(), image_tokens = mm.images.iter().map(|i| i.1).sum::<usize>(), prompt = mm.tokens.len(),
+              ms = t0.elapsed().as_millis() as u64, "gambar di-encode (mmproj)");
+        Ok(mm)
+    }
+    #[cfg(not(feature = "multimodal"))]
+    fn prepare_mm(_inner: &Qwen4EngineInner, _vision: Option<&Vision>, _req: &CanonicalRequest) -> Result<MmPrompt> {
+        bail!("binary ini dibangun tanpa fitur `multimodal`: input gambar tidak didukung")
     }
 
     fn read_tensor_as_f32_bytes(files: &[File], info: &GgufTensorInfo) -> Result<Vec<u8>> {
@@ -868,6 +970,17 @@ mod imp {
             let ple_head_dim = get_u32("qwen4exp.embedding_length_per_layer_input", 160) as usize;
             let ple_conv_kernel = get_u32("qwen4exp.ple.conv_kernel", 4);
             let ple_eos_token_id = get_u32("qwen4exp.ple.eos_token_id", 248044) as i64;
+            // Image tokens (vision input) carry this id; PLE uses it for them as llama.cpp does.
+            let image_token_id = get_u32("qwen4exp.ple.image_token_id", 0);
+            // M-RoPE t/h/w section sizes, packed for the rope kernels (`RopePos::sect`).
+            let rope_sect = {
+                let s = idx.kv.get("qwen4exp.rope.dimension_sections").and_then(|v| v.as_u64_vec()).unwrap_or_default();
+                if s.len() >= 3 && s[..3].iter().all(|&x| x < 256) && s[..3].iter().any(|&x| x > 0) {
+                    (s[0] | (s[1] << 8) | (s[2] << 16)) as u32
+                } else {
+                    0
+                }
+            };
             let qwen4_template = idx
                 .kv
                 .get("tokenizer.chat_template")
@@ -978,6 +1091,8 @@ mod imp {
                 ple_head_dim,
                 ple_conv_kernel,
                 ple_eos_token_id,
+                image_token_id,
+                rope_sect,
                 ple_layer_multipliers,
                 ple_head_vocab_sizes,
                 ple_head_offsets,
@@ -1034,6 +1149,56 @@ mod imp {
             let n_gpu = assignments.len();
             let free_mb: HashMap<usize, usize> =
                 cands.iter().map(|c| (c.ordinal, c.free_bytes / (1024 * 1024))).collect();
+            // Room left for the expert cache on GPU `i` after its resident set, and the MB needed to
+            // hold every expert of its layers (the condition for GPU-side routing).
+            let room_need = |a: &placement::Assignment, i: usize| -> (usize, usize) {
+                let (is_first, is_last) = (i == 0, i + 1 == n_gpu);
+                let mtp_here = if mtp_on_last { is_last } else { is_first };
+                let mtp_bytes = match (&mtp_idx, mtp_here) {
+                    (Some(ix), true) => estimate_mtp_bytes(&plan, &hparams, ix, is_first, is_last, n_slots),
+                    _ => 0,
+                };
+                let resident = estimate_gpu_resident_bytes(&plan, &hparams, a, is_first, is_last, n_slots, n_copies, logit_rows)
+                    + mtp_bytes;
+                let free = *free_mb.get(&a.ordinal).unwrap_or(&0);
+                let room = free.saturating_sub(GPU_RESERVE_MB + resident.div_ceil(1 << 20));
+                let need = (a.n_layers * plan.expert_count * NvmeExpertCache::slot_bytes_for(&plan)).div_ceil(1 << 20);
+                (room.min(a.cache_mb), need)
+            };
+            // Auto split: if a GPU cannot hold all of its layers' experts (GPU routing off there) but a
+            // neighbour has room to spare, shift boundary layers to that neighbour.
+            if matches!(LayerSplit::parse(&gpu_opts.layer_split)?, LayerSplit::Auto) && n_gpu > 1 {
+                for _ in 0..n_layer {
+                    let rn: Vec<(usize, usize)> = assignments.iter().enumerate().map(|(i, a)| room_need(a, i)).collect();
+                    let Some(i) = (0..n_gpu).find(|&i| rn[i].0 < rn[i].1 && assignments[i].n_layers > 1) else { break };
+                    let mut moved = false;
+                    for j in [i.wrapping_sub(1), i + 1] {
+                        if j >= n_gpu || rn[j].0 < rn[j].1 {
+                            continue;
+                        }
+                        let mut trial = assignments.clone();
+                        if j < i {
+                            trial[i].first_layer += 1;
+                            trial[j].end_layer += 1;
+                        } else {
+                            trial[i].end_layer -= 1;
+                            trial[j].first_layer -= 1;
+                        }
+                        trial[i].n_layers -= 1;
+                        trial[j].n_layers += 1;
+                        let (r, n) = room_need(&trial[j], j);
+                        if r >= n {
+                            info!(from = assignments[i].ordinal, to = assignments[j].ordinal, "Geser 1 layer agar semua expert muat di VRAM");
+                            assignments = trial;
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if !moved {
+                        break;
+                    }
+                }
+            }
             for (i, a) in assignments.iter_mut().enumerate() {
                 let (is_first, is_last) = (i == 0, i + 1 == n_gpu);
                 let mtp_here = if mtp_on_last { is_last } else { is_first };
@@ -1611,7 +1776,8 @@ mod imp {
                 .spawn(move || worker_loop(w_inner, worker_rx, slots))
                 .context("gagal membuat worker thread qwen4exp-cuda")?;
 
-            Ok(Self { inner, worker_tx })
+            let vision = load_vision(&inner, cfg);
+            Ok(Self { inner, worker_tx, vision })
         }
     }
 
@@ -1631,6 +1797,20 @@ mod imp {
         cur: usize,
         /// Prefix-cache snapshot (see `PrefixEntry`); `None` when prefix caching is off.
         snap: Option<StateSnapshot>,
+        /// Images of the slot's sequence: their embeddings and the M-RoPE positions of its
+        /// prompt (`None`: text only, rope position = cell).
+        mm: Option<Arc<MmPrompt>>,
+    }
+
+    /// Rope position of cell `c` of the slot's sequence.
+    fn rope_pos(hp: &Qwen4Hparams, st: &SeqState, c: u32) -> RopePos {
+        match &st.mm {
+            None => RopePos::plain(c),
+            Some(m) => {
+                let [t, h, w] = m.rope_at(c as usize);
+                RopePos { t, h, w, sect: hp.rope_sect }
+            }
+        }
     }
 
     /// One copy of a slot's recurrent state taken at a prompt position: GDN conv/ssm and PLE
@@ -1739,7 +1919,7 @@ mod imp {
         } else {
             None
         };
-        Ok(SeqState { layers, ple, indexer, cur: 0, snap })
+        Ok(SeqState { layers, ple, indexer, cur: 0, snap, mm: None })
     }
 
     /// Copies the slot's live state (copy `cur`) into its snapshot, queued on each GPU after the
@@ -2062,6 +2242,9 @@ mod imp {
         /// PLE n-gram windows (`rows × ple_ngram_size`) and embeddings (`rows × n_embd`).
         ple_win: Vec<i64>,
         ple_pin: PinnedBuf<f32>,
+        /// Image-token input embeddings of the step's rows (`STEP_ROWS × n_embd`), copied over the
+        /// token embedding of those rows.
+        emb_pin: PinnedBuf<f32>,
         /// Sampling candidates of the logits rows, in row order: `n_logits × LOGITS_TOPK`.
         top_v: PinnedBuf<f32>,
         top_i: PinnedBuf<u32>,
@@ -2080,6 +2263,7 @@ mod imp {
                 rows: Vec::with_capacity(STEP_ROWS),
                 ple_win: vec![0; STEP_ROWS * hp.ple_ngram_size.max(1)],
                 ple_pin: m.alloc_pinned::<f32>(STEP_ROWS * d.embd)?,
+                emb_pin: m.alloc_pinned::<f32>(STEP_ROWS * d.embd)?,
                 top_v: m.alloc_pinned::<f32>(inner.logit_rows * LOGITS_TOPK)?,
                 top_i: m.alloc_pinned::<u32>(inner.logit_rows * LOGITS_TOPK)?,
                 n_logits: 0,
@@ -2133,13 +2317,15 @@ mod imp {
             let Some(st) = slots[r.slot].indexer[l].as_ref() else {
                 bail!("layer {l}: slot {} tanpa cache indexer", r.slot);
             };
-            m.idx_push(&row(&kreg, t, d.idx_hd), &st.ring, &st.pooled, &layer.buf, ix.k_norm.offset, r.pos, kp, hd,
+            // the pooled key of a completed block is roped at its first token's position
+            let bpos = rope_pos(hp, &slots[r.slot], (r.pos + 1).saturating_sub(kp));
+            m.idx_push(&row(&kreg, t, d.idx_hd), &st.ring, &st.pooled, &layer.buf, ix.k_norm.offset, r.pos, bpos, kp, hd,
                        ip.n_rot, ip.rope_base, ip.eps)?;
             if !IndexerState::needs_selection(ip, r.pos) {
                 continue;
             }
             let q = row(&b.idx_q, t, d.idx_q);
-            m.head_norm_rope(&q, &layer.buf, Some(ix.q_norm.offset), nh, hd, r.pos, hp.rope_base, hp.rms_eps, true,
+            m.head_norm_rope(&q, &layer.buf, Some(ix.q_norm.offset), nh, hd, rope_pos(hp, &slots[r.slot], r.pos), hp.rope_base, hp.rms_eps, true,
                              hp.n_rot)?;
             let n_vis = (r.pos + 1) / kp;
             m.idx_score(&q, &st.pooled, &g.idx_scores, n_vis, nh, hd, scale)?;
@@ -2217,12 +2403,11 @@ mod imp {
                 mvr_segs(m, w, &[(ssm_beta, &b.gdn_beta, d.dt_rank), (ssm_alpha, &b.gdn_alpha, d.dt_rank)], &b.hc_mixed, d.embd, n)?;
                 let k_floats = hp.ssm_n_group * hp.ssm_d_state;
                 for (t, r) in rows.iter().enumerate() {
-                    let LayerRuntimeState::Gdn { conv_state, ssm_state } = &slots[r.slot].layers[l] else {
+                    let LayerRuntimeState::Gdn { conv_state, .. } = &slots[r.slot].layers[l] else {
                         bail!("Mismatch runtime state untuk layer {l}");
                     };
                     let cur = slots[r.slot].cur;
                     let (conv_in, conv_out) = st_io(conv_state, se.conv, t, cur);
-                    let (ssm_in, ssm_out) = st_io(ssm_state, se.ssm, t, cur);
                     let (beta, alpha) = (row(&b.gdn_beta, t, d.dt_rank), row(&b.gdn_alpha, t, d.dt_rank));
                     let conv = row(&b.gdn_qkv_conv, t, d.qkv_ch);
                     let hist = hp.ssm_d_conv.saturating_sub(1);
@@ -2249,19 +2434,44 @@ mod imp {
                         m.gdn_l2_norm(&conv, 0, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps)?;
                         m.gdn_l2_norm(&conv, k_floats, hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps)?;
                     }
-                    let raw = row(&b.gdn_raw, t, d.d_inner);
-                    m.gdn_recurrent_step(&conv, &beta, &alpha, &ssm_in, &ssm_out, &raw, hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state)?;
-                    m.gdn_norm_gated_sigmoid(
-                        &raw,
-                        w,
-                        ssm_norm.offset,
-                        &row(&b.gdn_z, t, d.d_inner),
-                        &row(&b.gdn_normed, t, d.d_inner),
-                        hp.ssm_dt_rank,
-                        hp.ssm_d_state,
-                        hp.rms_eps,
-                    )?;
                 }
+                // Recurrent state update: a run of >= GDN_MULTI_MIN consecutive rows of one sequence
+                // (a prompt chunk) keeps the state on chip and writes only its final copy; shorter
+                // runs (decode, MTP verify) keep one step per row, so every row's state copy exists.
+                let mut t0 = 0usize;
+                while t0 < n {
+                    let slot = rows[t0].slot;
+                    let mut t1 = t0 + 1;
+                    while t1 < n && rows[t1].slot == slot && ri[t1] == ri[t1 - 1] + 1 {
+                        t1 += 1;
+                    }
+                    let LayerRuntimeState::Gdn { ssm_state, .. } = &slots[slot].layers[l] else {
+                        bail!("Mismatch runtime state untuk layer {l}");
+                    };
+                    let cur = slots[slot].cur;
+                    let run = t1 - t0;
+                    let multi = run >= GDN_MULTI_MIN && {
+                        let ssm_in = st_io(ssm_state, se.ssm, t0, cur).0;
+                        let ssm_last = at(ssm_state, (cur + ri[t0] + run) % nc * se.ssm);
+                        m.gdn_recurrent_multi(&row(&b.gdn_qkv_conv, t0, d.qkv_ch), d.qkv_ch as u32,
+                            &row(&b.gdn_beta, t0, d.dt_rank), &row(&b.gdn_alpha, t0, d.dt_rank), d.dt_rank as u32,
+                            &ssm_in, &ssm_last, &row(&b.gdn_raw, t0, d.d_inner), d.d_inner as u32,
+                            hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state, run as u32)?
+                    };
+                    if !multi {
+                        for t in t0..t1 {
+                            let (ssm_in, ssm_out) = st_io(ssm_state, se.ssm, t, cur);
+                            let (beta, alpha) = (row(&b.gdn_beta, t, d.dt_rank), row(&b.gdn_alpha, t, d.dt_rank));
+                            let conv = row(&b.gdn_qkv_conv, t, d.qkv_ch);
+                            let raw = row(&b.gdn_raw, t, d.d_inner);
+                            m.gdn_recurrent_step(&conv, &beta, &alpha, &ssm_in, &ssm_out, &raw, hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state)?;
+                        }
+                    }
+                    t0 = t1;
+                }
+                // Gated norm of every row at once (rows are contiguous groups of the same norm)
+                m.gdn_norm_gated_sigmoid(&b.gdn_raw, w, ssm_norm.offset, &b.gdn_z, &b.gdn_normed,
+                    hp.ssm_dt_rank * nn, hp.ssm_d_state, hp.rms_eps)?;
                 mvr(m, w, ssm_out, &b.gdn_normed, d.d_inner, &b.blk_out, d.embd, n)?;
             }
             LayerAttnKind::Qsa { wq, wk, wv, wo, q_norm, k_norm, indexer } => {
@@ -2297,12 +2507,12 @@ mod imp {
                         &row(&b.qsa_gate, t, d.q_dim),
                         hp.n_head,
                         hp.head_dim,
-                        r.pos,
+                        rope_pos(hp, &slots[r.slot], r.pos),
                         hp.n_rot,
                         hp.rope_base,
                         hp.rms_eps,
                     )?;
-                    m.head_norm_rope(&kk, w, Some(k_norm.offset), hp.n_head_kv, hp.head_dim, r.pos, hp.rope_base, hp.rms_eps, true, hp.n_rot)?;
+                    m.head_norm_rope(&kk, w, Some(k_norm.offset), hp.n_head_kv, hp.head_dim, rope_pos(hp, &slots[r.slot], r.pos), hp.rope_base, hp.rms_eps, true, hp.n_rot)?;
                     m.kv_store_f16(&kk, &vv, k_buf, v_buf, hp.n_head_kv, hp.head_dim, *max_seq, r.pos, pages)?;
                     match n_sel[t] {
                         Some(k) => m.gqa_attention_f16_sel(
@@ -2495,6 +2705,13 @@ mod imp {
             let v0 = g0.bufs.view(r0);
             for (t, r) in mrows.iter().enumerate() {
                 g0.dev.embed_row(inner.tok_embd_type, &inner.tok_embd_buf, &row(&v0.tok_x, t, v0.d.embd), r.tok, hp.n_embd, 1.0)?;
+                // image tokens: the vision encoder's embedding instead (queued after the token
+                // embedding; the staging rows are free again once this group's step completed)
+                if let Some(e) = slots[r.slot].mm.as_ref().and_then(|m| m.embd_at(r.pos as usize, v0.d.embd)) {
+                    let off = (t0 + t) * v0.d.embd;
+                    grp.emb_pin.as_mut_slice()[off..off + v0.d.embd].copy_from_slice(e);
+                    g0.dev.htod_pinned_async(&grp.emb_pin, off, v0.d.embd, &row(&v0.tok_x, t, v0.d.embd))?;
+                }
             }
             g0.dev.hc_init_rows(&v0.tok_x, &v0.res_hc, hp.n_embd, hp.hc, nm as u32)?;
 
@@ -2825,6 +3042,8 @@ mod imp {
         cached: usize,
         /// Prompt position to snapshot the state at for the prefix cache (0: none, or taken).
         snap_at: usize,
+        /// The prompt's images (also on the slot's `SeqState`); its `key` is the cache key.
+        mm: Option<Arc<MmPrompt>>,
         max_new: usize,
         output_count: u64,
         temperature: f64,
@@ -2884,22 +3103,27 @@ mod imp {
     ) -> Option<ActiveSeq> {
         let started = Instant::now();
         let req = job.req;
+        let mm = job.mm;
         let lane = lane_name(req.priority);
         let mut slot = free[0];
         let mut cached = 0usize;
         let mut setup = || -> Result<Vec<u32>> {
-            let prompt = if inner.hparams.qwen4_template { format_qwen4(&req) } else { format_qwen_chatml(&req) };
-            tracing::debug!(%prompt, "qwen4exp prompt");
-            let ids: Vec<u32> =
-                inner.vocab_model.vocab().tokenize(prompt.as_bytes(), false, true).iter().map(|t| t.0 as u32).collect();
+            let ids: Vec<u32> = if let Some(m) = &mm {
+                m.tokens.clone()
+            } else {
+                let prompt = if inner.hparams.qwen4_template { format_qwen4(&req) } else { format_qwen_chatml(&req) };
+                tracing::debug!(%prompt, "qwen4exp prompt");
+                inner.vocab_model.vocab().tokenize(prompt.as_bytes(), false, true).iter().map(|t| t.0 as u32).collect()
+            };
             if ids.is_empty() {
                 bail!("Prompt kosong setelah tokenisasi");
             }
             if ids.len() + 1 >= inner.hparams.max_ctx as usize {
                 bail!("context_length_exceeded");
             }
-            let (si, at) = pick_slot(kv, free, &ids);
+            let (si, at) = pick_slot(kv, free, mm.as_ref().map_or(&ids[..], |m| &m.key[..]));
             slot = si;
+            slots[si].mm = mm.clone();
             if at > 0 {
                 restore_snapshot(inner, &mut slots[si])?;
                 if let Some(e) = kv.cache[si].as_mut() {
@@ -2973,6 +3197,7 @@ mod imp {
             fed: cached,
             cached,
             snap_at,
+            mm,
             max_new,
             output_count: 0,
             temperature: req.sampling.temperature.unwrap_or(0.2),
@@ -3499,8 +3724,8 @@ mod imp {
                         snap_err = Some(e);
                         break;
                     }
-                    kv.cache[si] =
-                        Some(PrefixEntry { tokens: s.tokens[..s.snap_at + 1].to_vec(), at: s.snap_at, used: Instant::now() });
+                    let key = s.mm.as_ref().map_or(&s.tokens[..], |m| &m.key[..]);
+                    kv.cache[si] = Some(PrefixEntry { tokens: key[..s.snap_at + 1].to_vec(), at: s.snap_at, used: Instant::now() });
                     s.snap_at = 0;
                 }
                 if let Some(err) = snap_err {
@@ -3838,10 +4063,21 @@ mod imp {
             req: CanonicalRequest,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<EventStream>> + Send + '_>> {
             let sender = self.worker_tx.clone();
+            let (inner, vision) = (self.inner.clone(), self.vision.clone());
             Box::pin(async move {
                 let (tx, mut rx) = mpsc::unbounded_channel();
+                // Images are encoded here, off the worker thread (one request at a time).
+                let mm = if qwen4_request_images(&req).is_empty() {
+                    None
+                } else {
+                    let r = req.clone();
+                    let mm = tokio::task::spawn_blocking(move || prepare_mm(&inner, vision.as_ref(), &r))
+                        .await
+                        .map_err(|e| anyhow!("encode gambar gagal: {e}"))??;
+                    Some(Arc::new(mm))
+                };
                 sender
-                    .send(GenJob { req, tx })
+                    .send(GenJob { req, mm, tx })
                     .map_err(|_| anyhow!("Worker qwen4exp-cuda tidak aktif"))?;
                 let stream = async_stream::stream! {
                     while let Some(item) = rx.recv().await {
@@ -3856,6 +4092,7 @@ mod imp {
             &self,
         ) -> Pin<Box<dyn std::future::Future<Output = BackendHealth> + Send + '_>> {
             let inner = self.inner.clone();
+            let multimodal = self.vision.is_some();
             Box::pin(async move {
                 let ec = engine_cache_stats(&inner);
                 let gpu_list: Vec<String> = inner
@@ -3876,7 +4113,7 @@ mod imp {
                     upstream_url: format!("nvme-direct://{}", inner.model_path),
                     model: inner.model_id.clone(),
                     detail: Some(format!(
-                        "arch={}, shards={}, gpus=[{}], experts_cached={}/{}, vram_cache_gb={:.2}, hit={:.1}%, direct_io={}, resident_gb={:.2}, lazy_engram_gb={:.2}, ctx={}",
+                        "arch={}, shards={}, gpus=[{}], experts_cached={}/{}, vram_cache_gb={:.2}, hit={:.1}%, direct_io={}, resident_gb={:.2}, lazy_engram_gb={:.2}, ctx={}, multimodal={}",
                         inner.plan.arch,
                         inner.plan.shard_paths.len(),
                         gpu_list.join(","),
@@ -3888,6 +4125,7 @@ mod imp {
                         inner.plan.resident_bytes as f64 / 1_073_741_824.0,
                         inner.plan.lazy_table_bytes as f64 / 1_073_741_824.0,
                         inner.hparams.max_ctx,
+                        multimodal,
                     )),
                 }
             })

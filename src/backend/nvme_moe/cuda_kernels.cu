@@ -995,6 +995,60 @@ extern "C" __global__ void gdn_recurrent_step(const float* qkv, const float* bet
     if (lane == 0) out[(ulong)vh * head_dim + v_col] = y * rsqrtf((float)head_dim);
 }
 
+// gdn_recurrent_step over ntok consecutive tokens of one sequence with the state row kept in
+// registers: reads `state` once, writes only the final state to `state_out`. Token t's inputs are
+// at qkv + t*qkv_stride, beta/gate + t*ab_stride, its output at out + t*out_stride.
+// grid = (head_dim / 4, num_v_heads), block = 128 (one warp per state row). head_dim % 32 == 0, <= 256.
+template <int PL>
+__device__ __forceinline__ void gdn_recurrent_multi_body(const float* qkv, uint qkv_stride, const float* beta,
+        const float* gate, uint ab_stride, const float* state, float* state_out, float* out, uint out_stride,
+        uint num_k_heads, uint num_v_heads, uint head_dim, uint q_off, uint k_off, uint v_off, uint ntok) {
+    const uint lane = threadIdx.x & 31;
+    const uint v_col = blockIdx.x * 4 + (threadIdx.x >> 5), vh = blockIdx.y;
+    if (v_col >= head_dim || vh >= num_v_heads) return;
+    const uint kh = vh % num_k_heads;
+    const ulong srow = ((ulong)vh * head_dim + v_col) * head_dim;
+    float st[PL];
+    #pragma unroll
+    for (int j = 0; j < PL; j++) st[j] = state[srow + lane + 32 * j];
+    const float inv_sqrt = rsqrtf((float)head_dim);
+    for (uint t = 0; t < ntok; t++) {
+        const float* row = qkv + (ulong)t * qkv_stride;
+        const float* q = row + q_off + (ulong)kh * head_dim;
+        const float* k = row + k_off + (ulong)kh * head_dim;
+        const float v_val = row[v_off + (ulong)vh * head_dim + v_col];
+        const float decay = expf(gate[(ulong)t * ab_stride + vh]);
+        const float b = beta[(ulong)t * ab_stride + vh];
+        float kr[PL];
+        float s_k = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < PL; j++) {
+            kr[j] = k[lane + 32 * j];
+            st[j] *= decay;
+            s_k += st[j] * kr[j];
+        }
+        s_k = warp_sum(s_k);
+        const float d = (v_val - s_k) * b;
+        float y = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < PL; j++) {
+            st[j] += kr[j] * d;
+            y += st[j] * q[lane + 32 * j];
+        }
+        y = warp_sum(y);
+        if (lane == 0) out[(ulong)t * out_stride + (ulong)vh * head_dim + v_col] = y * inv_sqrt;
+    }
+    #pragma unroll
+    for (int j = 0; j < PL; j++) state_out[srow + lane + 32 * j] = st[j];
+}
+#define GDN_MULTI_ARGS const float* qkv, uint qkv_stride, const float* beta, const float* gate, uint ab_stride, \
+    const float* state, float* state_out, float* out, uint out_stride, uint num_k_heads, uint num_v_heads, \
+    uint head_dim, uint q_off, uint k_off, uint v_off, uint ntok
+#define GDN_MULTI_PASS qkv, qkv_stride, beta, gate, ab_stride, state, state_out, out, out_stride, num_k_heads, \
+    num_v_heads, head_dim, q_off, k_off, v_off, ntok
+extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_multi4(GDN_MULTI_ARGS) { gdn_recurrent_multi_body<4>(GDN_MULTI_PASS); }
+extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_multi8(GDN_MULTI_ARGS) { gdn_recurrent_multi_body<8>(GDN_MULTI_PASS); }
+
 extern "C" __global__ void gdn_norm_gated_sigmoid(const float* x, const uchar* w_raw, ulong w_off, const float* z,
                                                   float* y, uint n_groups, uint group_len, float eps) {
     __shared__ float sdata[256];
@@ -1010,13 +1064,28 @@ extern "C" __global__ void gdn_norm_gated_sigmoid(const float* x, const uchar* w
         y[base + i] = x[base + i] * inv_rms * w[i] * safe_sigmoid(z[base + i]);
 }
 
-// NEOX rotation on the first rot_dim elements of one head (in place in global memory).
-__device__ __forceinline__ void rope_neox_head(float* h, uint pos, uint head_dim, uint n_rot, float rope_base) {
+// Interleaved M-RoPE (ggml IMROPE): the position rotated pair i uses. `sect` packs the t/h/w
+// section sizes (s0 | s1 << 8 | s2 << 16); 0 means plain RoPE. Pair sector k = i % (s0+s1+s2):
+// k % 3 == 1 (k < 3*s1) takes h, k % 3 == 2 (k < 3*s2) takes w, otherwise t. Text tokens have
+// t = h = w, so for them this is plain RoPE.
+__device__ __forceinline__ uint mrope_pos(uint i, uint pt, uint ph, uint pw, uint sect) {
+    if (sect == 0) return pt;
+    const uint s0 = sect & 0xFF, s1 = (sect >> 8) & 0xFF, s2 = (sect >> 16) & 0xFF;
+    const uint k = i % (s0 + s1 + s2);
+    if (k % 3 == 1 && k < 3 * s1) return ph;
+    if (k % 3 == 2 && k < 3 * s2) return pw;
+    return pt;
+}
+
+// NEOX rotation on the first rot_dim elements of one head (in place in global memory), at
+// M-RoPE position (pt, ph, pw) (see `mrope_pos`).
+__device__ __forceinline__ void rope_neox_head(float* h, uint pt, uint ph, uint pw, uint sect, uint head_dim,
+                                               uint n_rot, float rope_base) {
     uint rot_dim = (n_rot > 0 && n_rot <= head_dim) ? n_rot : head_dim;
     uint half_d = rot_dim / 2;
     for (uint i = threadIdx.x; i < half_d; i += blockDim.x) {
         float inv_freq = powf(rope_base, -2.0f * (float)i / (float)rot_dim);
-        float theta = (float)pos * inv_freq;
+        float theta = (float)mrope_pos(i, pt, ph, pw, sect) * inv_freq;
         float c = cosf(theta), s = sinf(theta);
         float x0 = h[i], x1 = h[i + half_d];
         h[i] = x0 * c - x1 * s;
@@ -1026,7 +1095,8 @@ __device__ __forceinline__ void rope_neox_head(float* h, uint pos, uint head_dim
 
 extern "C" __global__ void qsa_split_q_gate_norm_rope(const float* q_full, const uchar* w_raw, ulong w_off,
                                                       float* q_out, float* gate_out, uint n_heads, uint head_dim,
-                                                      uint pos, uint n_rot, float rope_base, float eps) {
+                                                      uint pos, uint ph, uint pw, uint sect, uint n_rot,
+                                                      float rope_base, float eps) {
     __shared__ float sdata[256];
     uint head = blockIdx.x;
     if (head >= n_heads) return;
@@ -1045,13 +1115,13 @@ extern "C" __global__ void qsa_split_q_gate_norm_rope(const float* q_full, const
     float inv_rms = rsqrtf(tot / (float)head_dim + eps);
     for (uint i = threadIdx.x; i < head_dim; i += blockDim.x) dst_q[i] = src_q[i] * inv_rms * q_norm[i];
     __syncthreads();
-    rope_neox_head(dst_q, pos, head_dim, n_rot, rope_base);
+    rope_neox_head(dst_q, pos, ph, pw, sect, head_dim, n_rot, rope_base);
 }
 
 // Per-head RMSNorm (optional weight) + optional partial NEOX RoPE, in place. grid = n_heads, block = 256.
 extern "C" __global__ void head_norm_rope_neox(float* vec, const uchar* w_raw, ulong w_off, uint has_weight,
-                                               uint n_heads, uint head_dim, uint pos, float rope_base, float eps,
-                                               uint apply_rope, uint n_rot) {
+                                               uint n_heads, uint head_dim, uint pos, uint ph, uint pw, uint sect,
+                                               float rope_base, float eps, uint apply_rope, uint n_rot) {
     __shared__ float sdata[256];
     uint head = blockIdx.x;
     if (head >= n_heads) return;
@@ -1063,7 +1133,7 @@ extern "C" __global__ void head_norm_rope_neox(float* vec, const uchar* w_raw, u
     float inv_rms = rsqrtf(tot / (float)head_dim + eps);
     for (uint i = threadIdx.x; i < head_dim; i += blockDim.x) h[i] = h[i] * inv_rms * (has_weight ? w[i] : 1.0f);
     __syncthreads();
-    if (apply_rope) rope_neox_head(h, pos, head_dim, n_rot, rope_base);
+    if (apply_rope) rope_neox_head(h, pos, ph, pw, sect, head_dim, n_rot, rope_base);
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,8 +1144,8 @@ extern "C" __global__ void head_norm_rope_neox(float* vec, const uchar* w_raw, u
 
 // Stores the raw key of token `pos` and pools the block it completes. grid = 1, block = 128.
 extern "C" __global__ void idx_push(const float* k_raw, ushort* ring, ushort* pooled, const uchar* w_raw,
-                                    ulong w_off, uint pos, uint kpool, uint hd, uint n_rot, float rope_base,
-                                    float eps) {
+                                    ulong w_off, uint pos, uint bt, uint bh, uint bw, uint sect, uint kpool, uint hd,
+                                    uint n_rot, float rope_base, float eps) {
     __shared__ float sdata[128];
     __shared__ float sv[512];
     const float* w = (const float*)(w_raw + w_off);
@@ -1095,7 +1165,7 @@ extern "C" __global__ void idx_push(const float* k_raw, ushort* ring, ushort* po
     float inv = rsqrtf(tot / (float)hd + eps);
     for (uint i = threadIdx.x; i < hd; i += blockDim.x) sv[i] = sv[i] * inv * w[i];
     __syncthreads();
-    rope_neox_head(sv, pos + 1 - kpool, hd, n_rot, rope_base);
+    rope_neox_head(sv, bt, bh, bw, sect, hd, n_rot, rope_base);
     __syncthreads();
     const ulong blk = (pos + 1) / kpool - 1;
     for (uint i = threadIdx.x; i < hd; i += blockDim.x) pooled[blk * hd + i] = f2h(sv[i]);
@@ -1305,6 +1375,98 @@ extern "C" __global__ void attn_split_partial(const float* q, const ushort* k_ca
     if (threadIdx.x == 0) {
         out[0] = m;
         out[1] = w[0] * s_l[0] + w[1] * s_l[1] + w[2] * s_l[2] + w[3] * s_l[3];
+    }
+}
+
+// attn_split_partial for GQA groups of 8 query heads and head_dim 256: one block per (kv head,
+// split) reads each K/V cell once for all 8 heads (the per-head kernel reads it 8 times).
+// 8 warps take every 8th entry; lane holds dims lane*8..+7. Same partial layout as
+// attn_split_partial (head = kv_head*8 + h, gridDim.y splits), merged by attn_split_combine.
+__device__ __forceinline__ void h8_to_f(uint4 u, float* f) {
+    const uint w[4] = {u.x, u.y, u.z, u.w};
+    #pragma unroll
+    for (int i = 0; i < 4; i++) { f[2 * i] = h2f((ushort)(w[i] & 0xffffu)); f[2 * i + 1] = h2f((ushort)(w[i] >> 16)); }
+}
+extern "C" __global__ void __launch_bounds__(256) attn_gqa8_partial(const float* q, const ushort* k_cache,
+        const ushort* v_cache, float* partial, uint n_heads, uint n_head_kv, uint head_dim, uint max_seq,
+        const uint* sel, uint use_sel, uint start_pos, uint n_pos, uint per_split, float scale, const uint* pt,
+        uint page_shift) {
+    __shared__ float s_m[8][8], s_l[8][8];
+    __shared__ float s_acc[8][256];
+    const uint kvh = blockIdx.x, split = blockIdx.y;
+    const uint warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float qr[8][8], acc[8][8], m_run[8], l_run[8];
+    #pragma unroll
+    for (int h = 0; h < 8; h++) {
+        const float4* qp = (const float4*)(q + (ulong)(kvh * 8 + h) * 256 + lane * 8);
+        const float4 a = qp[0], b = qp[1];
+        qr[h][0] = a.x * scale; qr[h][1] = a.y * scale; qr[h][2] = a.z * scale; qr[h][3] = a.w * scale;
+        qr[h][4] = b.x * scale; qr[h][5] = b.y * scale; qr[h][6] = b.z * scale; qr[h][7] = b.w * scale;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[h][j] = 0.0f;
+        m_run[h] = NEG_INF_F; l_run[h] = 0.0f;
+    }
+    const uint i0 = split * per_split;
+    const uint i1 = min(i0 + per_split, n_pos);
+    for (uint i = i0 + warp; i < i1; i += 8) {
+        const ulong off = kv_cell(kvh, use_sel ? sel[i] : start_pos + i, n_head_kv, max_seq, pt, page_shift) * 256 + lane * 8;
+        float kf[8], vf[8];
+        h8_to_f(*(const uint4*)(k_cache + off), kf);
+        h8_to_f(*(const uint4*)(v_cache + off), vf);
+        float sc[8];
+        #pragma unroll
+        for (int h = 0; h < 8; h++) {
+            float d = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) d += qr[h][j] * kf[j];
+            sc[h] = d;
+        }
+        // butterfly: after the 5 rounds every lane holds all 8 full sums
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            #pragma unroll
+            for (int h = 0; h < 8; h++) sc[h] += __shfl_xor_sync(0xffffffffu, sc[h], o);
+        }
+        #pragma unroll
+        for (int h = 0; h < 8; h++) {
+            const float m_new = fmaxf(m_run[h], sc[h]);
+            const float alpha = expf(m_run[h] - m_new);
+            const float beta = expf(sc[h] - m_new);
+            l_run[h] = l_run[h] * alpha + beta;
+            m_run[h] = m_new;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) acc[h][j] = acc[h][j] * alpha + beta * vf[j];
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int h = 0; h < 8; h++) { s_m[warp][h] = m_run[h]; s_l[warp][h] = l_run[h]; }
+    }
+    #pragma unroll
+    for (int h = 0; h < 8; h++) {
+        __syncthreads();  // s_acc free (previous head merged), s_m/s_l visible
+        #pragma unroll
+        for (int j = 0; j < 8; j++) s_acc[warp][lane * 8 + j] = acc[h][j];
+        __syncthreads();
+        float m = NEG_INF_F;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) m = fmaxf(m, s_m[w][h]);
+        float wt[8];
+        #pragma unroll
+        for (int w = 0; w < 8; w++) wt[w] = (s_m[w][h] == NEG_INF_F) ? 0.0f : expf(s_m[w][h] - m);
+        float* out = partial + ((ulong)(kvh * 8 + h) * gridDim.y + split) * (256 + 2);
+        const uint d = threadIdx.x;
+        float a = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) a += wt[w] * s_acc[w][d];
+        out[2 + d] = a;
+        if (threadIdx.x == 0) {
+            float l = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; w++) l += wt[w] * s_l[w][h];
+            out[0] = m;
+            out[1] = l;
+        }
     }
 }
 
@@ -1599,6 +1761,8 @@ MVB_ALL(5)
 MVB_ALL(6)
 MVB_ALL(7)
 MVB_ALL(8)
+MVB_ALL(16)
+MVB_ALL(32)
 
 
 // ---- segmented matvec (decode, one token) ----

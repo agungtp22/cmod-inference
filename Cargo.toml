@@ -24,7 +24,8 @@ default = ["studio"]
 studio = ["dep:cmod-studio"]
 native = ["dep:llama-cpp-2"]
 grammar = ["native", "llama-cpp-2/llguidance", "dep:llguidance", "dep:toktrie"]
-multimodal = ["native", "llama-cpp-2/mtmd"]
+# Vision input (mmproj) for llama.cpp models and the Qwen4 NVMe-MoE CUDA engine (raw mtmd FFI).
+multimodal = ["native", "llama-cpp-2/mtmd", "dep:llama-cpp-sys-2"]
 metal = ["native", "grammar", "llama-cpp-2/metal"]
 cuda = ["native", "grammar", "llama-cpp-2/cuda"]
 # CUDA backend for NVMe-MoE only (cudarc + NVRTC, no llama.cpp build required).
@@ -50,6 +51,7 @@ half = "2"
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
 libc = "0.2"
 llama-cpp-2 = { version = "0.1.161", optional = true }
+llama-cpp-sys-2 = { version = "0.1.161", optional = true, features = ["mtmd"] }
 llguidance = { version = "1.7.5", optional = true }
 ratatui = "0.29"
 toktrie = { version = "1.7.5", optional = true }
