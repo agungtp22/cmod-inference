@@ -19,8 +19,53 @@ mod imp {
     use tokio::sync::mpsc;
     use tracing::{info, warn};
 
-    use crate::backend::nvme_moe::deepseek41_common::format_ds41;
+    use crate::backend::nvme_moe::deepseek41_common::{format_ds4, format_ds41};
     use crate::backend::nvme_moe::deepseek41_cuda::engine::{topk_indices, Ds41Engine, EngineOptions};
+    use crate::backend::nvme_moe::deepseek4_cuda::engine::Ds4Engine;
+
+    /// What the serving loop needs from a DeepSeek engine (deepseek41 or deepseek4).
+    trait DsEngine: Send {
+        fn forward_chunk(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>>;
+        fn reset(&mut self);
+        fn cache_hits(&self) -> (u64, u64);
+        fn seq_len(&self) -> usize;
+        fn chunk_cap(&self) -> usize;
+        fn max_ctx(&self) -> usize;
+        fn layer_split(&self) -> usize;
+        fn forward(&mut self, tok: u32, want_logits: bool) -> Result<Option<Vec<f32>>> {
+            self.forward_chunk(&[tok], want_logits)
+        }
+    }
+
+    macro_rules! impl_ds_engine {
+        ($t:ty) => {
+            impl DsEngine for $t {
+                fn forward_chunk(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
+                    <$t>::forward_chunk(self, toks, want_logits)
+                }
+                fn reset(&mut self) {
+                    <$t>::reset(self)
+                }
+                fn cache_hits(&self) -> (u64, u64) {
+                    <$t>::cache_hits(self)
+                }
+                fn seq_len(&self) -> usize {
+                    self.history.len()
+                }
+                fn chunk_cap(&self) -> usize {
+                    self.chunk_cap
+                }
+                fn max_ctx(&self) -> usize {
+                    self.max_ctx
+                }
+                fn layer_split(&self) -> usize {
+                    self.layer_split
+                }
+            }
+        };
+    }
+    impl_ds_engine!(Ds41Engine);
+    impl_ds_engine!(Ds4Engine);
     use crate::backend::parser::NativeOutputParser;
     use crate::backend::{BackendHealth, EventStream, InferenceBackend};
     use crate::config::BackendConfig;
@@ -39,6 +84,7 @@ mod imp {
         model_path: String,
         max_ctx: usize,
         detail: Mutex<String>,
+        arch: &'static str,
     }
 
     pub struct Ds41CudaBackend {
@@ -118,8 +164,15 @@ mod imp {
                 vram_cache_mb: if vram_cache_mb > 0 { Some(vram_cache_mb) } else { None },
                 io_threads: 8,
             };
-            info!(?opt.gpus, ctx = opt.max_ctx, host_cache_mb, "Memuat DeepSeek-V4.1 (deepseek41) NVMe-MoE engine (CUDA)");
-            let engine = Ds41Engine::load(path, &opt)?;
+            let v4 = crate::backend::nvme_moe::gguf::GgufIndex::open(path)?
+                .kv
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                == Some("deepseek4");
+            let arch: &'static str = if v4 { "deepseek4" } else { "deepseek41" };
+            info!(?opt.gpus, ctx = opt.max_ctx, host_cache_mb, arch, "Memuat DeepSeek NVMe-MoE engine (CUDA)");
+            let engine: Box<dyn DsEngine> =
+                if v4 { Box::new(Ds4Engine::load(path, &opt)?) } else { Box::new(Ds41Engine::load(path, &opt)?) };
             let mut backend = LlamaBackend::init().context("gagal init LlamaBackend vocab")?;
             if std::env::var("CMOD_INFERENCE_LLAMA_LOGS").is_err() {
                 backend.void_logs();
@@ -128,15 +181,16 @@ mod imp {
             let model = LlamaModel::load_from_file(&backend, path, &vparams).context("gagal memuat vocab GGUF")?;
             let vocab = Vocab { _backend: backend, model };
             let model_id = if cfg.model.is_empty() || cfg.model == "cmod-doc-extract" {
-                "deepseek-v4.1-flash".to_string()
+                if v4 { "deepseek-v4-flash".to_string() } else { "deepseek-v4.1-flash".to_string() }
             } else {
                 cfg.model.clone()
             };
             let shared = Arc::new(Shared {
                 model_id,
                 model_path: cfg.model_path.clone(),
-                max_ctx: engine.max_ctx,
-                detail: Mutex::new(format!("arch=deepseek41, split={}, ctx={}", engine.layer_split, engine.max_ctx)),
+                max_ctx: engine.max_ctx(),
+                detail: Mutex::new(format!("arch={arch}, split={}, ctx={}", engine.layer_split(), engine.max_ctx())),
+                arch,
             });
             info!(load_ms = t0.elapsed().as_millis(), "DeepSeek-V4.1 NVMe-MoE engine (CUDA) siap!");
             let (worker_tx, rx) = std::sync::mpsc::channel::<GenJob>();
@@ -150,7 +204,7 @@ mod imp {
     }
 
     fn worker(
-        mut eng: Ds41Engine,
+        mut eng: Box<dyn DsEngine>,
         vocab: Vocab,
         sh: Arc<Shared>,
         telemetry: Arc<TelemetryStore>,
@@ -161,7 +215,7 @@ mod imp {
             let model = job.req.model.clone();
             let started = Instant::now();
             let tx = job.tx.clone();
-            match serve_one(&mut eng, &vocab, &sh, &telemetry, job) {
+            match serve_one(eng.as_mut(), &vocab, &sh, &telemetry, job) {
                 Ok(()) => {}
                 Err(e) => {
                     warn!("DeepSeek41 NVMe-MoE (CUDA) error: {e:#}");
@@ -185,14 +239,18 @@ mod imp {
             }
             let (h, m) = eng.cache_hits();
             *sh.detail.lock().unwrap_or_else(|e| e.into_inner()) = format!(
-                "arch=deepseek41, split={}, ctx={}, vram_hits={}, vram_misses={}",
-                eng.layer_split, eng.max_ctx, h, m
+                "arch={}, split={}, ctx={}, vram_hits={}, vram_misses={}",
+                sh.arch,
+                eng.layer_split(),
+                eng.max_ctx(),
+                h,
+                m
             );
         }
     }
 
     fn serve_one(
-        eng: &mut Ds41Engine,
+        eng: &mut dyn DsEngine,
         vocab: &Vocab,
         sh: &Shared,
         telemetry: &TelemetryStore,
@@ -202,7 +260,7 @@ mod imp {
         let req = job.req;
         let tx = job.tx;
         let v = vocab.model.vocab();
-        let prompt = format_ds41(&req);
+        let prompt = if sh.arch == "deepseek4" { format_ds4(&req) } else { format_ds41(&req) };
         let ids: Vec<u32> = v.tokenize(prompt.as_bytes(), false, true).iter().map(|t| t.0 as u32).collect();
         if ids.is_empty() {
             bail!("Prompt kosong setelah tokenisasi");
@@ -216,14 +274,16 @@ mod imp {
         let mut parser =
             if req.sampling.non_thinking { NativeOutputParser::new() } else { NativeOutputParser::new_in_think() };
 
-        // Prefill (token by token; the engine keeps the sequence state).
+        // Prefill in chunks (each layer loads its routed experts once per chunk).
         eng.reset();
         let pf0 = Instant::now();
         let mut logits = None;
-        for (i, &t) in ids.iter().enumerate() {
-            logits = eng.forward(t, i + 1 == ids.len())?;
+        let mut done = 0usize;
+        for c in ids.chunks(eng.chunk_cap()) {
+            done += c.len();
+            logits = eng.forward_chunk(c, done == ids.len())?;
             if tx.is_closed() {
-                telemetry.mark_slot_idle(0, i as u64, None);
+                telemetry.mark_slot_idle(0, done as u64, None);
                 return Ok(());
             }
         }
@@ -268,7 +328,7 @@ mod imp {
                     }
                 }
             }
-            if out as usize >= max_new || eng.history.len() + 1 >= sh.max_ctx {
+            if out as usize >= max_new || eng.seq_len() + 1 >= sh.max_ctx {
                 break;
             }
             logits = eng.forward(tok, true)?.ok_or_else(|| anyhow!("logits kosong"))?;

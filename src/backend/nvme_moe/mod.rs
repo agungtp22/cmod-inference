@@ -11,6 +11,8 @@ mod deepseek41_cuda_tests;
 #[cfg(feature = "nvme-cuda")]
 pub mod deepseek41_serve;
 pub mod deepseek41_tables;
+#[cfg(feature = "nvme-cuda")]
+pub mod deepseek4_cuda;
 pub mod gemma4;
 pub mod gguf;
 pub mod metal;
@@ -77,7 +79,7 @@ pub fn load_nvme_moe_backend(
             telemetry,
             vram_cache_mb,
         )?)),
-        "deepseek41" => Ok(Arc::new(deepseek41_serve::Ds41CudaBackend::load(
+        "deepseek41" | "deepseek4" => Ok(Arc::new(deepseek41_serve::Ds41CudaBackend::load(
             cfg,
             telemetry,
             vram_cache_mb,
@@ -86,7 +88,7 @@ pub fn load_nvme_moe_backend(
             "Arsitektur 'gemma4' belum didukung pada CUDA (baru qwen4exp); gunakan Metal di macOS."
         ),
         other => bail!(
-            "Arsitektur NVMe-MoE '{}' belum didukung (CUDA: qwen4exp, deepseek41).",
+            "Arsitektur NVMe-MoE '{}' belum didukung (CUDA: qwen4exp, deepseek41, deepseek4).",
             other
         ),
     }

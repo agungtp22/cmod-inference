@@ -227,6 +227,117 @@ __device__ __forceinline__ float chunk_iq1_m(const uchar* row_ptr, uint c, const
     return dl1 * s1 + dl2 * s2;
 }
 
+// ---- deepseek4 types ----
+// Q4_K: 144 B / 256: d, dmin (f16), scales[12], qs[128]
+__device__ __forceinline__ float chunk_q4_k(const uchar* row_ptr, uint c, const float* x) {
+    const uchar* blk = row_ptr + (ulong)(c >> 3) * 144;
+    const uint s = c & 7;
+    const float d = h2f(ld_u16(blk)), dmin = h2f(ld_u16(blk + 2));
+    float sc, m;
+    q5k_scale_min(s, blk + 4, sc, m);
+    const uchar* q = blk + 16 + 32 * (s >> 1);
+    const uint hi = s & 1;
+    const float* xb = x + c * 32;
+    float acc = 0.f, xs = 0.f;
+    #pragma unroll
+    for (int l = 0; l < 32; l++) {
+        const uint v = hi ? (q[l] >> 4) : (q[l] & 0xF);
+        acc += (float)v * xb[l];
+        xs += xb[l];
+    }
+    return d * sc * acc - dmin * m * xs;
+}
+
+// Q6_K: 210 B / 256: ql[128], qh[64], scales i8[16], d (f16) at 208
+__device__ __forceinline__ float chunk_q6_k(const uchar* row_ptr, uint c, const float* x) {
+    const uchar* blk = row_ptr + (ulong)(c >> 3) * 210;
+    const uint s = c & 7;
+    const uint half = s >> 2, k = s & 3;
+    const float d = h2f(ld_u16(blk + 208));
+    const uchar* ql = blk + 64 * half + ((k & 1) ? 32 : 0);
+    const uchar* qh = blk + 128 + 32 * half;
+    const signed char* sc = (const signed char*)(blk + 192) + 8 * half + 2 * k;
+    const uint qsh = 2 * k;
+    const float* xb = x + c * 32;
+    float a0 = 0.f, a1 = 0.f;
+    #pragma unroll
+    for (int l = 0; l < 32; l++) {
+        const uint lo = (k >= 2) ? (ql[l] >> 4) : (ql[l] & 0xF);
+        const int q = (int)(lo | (((qh[l] >> qsh) & 3u) << 4)) - 32;
+        if (l < 16) a0 += (float)q * xb[l]; else a1 += (float)q * xb[l];
+    }
+    return d * ((float)sc[0] * a0 + (float)sc[1] * a1);
+}
+
+// IQ3_XXS: 98 B / 256: d (f16), qs[64] grid indices, then u32[8] scales+signs
+__device__ __forceinline__ float chunk_iq3_xxs(const uchar* row_ptr, uint c, const float* x) {
+    const uchar* blk = row_ptr + (ulong)(c >> 3) * 98;
+    const uint ib = c & 7;
+    const float d = h2f(ld_u16(blk));
+    const uchar* q = blk + 2 + 8 * ib;
+    const uint aux = ld_u32(blk + 2 + 64 + 4 * ib);
+    const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    const float* xb = x + c * 32;
+    float s = 0.f;
+    #pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const uint signs = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        const uint g1 = iq3xxs_grid[q[2 * l]], g2 = iq3xxs_grid[q[2 * l + 1]];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float v1 = (float)((g1 >> (8 * j)) & 0xff), v2 = (float)((g2 >> (8 * j)) & 0xff);
+            s += ((signs >> j) & 1 ? -v1 : v1) * xb[8 * l + j];
+            s += ((signs >> (j + 4)) & 1 ? -v2 : v2) * xb[8 * l + 4 + j];
+        }
+    }
+    return db * s;
+}
+
+// IQ2_S: 82 B / 256: d (f16), qs[32] grid lo, signs[32], qh[8], scales[8]
+__device__ __forceinline__ float chunk_iq2_s(const uchar* row_ptr, uint c, const float* x) {
+    const uchar* blk = row_ptr + (ulong)(c >> 3) * 82;
+    const uint ib = c & 7;
+    const float d = h2f(ld_u16(blk));
+    const uchar* qs = blk + 2 + 4 * ib;
+    const uchar* sg = blk + 2 + 32 + 4 * ib;
+    const uint qh = blk[66 + ib];
+    const uchar sc = blk[74 + ib];
+    const float db0 = d * (0.5f + (float)(sc & 0xf)) * 0.25f;
+    const float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+    const float* xb = x + c * 32;
+    float s0 = 0.f, s1 = 0.f;
+    #pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const ulong g = iq2s_grid[qs[l] | ((qh << (8 - 2 * l)) & 0x300)];
+        const uint signs = sg[l];
+        float t = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const float v = (float)((g >> (8 * j)) & 0xff);
+            t += ((signs >> j) & 1 ? -v : v) * xb[8 * l + j];
+        }
+        if (l < 2) s0 += t; else s1 += t;
+    }
+    return db0 * s0 + db1 * s1;
+}
+
+// MXFP4: 17 B / 32: e (E8M0), qs[16] (low nibble -> j, high nibble -> j + 16)
+__device__ __forceinline__ float e8m0_half(uint e) {
+    return e < 2 ? __int_as_float(0x00200000 << e) : __int_as_float((int)((e - 1) << 23));
+}
+__device__ __forceinline__ float chunk_mxfp4(const uchar* row_ptr, uint c, const float* x) {
+    const uchar* blk = row_ptr + (ulong)c * 17;
+    const float d = e8m0_half(blk[0]);
+    const float* xb = x + c * 32;
+    float s = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) {
+        const uchar q = blk[1 + j];
+        s += (float)kvalues_fp4[q & 0xf] * xb[j] + (float)kvalues_fp4[q >> 4] * xb[j + 16];
+    }
+    return d * s;
+}
+
 // bytes per 32-element chunk, scaled by 8 to keep integers (Q5_K etc. are 256-blocks)
 #define DEFINE_MATVEC(NAME, CHUNK, ROW_BYTES)                                                     \
 extern "C" __global__ void NAME(const uchar* __restrict__ w_raw, const float* __restrict__ x,     \
@@ -257,6 +368,46 @@ extern "C" __global__ void NAME##_b(const uchar* __restrict__ w_raw, const float
     if (lane == 0) y[(ulong)blockIdx.y * ys + row] = acc;                                          \
 }
 
+/* multi-token: one warp per row, up to 8 tokens per block (grid.y = token tile); the row's bytes
+   are fetched from DRAM once and re-read from L1 for the other tokens of the tile */
+#define DEFINE_MATMUL(NAME, CHUNK, ROW_BYTES)                                                     \
+extern "C" __global__ void NAME##_m(const uchar* __restrict__ w_raw, const float* __restrict__ x, \
+                                    float* __restrict__ y, uint rows, uint cols, ulong off,        \
+                                    uint xs, uint ys, uint n) {                                     \
+    const uint row = blockIdx.x * 4 + (threadIdx.x >> 5);                                         \
+    const uint lane = threadIdx.x & 31;                                                            \
+    if (row >= rows) return;                                                                       \
+    const uint t0 = blockIdx.y * 8;                                                                \
+    const uint nt = min(8u, n - t0);                                                               \
+    const uchar* row_ptr = w_raw + off + (ulong)row * (ROW_BYTES);                                 \
+    const uint nc = cols >> 5;                                                                     \
+    float acc[8];                                                                                  \
+    _Pragma("unroll") for (int t = 0; t < 8; t++) acc[t] = 0.f;                                    \
+    for (uint c = lane; c < nc; c += 32) {                                                         \
+        _Pragma("unroll") for (int t = 0; t < 8; t++)                                              \
+            if (t < nt) acc[t] += CHUNK(row_ptr, c, x + (ulong)(t0 + t) * xs);                     \
+    }                                                                                              \
+    _Pragma("unroll") for (int t = 0; t < 8; t++) {                                                \
+        float v = warp_sum(acc[t]);                                                                \
+        if (lane == 0 && t < nt) y[(ulong)(t0 + t) * ys + row] = v;                                \
+    }                                                                                              \
+}
+
+DEFINE_MATMUL(ds_mv_f32, chunk_f32, (ulong)cols * 4)
+DEFINE_MATMUL(ds_mv_f16, chunk_f16, (ulong)cols * 2)
+DEFINE_MATMUL(ds_mv_bf16, chunk_bf16, (ulong)cols * 2)
+DEFINE_MATMUL(ds_mv_q8_0, chunk_q8_0, (ulong)(cols / 32) * 34)
+DEFINE_MATMUL(ds_mv_iq4_nl, chunk_iq4_nl, (ulong)(cols / 32) * 18)
+DEFINE_MATMUL(ds_mv_q5_k, chunk_q5_k, (ulong)(cols / 256) * 176)
+DEFINE_MATMUL(ds_mv_iq2_xxs, chunk_iq2_xxs, (ulong)(cols / 256) * 66)
+DEFINE_MATMUL(ds_mv_iq2_xs, chunk_iq2_xs, (ulong)(cols / 256) * 74)
+DEFINE_MATMUL(ds_mv_iq1_m, chunk_iq1_m, (ulong)(cols / 256) * 56)
+DEFINE_MATMUL(ds_mv_q4_k, chunk_q4_k, (ulong)(cols / 256) * 144)
+DEFINE_MATMUL(ds_mv_q6_k, chunk_q6_k, (ulong)(cols / 256) * 210)
+DEFINE_MATMUL(ds_mv_iq3_xxs, chunk_iq3_xxs, (ulong)(cols / 256) * 98)
+DEFINE_MATMUL(ds_mv_iq2_s, chunk_iq2_s, (ulong)(cols / 256) * 82)
+DEFINE_MATMUL(ds_mv_mxfp4, chunk_mxfp4, (ulong)(cols / 32) * 17)
+
 DEFINE_MATVEC(ds_mv_f32, chunk_f32, (ulong)cols * 4)
 DEFINE_MATVEC(ds_mv_f16, chunk_f16, (ulong)cols * 2)
 DEFINE_MATVEC(ds_mv_bf16, chunk_bf16, (ulong)cols * 2)
@@ -266,6 +417,11 @@ DEFINE_MATVEC(ds_mv_q5_k, chunk_q5_k, (ulong)(cols / 256) * 176)
 DEFINE_MATVEC(ds_mv_iq2_xxs, chunk_iq2_xxs, (ulong)(cols / 256) * 66)
 DEFINE_MATVEC(ds_mv_iq2_xs, chunk_iq2_xs, (ulong)(cols / 256) * 74)
 DEFINE_MATVEC(ds_mv_iq1_m, chunk_iq1_m, (ulong)(cols / 256) * 56)
+DEFINE_MATVEC(ds_mv_q4_k, chunk_q4_k, (ulong)(cols / 256) * 144)
+DEFINE_MATVEC(ds_mv_q6_k, chunk_q6_k, (ulong)(cols / 256) * 210)
+DEFINE_MATVEC(ds_mv_iq3_xxs, chunk_iq3_xxs, (ulong)(cols / 256) * 98)
+DEFINE_MATVEC(ds_mv_iq2_s, chunk_iq2_s, (ulong)(cols / 256) * 82)
+DEFINE_MATVEC(ds_mv_mxfp4, chunk_mxfp4, (ulong)(cols / 32) * 17)
 
 // Dequantize one row (cols elements) of a quantized matrix into f32 (used for the Engram table
 // gather and embeddings). One warp per row; rows given by an index list.
@@ -514,7 +670,7 @@ extern "C" __global__ void ds_compress(const float* __restrict__ kvs, const floa
 // Attention for one token: q [H x D], keys = n_win window rows (win + slot*D, slots listed in win_ids)
 // followed by n_comp compressed rows (comp + id*comp_stride, ids in comp_ids). V = K (first D dims).
 // sinks[H] join the softmax denominator. One block per head, blockDim 256, keys <= MAXK.
-#define DS_ATTN_MAXK 1024
+#define DS_ATTN_MAXK 4096
 extern "C" __global__ void ds_attn(const float* __restrict__ q, const float* __restrict__ win,
                                    const uint* __restrict__ win_ids, uint n_win,
                                    const float* __restrict__ comp, uint comp_stride,
@@ -591,4 +747,101 @@ extern "C" __global__ void ds_concat2(float* __restrict__ dst, const float* __re
 extern "C" __global__ void ds_scale(float* __restrict__ x, float s, uint n) {
     const uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= s;
+}
+
+// ======================= deepseek4 (DeepSeek-V4-Flash) =======================
+
+// Compressor state row of absolute position p: tokens of the current chunk (p >= base) come from
+// the chunk buffer, older tokens from the per-layer ring (ring_n rows).
+__device__ __forceinline__ const float* ds4_row(const float* chunk, const float* ring, uint w, uint ring_n,
+                                                uint base, uint p) {
+    return p >= base ? chunk + (ulong)(p - base) * w : ring + (ulong)(p % ring_n) * w;
+}
+
+// Emits compressed rows for blocks b0 .. b0+gridDim.y-1 into out[b * d]:
+// per dim i, softmax over the block's entries of score, weighted sum of kv.
+// overlap (ratio 4, state width w = 2d): previous block's tokens (first half) + current block's
+// tokens (second half); block 0 has no previous entries. No overlap (w = d): the ratio tokens.
+extern "C" __global__ void ds4_comp_emit(const float* __restrict__ ck, const float* __restrict__ cs,
+                                         const float* __restrict__ rk, const float* __restrict__ rs,
+                                         uint w, uint ring_n, uint base, uint ratio, uint overlap, uint d,
+                                         uint b0, float* __restrict__ out) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint b = b0 + blockIdx.y;
+    if (i >= d) return;
+    float m = NEG_INF, s = 0.f, acc = 0.f;
+    const uint n_prev = (overlap && b > 0) ? ratio : 0;
+    for (uint j = 0; j < n_prev + ratio; j++) {
+        uint p, col;
+        if (j < n_prev) { p = ratio * (b - 1) + j; col = i; }
+        else { p = ratio * b + (j - n_prev); col = overlap ? d + i : i; }
+        const float sc = ds4_row(cs, rs, w, ring_n, base, p)[col];
+        const float v = ds4_row(ck, rk, w, ring_n, base, p)[col];
+        const float mn = fmaxf(m, sc);
+        const float f = expf(m - mn);
+        const float e = expf(sc - mn);
+        s = s * f + e;
+        acc = acc * f + e * v;
+        m = mn;
+    }
+    out[(ulong)blockIdx.y * d + i] = acc / s;
+}
+
+// Keeps the last min(n, ring_n) chunk tokens (positions base..base+n) in the ring.
+extern "C" __global__ void ds4_ring_store(const float* __restrict__ ck, const float* __restrict__ cs,
+                                          float* __restrict__ rk, float* __restrict__ rs,
+                                          uint w, uint ring_n, uint base, uint n) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint t0 = n > ring_n ? n - ring_n : 0;
+    const uint t = t0 + blockIdx.y;
+    if (i >= w || t >= n) return;
+    const ulong dst = (ulong)((base + t) % ring_n) * w + i;
+    rk[dst] = ck[(ulong)t * w + i];
+    rs[dst] = cs[(ulong)t * w + i];
+}
+
+// score[t] += ape[:, (base + t) % ratio]   (ape: ratio rows of w)
+extern "C" __global__ void ds4_add_ape(float* __restrict__ sc, const float* __restrict__ ape, uint w,
+                                       uint ratio, uint base) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint t = blockIdx.y;
+    if (i >= w) return;
+    sc[(ulong)t * w + i] += ape[(ulong)((base + t) % ratio) * w + i];
+}
+
+// Batched ds_rope_tail: row r (blockIdx.y, stride row_stride) is roped at pos0 + r * pos_step.
+extern "C" __global__ void ds_rope_tail_b(float* __restrict__ x, uint n_heads, uint dim, uint n_rot,
+                                          uint row_stride, float pos0, float pos_step,
+                                          float freq_base, float freq_scale, float ext_factor, float attn_factor,
+                                          float corr0, float corr1, uint inverse) {
+    const uint h = blockIdx.x;
+    const uint i = threadIdx.x;
+    if (h >= n_heads || i >= n_rot / 2) return;
+    const float pos = pos0 + (float)blockIdx.y * pos_step;
+    const float theta_scale = powf(freq_base, -2.0f / (float)n_rot);
+    const float theta_extrap = pos * powf(theta_scale, (float)i);
+    const float theta_interp = freq_scale * theta_extrap;
+    float theta = theta_interp, mscale = attn_factor;
+    if (ext_factor != 0.0f) {
+        const float y = ((float)(2 * i) / 2.0f - corr0) / fmaxf(0.001f, corr1 - corr0);
+        const float ramp = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+        const float rm = ramp * ext_factor;
+        theta = theta_interp * (1.0f - rm) + theta_extrap * rm;
+        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    const float c = cosf(theta) * mscale;
+    float s = sinf(theta) * mscale;
+    if (inverse) s = -s;
+    float* p = x + (ulong)blockIdx.y * row_stride + (ulong)h * dim + (dim - n_rot) + 2 * i;
+    const float a = p[0], b = p[1];
+    p[0] = a * c - b * s;
+    p[1] = a * s + b * c;
+}
+
+// Final hyper-connection head: pre[h] = sigmoid(m[h] * scale + base[h]) + eps.
+extern "C" __global__ void ds4_hc_head(const float* __restrict__ m, const float* __restrict__ scale,
+                                       const float* __restrict__ base, float* __restrict__ out, float eps) {
+    const uint h = threadIdx.x;
+    if (h >= 4) return;
+    out[h] = 1.f / (1.f + expf(-(m[h] * scale[0] + base[h]))) + eps;
 }

@@ -293,6 +293,10 @@ pub struct Ds41Hparams {
     pub engram_pad_id: u32,
     pub engram_token_map: Vec<u32>,
     pub n_ctx_train: usize,
+    /// deepseek4 (DeepSeek-V4-Flash): own compressor/indexer per layer, overlap ratio-4 compressor,
+    /// standard mHC + hc head, hash routing in the first `hash_layers` layers
+    pub v4: bool,
+    pub hash_layers: usize,
 }
 
 impl Ds41Hparams {
@@ -305,7 +309,9 @@ impl Ds41Hparams {
 
     pub fn from_gguf(idx: &GgufIndex) -> Result<Self> {
         let kv = &idx.kv;
-        let key = |s: &str| format!("deepseek41.{s}");
+        let arch = kv.get("general.architecture").and_then(GgufValue::as_str).unwrap_or("deepseek41").to_string();
+        let v4 = arch == "deepseek4";
+        let key = |s: &str| format!("{arch}.{s}");
         let u = |s: &str| -> Result<usize> {
             kv.get(&key(s)).and_then(GgufValue::as_u64).map(|v| v as usize).ok_or_else(|| anyhow!("metadata {s} tidak ada"))
         };
@@ -331,12 +337,26 @@ impl Ds41Hparams {
         if compress_ratios.len() < n_layer {
             bail!("compress_ratios lebih pendek dari block_count");
         }
-        let kv_list = arr_u64("attention.kv_source_layers")?;
-        let idx_list = arr_u64("attention.indexer.source_layers")?;
         let mut kv_src = vec![-1i32; n_layer];
         let mut topk_src = vec![-1i32; n_layer];
+        if v4 {
+            // every compressed layer owns its compressor + cache; ratio-4 layers also own an indexer
+            for il in 0..n_layer {
+                match compress_ratios[il] {
+                    0 => {}
+                    4 => {
+                        kv_src[il] = il as i32;
+                        topk_src[il] = il as i32;
+                    }
+                    128 => kv_src[il] = il as i32,
+                    r => bail!("deepseek4 layer {il}: compress ratio {r} belum didukung"),
+                }
+            }
+        }
+        let kv_list = if v4 { vec![] } else { arr_u64("attention.kv_source_layers")? };
+        let idx_list = if v4 { vec![] } else { arr_u64("attention.indexer.source_layers")? };
         let (mut last_kv, mut last_idx) = (-1i32, -1i32);
-        for il in 0..n_layer {
+        for il in 0..if v4 { 0 } else { n_layer } {
             let r = compress_ratios[il];
             let is_kv = kv_list.contains(&(il as u64));
             let is_idx = idx_list.contains(&(il as u64));
@@ -439,7 +459,15 @@ impl Ds41Hparams {
             engram_pad_id,
             engram_token_map,
             n_ctx_train: u("context_length").unwrap_or(4096),
+            v4,
+            hash_layers: if v4 { u("hash_layer_count").unwrap_or(0) } else { 0 },
         };
+        if v4 {
+            let gf = u("expert_gating_func").unwrap_or(4);
+            if gf != 4 {
+                bail!("deepseek4: expert_gating_func {gf} != 4 (sqrt-softplus) belum didukung");
+            }
+        }
         if hp.hc != 4 {
             bail!("hyper_connection.count {} != 4 belum didukung", hp.hc);
         }
@@ -625,6 +653,26 @@ pub fn route_ref(logits: &[f32], bias: &[f32], k: usize, norm: bool, scale: f32)
         .collect()
 }
 
+/// deepseek4 MoE routing for one token: p = sqrt(softplus(logits)); selection = `hash` ids (hash
+/// layers) or top-k of p + bias; weights p[sel] / max(sum, 2^-14) * scale.
+pub fn route_v4(logits: &[f32], bias: Option<&[f32]>, hash: Option<&[u32]>, k: usize, scale: f32) -> Vec<(usize, f32)> {
+    let p = |l: f32| (if l > 20.0 { l } else { (1.0 + l.exp()).ln() }).sqrt();
+    let sel: Vec<usize> = match hash {
+        Some(h) => h.iter().take(k).map(|&e| e as usize).collect(),
+        None => {
+            let probs: Vec<f32> = logits.iter().map(|&l| p(l)).collect();
+            let b = |e: usize| bias.map(|b| b[e]).unwrap_or(0.0);
+            let mut order: Vec<usize> = (0..probs.len()).collect();
+            order.sort_by(|&a, &c| (probs[c] + b(c)).partial_cmp(&(probs[a] + b(a))).unwrap().then(a.cmp(&c)));
+            order.truncate(k);
+            order
+        }
+    };
+    let w: Vec<f32> = sel.iter().map(|&e| p(logits[e])).collect();
+    let sum = w.iter().sum::<f32>().max(6.103515625e-5);
+    sel.into_iter().zip(w).map(|(e, w)| (e, w / sum * scale)).collect()
+}
+
 /// Renders a text-only chat for DeepSeek-V4.1, following the GGUF chat template
 /// (Unsloth/DASLab DeepSeek-V4.1 template, text path; tools are not rendered yet).
 /// Thinking mode is the template default unless `sampling.non_thinking`; effort "high" (75).
@@ -692,5 +740,48 @@ pub fn format_ds41(req: &crate::ir::CanonicalRequest) -> String {
             out.push_str(if thinking && idx as i64 >= last_user { "<think>" } else { "</think>" });
         }
     }
+    out
+}
+
+/// Renders a text-only chat for DeepSeek-V4-Flash (`deepseek4` GGUF chat template, text path;
+/// no tools). The system prompt follows BOS directly; consecutive user/tool turns merge.
+/// Thinking unless `sampling.non_thinking`; earlier assistant turns carry no reasoning.
+pub fn format_ds4(req: &crate::ir::CanonicalRequest) -> String {
+    use crate::ir::{ContentPart, Role};
+    let thinking = !req.sampling.non_thinking;
+    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    if !req.system.is_empty() {
+        out.push_str(&req.system.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n\n"));
+    }
+    let mut in_user = false;
+    for m in &req.messages {
+        let text: String = m
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Text { text } => Some(text.clone()),
+                ContentPart::ToolResult { content, .. } => Some(format!("<tool_result>{content}</tool_result>")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        match m.role {
+            Role::User | Role::Tool => {
+                out.push_str(if in_user { "\n\n" } else { "<｜User｜>" });
+                in_user = true;
+                out.push_str(&text);
+            }
+            Role::Assistant => {
+                if in_user {
+                    out.push_str("<｜Assistant｜></think>");
+                }
+                in_user = false;
+                out.push_str(&text);
+                out.push_str("<｜end▁of▁sentence｜>");
+            }
+        }
+    }
+    out.push_str("<｜Assistant｜>");
+    out.push_str(if thinking { "<think>" } else { "</think>" });
     out
 }

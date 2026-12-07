@@ -524,7 +524,11 @@ mod imp {
             .and_then(|t| t.to_str().ok())
             .unwrap_or("");
         let is_gemma4_tmpl = tmpl_str.contains("<|turn>");
-        // DeepSeek-V4.1: llama_chat_apply_template has no built-in for its Jinja template.
+        // DeepSeek-V4 / V4.1: llama_chat_apply_template has no built-in for their Jinja templates.
+        // V4 (deepseek4) has no <｜System｜> token; V4.1 has it.
+        if tmpl_str.contains("<｜Assistant｜>") && tmpl_str.contains("｜DSML｜") && !tmpl_str.contains("<｜System｜>") {
+            return Ok(crate::backend::nvme_moe::deepseek41_common::format_ds4(req));
+        }
         if tmpl_str.contains("<｜Assistant｜>") && tmpl_str.contains("Reasoning Effort") {
             return Ok(crate::backend::nvme_moe::deepseek41_common::format_ds41(req));
         }
