@@ -34,6 +34,8 @@ pub struct AnthropicMessagesRequest {
     #[serde(default)]
     pub top_p: Option<f64>,
     #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
     pub stop_sequences: Option<Vec<String>>,
     #[serde(default)]
     pub stream: bool,
@@ -313,6 +315,8 @@ fn parse_anthropic_to_canonical(
             max_tokens: req.max_tokens.or(Some(4096)),
             stop: req.stop_sequences.unwrap_or_default(),
             non_thinking,
+            top_k: req.top_k,
+            ..Default::default()
         },
         stream: req.stream,
         priority,
@@ -359,6 +363,7 @@ pub async fn count_tokens(
             max_tokens: None,
             stop: Vec::new(),
             non_thinking: false,
+            ..Default::default()
         },
         stream: false,
         priority: crate::ir::PriorityLane::Interactive,

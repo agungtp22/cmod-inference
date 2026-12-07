@@ -311,6 +311,7 @@ mod tests {
                 max_tokens: Some(64),
                 stop: Vec::new(),
                 non_thinking: true,
+                ..Default::default()
             },
             stream: false,
             priority: PriorityLane::Interactive,

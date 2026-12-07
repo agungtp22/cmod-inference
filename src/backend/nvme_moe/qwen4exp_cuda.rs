@@ -53,7 +53,8 @@ mod imp {
 
     use crate::backend::nvme_moe::cache::{ExpertCacheStats, ExpertKey, NvmeExpertCache, SlotTensorOffsets};
     use crate::backend::nvme_moe::cuda::{
-        at, logits_topk_cand_len, At, CudaMoeDevice, DevAddr, KvPages, PinnedBuf, RopePos, PinnedF32, RoutedExperts, LOGITS_TOPK,
+        at, logits_topk_cand_len, At, CudaMoeDevice, DevAddr, KvPages, PinnedBuf, RopePos, PinnedF32, RoutedExperts,
+        ShexpFused, LOGITS_TOPK,
     };
     use crate::backend::nvme_moe::gguf::{GgmlType, GgufIndex, GgufTensorInfo, MoeModelPlan, TensorSliceRef};
     use crate::backend::nvme_moe::placement::{self, Assignment, GpuOrder, LayerSplit};
@@ -641,6 +642,10 @@ mod imp {
         found.into_iter().next()
     }
 
+    /// VRAM the vision encoder needs beyond its weights (compute buffers), checked before loading.
+    #[cfg(feature = "multimodal")]
+    const VISION_HEADROOM_BYTES: u64 = 768 << 20;
+
     /// Loads the vision encoder on the engine GPU with the most free VRAM (after the model and
     /// the runtime state took theirs). Failures leave the engine text-only.
     #[cfg(feature = "multimodal")]
@@ -651,10 +656,18 @@ mod imp {
             return None;
         }
         let ords: Vec<usize> = inner.gpus.iter().map(|g| g.ordinal).collect();
-        let gpu = crate::backend::nvme_moe::cuda::probe_gpus(Some(&ords))
+        let best = crate::backend::nvme_moe::cuda::probe_gpus(Some(&ords))
             .ok()
-            .and_then(|v| v.into_iter().max_by_key(|g| g.free_bytes).map(|g| g.ordinal))
-            .unwrap_or(ords[0]);
+            .and_then(|v| v.into_iter().max_by_key(|g| g.free_bytes));
+        // ggml aborts the whole process (GGML_ASSERT) when a buffer allocation fails, so check
+        // first: weights plus room for the encoder's compute buffers.
+        let need = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) + VISION_HEADROOM_BYTES;
+        if let Some(g) = best.as_ref().filter(|g| (g.free_bytes as u64) < need) {
+            warn!(mmproj = %path.display(), free_mb = g.free_bytes as u64 >> 20, need_mb = need >> 20,
+                  "vision (mmproj) tidak aktif: VRAM kosong tidak cukup");
+            return None;
+        }
+        let gpu = best.map(|g| g.ordinal).unwrap_or(ords[0]);
         match VisionEncoder::load(&path, Path::new(cfg.model_path.trim()), gpu, inner.hparams.n_embd as usize,
                                   inner.hparams.image_token_id) {
             Ok(v) => Some(Arc::new(v)),
@@ -726,7 +739,14 @@ mod imp {
                 }
                 Ok(out)
             }
-            other => bail!("Tensor 1D/conv {} bertipe {:?} tidak bisa dikonversi ke F32", info.name, other),
+            other => {
+                let n = info.dims.iter().product::<u64>() as usize;
+                let mut f = vec![0f32; n];
+                crate::backend::nvme_moe::quant::ggml_dequant(other, &raw, &mut f).with_context(|| {
+                    format!("Tensor 1D/conv {} bertipe {:?} tidak bisa dikonversi ke F32", info.name, other)
+                })?;
+                Ok(f.iter().flat_map(|v| v.to_le_bytes()).collect())
+            }
         }
     }
 
@@ -1052,11 +1072,8 @@ mod imp {
             };
 
             let tok_embd_type = tok_embd_info.ggml_type;
-            if !matches!(tok_embd_type, GgmlType::Q8_0 | GgmlType::Q6K) {
-                bail!("token_embd.weight bertipe {tok_embd_type:?}; engine qwen4exp CUDA mendukung Q8_0 atau Q6_K");
-            }
-            if tok_embd_type == GgmlType::Q6K && tok_embd_info.dims[0] % 256 != 0 {
-                bail!("token_embd.weight Q6_K butuh n_embd kelipatan 256");
+            if !CudaMoeDevice::supports_embed(tok_embd_type, tok_embd_info.dims[0] as u32) {
+                bail!("token_embd.weight bertipe {tok_embd_type:?} (n_embd {}) belum didukung kernel CUDA", tok_embd_info.dims[0]);
             }
             if !CudaMoeDevice::supports_matvec(output_type) {
                 bail!("output.weight bertipe {:?} belum didukung kernel CUDA", output_type);
@@ -2458,7 +2475,16 @@ mod imp {
                             &ssm_in, &ssm_last, &row(&b.gdn_raw, t0, d.d_inner), d.d_inner as u32,
                             hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state, run as u32)?
                     };
-                    if !multi {
+                    // decode / verify rows: one launch, every row's state copy written
+                    let keep = !multi && run <= 4 && {
+                        let ssm_in = st_io(ssm_state, se.ssm, t0, cur).0;
+                        let outs: Vec<u64> = (t0..t1).map(|t| st_io(ssm_state, se.ssm, t, cur).1.addr()).collect();
+                        m.gdn_recurrent_keep(&row(&b.gdn_qkv_conv, t0, d.qkv_ch), d.qkv_ch as u32,
+                            &row(&b.gdn_beta, t0, d.dt_rank), &row(&b.gdn_alpha, t0, d.dt_rank), d.dt_rank as u32,
+                            &ssm_in, &outs, &row(&b.gdn_raw, t0, d.d_inner), d.d_inner as u32,
+                            hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state)?
+                    };
+                    if !multi && !keep {
                         for t in t0..t1 {
                             let (ssm_in, ssm_out) = st_io(ssm_state, se.ssm, t, cur);
                             let (beta, alpha) = (row(&b.gdn_beta, t, d.dt_rank), row(&b.gdn_alpha, t, d.dt_rank));
@@ -2549,7 +2575,27 @@ mod imp {
         //    moe_out = routed experts + down(swiglu(gate, up)) * sigmoid(gate_inp · x);
         // 6. post-FFN hyper-connection combine.
         mvr(m, w, &layer.router_weight, &b.hc_mixed, d.embd, &b.router_logits, d.n_expert, n)?;
+        let routed = g.routed.as_ref().filter(|r| r.has_layer(l));
+        // Few-row steps: the shared expert rides in the routed expert launches (same sums).
+        let sh_fused = match (routed, layer.shexp_gate, layer.shexp_up, layer.shexp_down) {
+            (Some(r), Some(sg), Some(su), Some(sd)) if layer.shexp_gate_inp.is_some() => {
+                let q = |t: &TensorRef| (t.ggml_type, t.rows, t.cols, t.offset as usize);
+                m.routed_can_fuse_shexp(r, l, &b.hc_mixed, hp.n_embd, nn, [q(&sg), q(&su), q(&sd)]).then(|| ShexpFused {
+                    w: w.addr(),
+                    gate_off: sg.offset as u64,
+                    up_off: su.offset as u64,
+                    down_off: sd.offset as u64,
+                    mid: b.sh_mid.addr(),
+                    down_out: b.sh_down.addr(),
+                })
+            }
+            _ => None,
+        };
         let shexp = match (layer.shexp_gate_inp, layer.shexp_gate, layer.shexp_up, layer.shexp_down) {
+            (Some(sg_inp), Some(_), Some(_), Some(_)) if sh_fused.is_some() => {
+                mvr(m, w, &sg_inp, &b.hc_mixed, d.embd, &b.sh_scalar, 1, n)?;
+                true
+            }
             (Some(sg_inp), Some(sg), Some(su), Some(sd)) => {
                 mvr_segs(m, w, &[(&sg, &b.sh_gate, d.ff_sh), (&su, &b.sh_up, d.ff_sh)], &b.hc_mixed, d.embd, n)?;
                 m.swiglu_separate(&b.sh_gate, &b.sh_up, &b.sh_mid, (d.ff_sh * n) as u32, 0.0)?;
@@ -2559,12 +2605,12 @@ mod imp {
             }
             _ => false,
         };
-        if let Some(r) = g.routed.as_ref().filter(|r| r.has_layer(l)) {
+        if let Some(r) = routed {
             // Expert choice and compute stay on the GPU: no host round trip for this layer. The
             // expert combine, the shared-expert add and the hc combine are one launch.
             m.router_topk(r, &b.router_logits, nn)?;
             let shared: Option<(&dyn DevAddr, &dyn DevAddr)> = shexp.then_some((&b.sh_down, &b.sh_scalar));
-            m.moe_experts_routed_tail(r, l, &b.hc_mixed, hp.n_embd, nn, shared, &b.moe_out, &b.res_hc,
+            m.moe_experts_routed_tail(r, l, &b.hc_mixed, hp.n_embd, nn, shared, sh_fused.as_ref(), &b.moe_out, &b.res_hc,
                 &b.hc_inject, hp.hc)?;
         } else {
             encode_moe_host_rows(inner, layer, b, n, host)?;
@@ -2816,7 +2862,14 @@ mod imp {
         let graphs_ok = !*NO_GRAPHS.get_or_init(|| std::env::var_os("CMOD_QWEN4_NO_GRAPHS").is_some());
         let hp = &inner.hparams;
         let g = &inner.gpus[layer.gpu];
-        if graphs_ok && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
+        // Graphs only pay off for decode-sized steps (launch gaps); a prefill step of hundreds of
+        // rows would also add one exec per distinct row count (up to STEP_ROWS per layer), and
+        // those execs pile up in VRAM until instantiation fails with OUT_OF_MEMORY.
+        static MAX_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let max_rows = *MAX_ROWS.get_or_init(|| {
+            std::env::var("CMOD_QWEN4_GRAPH_MAX_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        });
+        if graphs_ok && rows.len() <= max_rows && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
             g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
             g.dev.capture_begin()?;
             match encode_layer_rows(inner, layer, rows, ri, r0, slots, host) {
@@ -2978,11 +3031,58 @@ mod imp {
         out
     }
 
-    /// Samples from the GPU-selected candidates (`top_v` desc, ties by lower id), with the same
-    /// rule the host sampler used over all logits: greedy below T=0.05, else top-20 + top-p.
-    fn sample_token(top_v: &[f32], top_i: &[u32], temperature: f64, top_p: f64, rng: &mut u64) -> u32 {
-        let cands: Vec<(u32, f32)> =
-            top_i.iter().zip(top_v).filter(|(_, v)| v.is_finite()).map(|(&i, &v)| (i, v)).collect();
+    /// Sampling used when the request leaves a parameter unset: Qwen's recommended settings
+    /// (thinking: T 0.6, top-p 0.95, top-k 20; non-thinking: T 0.7, top-p 0.8, top-k 20). Low
+    /// temperatures in thinking mode make the model repeat itself until max_tokens.
+    struct SamplingDefaults {
+        temperature: f64,
+        top_p: f64,
+        top_k: usize,
+        presence_penalty: f64,
+    }
+
+    impl SamplingDefaults {
+        fn for_mode(thinking: bool) -> Self {
+            if thinking {
+                Self { temperature: 0.6, top_p: 0.95, top_k: 20, presence_penalty: 0.0 }
+            } else {
+                Self { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 0.0 }
+            }
+        }
+    }
+
+    /// OpenAI-style repetition penalties over the tokens generated so far.
+    struct Penalties<'a> {
+        presence: f32,
+        frequency: f32,
+        counts: &'a HashMap<u32, u32>,
+    }
+
+    impl Penalties<'_> {
+        fn adjust(&self, tok: u32, logit: f32) -> f32 {
+            match self.counts.get(&tok) {
+                Some(&c) if c > 0 => logit - self.presence - self.frequency * c as f32,
+                _ => logit,
+            }
+        }
+    }
+
+    /// Samples from the GPU-selected candidates (`top_v` desc, ties by lower id): penalties on
+    /// the logits, then greedy below T=0.05, else top-k (≤ the candidates) + top-p. Without
+    /// penalties the order (and so the result) is that of the candidates as given.
+    fn sample_token(top_v: &[f32], top_i: &[u32], temperature: f64, top_p: f64, top_k: usize, pen: &Penalties,
+                    rng: &mut u64) -> u32 {
+        let mut cands: Vec<(u32, f32)> = top_i
+            .iter()
+            .zip(top_v)
+            .filter(|(_, v)| v.is_finite())
+            .map(|(&i, &v)| (i, pen.adjust(i, v)))
+            .collect();
+        if pen.presence != 0.0 || pen.frequency != 0.0 {
+            // stable: equal logits keep the candidates' order (lower id first)
+            cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        cands.truncate(top_k.max(1));
         let Some(&(best_i, max_v)) = cands.first() else {
             return 0;
         };
@@ -3048,6 +3148,12 @@ mod imp {
         output_count: u64,
         temperature: f64,
         top_p: f64,
+        /// Candidates kept (≤ LOGITS_TOPK).
+        top_k: usize,
+        presence_penalty: f32,
+        frequency_penalty: f32,
+        /// Occurrences of each generated token (kept only when a penalty is set).
+        gen_counts: HashMap<u32, u32>,
         rng: u64,
         parser: NativeOutputParser,
         utf8_buf: Vec<u8>,
@@ -3166,6 +3272,7 @@ mod imp {
         inner.telemetry.mark_slot_reading(slot, &req.request_id, &req.model, lane, ids.len() as u64, 0);
         let _ = job.tx.send(Ok(CanonicalStreamEvent::Start { id: req.request_id.clone(), model: req.model.clone() }));
         // The Qwen4 prompt already opens `<think>` when reasoning is on, so output starts inside it.
+        let def = SamplingDefaults::for_mode(inner.hparams.qwen4_template && !req.sampling.non_thinking);
         let parser = if inner.hparams.qwen4_template && !req.sampling.non_thinking && !qwen4_continues_assistant(&req) {
             NativeOutputParser::new_in_think()
         } else {
@@ -3200,8 +3307,12 @@ mod imp {
             mm,
             max_new,
             output_count: 0,
-            temperature: req.sampling.temperature.unwrap_or(0.2),
-            top_p: req.sampling.top_p.unwrap_or(0.95),
+            temperature: req.sampling.temperature.unwrap_or(def.temperature),
+            top_p: req.sampling.top_p.unwrap_or(def.top_p),
+            top_k: req.sampling.top_k.map_or(def.top_k, |k| k as usize).clamp(1, LOGITS_TOPK),
+            presence_penalty: req.sampling.presence_penalty.unwrap_or(def.presence_penalty) as f32,
+            frequency_penalty: req.sampling.frequency_penalty.unwrap_or(0.0) as f32,
+            gen_counts: HashMap::new(),
             rng: 0x517cc1b727220a95 ^ (started.elapsed().as_nanos() as u64) ^ ((slot as u64) << 32),
             parser,
             utf8_buf: Vec::new(),
@@ -3231,6 +3342,9 @@ mod imp {
             return SeqOutcome::Done(StopReason::EndTurn);
         }
         s.output_count += 1;
+        if s.presence_penalty != 0.0 || s.frequency_penalty != 0.0 {
+            *s.gen_counts.entry(tok).or_insert(0) += 1;
+        }
         s.utf8_buf.extend_from_slice(&vocab.token_to_piece(token, true, None));
         let started = *s.decode_started.get_or_insert_with(Instant::now);
         let live_tps = s.output_count as f64 / started.elapsed().as_secs_f64().max(0.001);
@@ -3661,7 +3775,8 @@ mod imp {
                     if let Some(c) = cand {
                         let k = LOGITS_TOPK;
                         let (tv, ti) = (&grp.top_v.as_slice()[c * k..(c + 1) * k], &grp.top_i.as_slice()[c * k..(c + 1) * k]);
-                        let tok = sample_token(tv, ti, s.temperature, s.top_p, &mut s.rng);
+                        let pen = Penalties { presence: s.presence_penalty, frequency: s.frequency_penalty, counts: &s.gen_counts };
+                        let tok = sample_token(tv, ti, s.temperature, s.top_p, s.top_k, &pen, &mut s.rng);
                         let next_draft = grp.rows.get(t + 1).filter(|nx| nx.slot == r.slot).map(|nx| nx.tok);
                         match accept_token(&inner, s, tok) {
                             SeqOutcome::Continue => {
@@ -4129,6 +4244,63 @@ mod imp {
                     )),
                 }
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod sampling_tests {
+        use super::{sample_token, Penalties, SamplingDefaults};
+        use std::collections::HashMap;
+
+        fn none() -> HashMap<u32, u32> {
+            HashMap::new()
+        }
+
+        #[test]
+        fn greedy_takes_first_candidate_without_penalties() {
+            let counts = none();
+            let pen = Penalties { presence: 0.0, frequency: 0.0, counts: &counts };
+            let mut rng = 1u64;
+            assert_eq!(sample_token(&[5.0, 5.0, 1.0], &[7, 9, 3], 0.0, 0.95, 20, &pen, &mut rng), 7);
+        }
+
+        #[test]
+        fn presence_penalty_moves_off_a_repeated_token() {
+            let mut counts = none();
+            counts.insert(7, 1);
+            let pen = Penalties { presence: 1.5, frequency: 0.0, counts: &counts };
+            let mut rng = 1u64;
+            // 5.0 - 1.5 < 4.0: the second candidate wins under greedy
+            assert_eq!(sample_token(&[5.0, 4.0, 1.0], &[7, 9, 3], 0.0, 0.95, 20, &pen, &mut rng), 9);
+            let pen = Penalties { presence: 0.5, frequency: 0.0, counts: &counts };
+            assert_eq!(sample_token(&[5.0, 4.0, 1.0], &[7, 9, 3], 0.0, 0.95, 20, &pen, &mut rng), 7);
+        }
+
+        #[test]
+        fn frequency_penalty_scales_with_count() {
+            let mut counts = none();
+            counts.insert(7, 3);
+            let pen = Penalties { presence: 0.0, frequency: 0.4, counts: &counts };
+            let mut rng = 1u64;
+            // 5.0 - 3*0.4 = 3.8 < 4.0
+            assert_eq!(sample_token(&[5.0, 4.0], &[7, 9], 0.0, 1.0, 20, &pen, &mut rng), 9);
+        }
+
+        #[test]
+        fn top_k_one_is_greedy_at_any_temperature() {
+            let counts = none();
+            let pen = Penalties { presence: 0.0, frequency: 0.0, counts: &counts };
+            let mut rng = 12345u64;
+            for _ in 0..50 {
+                assert_eq!(sample_token(&[1.0, 0.9, 0.8], &[4, 5, 6], 1.0, 1.0, 1, &pen, &mut rng), 4);
+            }
+        }
+
+        #[test]
+        fn defaults_follow_the_mode() {
+            let (t, n) = (SamplingDefaults::for_mode(true), SamplingDefaults::for_mode(false));
+            assert_eq!((t.temperature, t.top_p, t.top_k), (0.6, 0.95, 20));
+            assert_eq!((n.temperature, n.top_p, n.top_k), (0.7, 0.8, 20));
         }
     }
 }

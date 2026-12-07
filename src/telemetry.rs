@@ -98,6 +98,22 @@ pub struct SystemMetrics {
     pub unified_memory: bool,
     pub disk_read_mbps: f64,
     pub disk_write_mbps: f64,
+    /// Per-GPU readings (NVIDIA, in nvidia-smi order); the gpu_* fields above aggregate them.
+    #[serde(default)]
+    pub gpus: Vec<GpuMetrics>,
+}
+
+/// One GPU's reading from the system probe.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuMetrics {
+    pub index: u32,
+    pub name: String,
+    pub load_pct: Option<f32>,
+    pub vram_used_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+    pub temp_c: Option<f32>,
+    pub power_w: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -108,6 +124,9 @@ pub struct TelemetryHistory {
     pub vram_used_mb: Vec<u64>,
     pub cpu_load_pct: Vec<f32>,
     pub disk_read_mbps: Vec<f64>,
+    /// Load history per GPU, same order as `SystemMetrics::gpus`.
+    #[serde(default)]
+    pub gpu_load_per_gpu: Vec<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +159,7 @@ struct TelemetryInner {
     system: SystemMetrics,
     speed_history: VecDeque<f64>,
     gpu_history: VecDeque<f32>,
+    gpu_history_per: Vec<VecDeque<f32>>,
     vram_history: VecDeque<u64>,
     cpu_history: VecDeque<f32>,
     disk_history: VecDeque<f64>,
@@ -196,6 +216,7 @@ impl TelemetryStore {
             unified_memory,
             disk_read_mbps: 0.0,
             disk_write_mbps: 0.0,
+            gpus: Vec::new(),
         };
 
         let mut logs = VecDeque::with_capacity(MAX_LOGS);
@@ -219,6 +240,7 @@ impl TelemetryStore {
                 system: initial_system,
                 speed_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
                 gpu_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
+                gpu_history_per: Vec::new(),
                 vram_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
                 cpu_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
                 disk_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
@@ -371,7 +393,14 @@ impl TelemetryStore {
         let cpu_pct = sample.cpu_load_pct;
         let disk_mbps = sample.disk_read_mbps;
 
+        let per: Vec<f32> = sample.gpus.iter().map(|x| x.load_pct.unwrap_or(0.0)).collect();
         g.system = sample;
+        if g.gpu_history_per.len() != per.len() {
+            g.gpu_history_per = vec![VecDeque::with_capacity(MAX_HISTORY_POINTS); per.len()];
+        }
+        for (h, v) in g.gpu_history_per.iter_mut().zip(per) {
+            push_capped(h, v, MAX_HISTORY_POINTS);
+        }
         push_capped(&mut g.speed_history, active_speed, MAX_HISTORY_POINTS);
         push_capped(&mut g.gpu_history, gpu_pct, MAX_HISTORY_POINTS);
         push_capped(&mut g.vram_history, vram_mb, MAX_HISTORY_POINTS);
@@ -436,6 +465,7 @@ impl TelemetryStore {
                 vram_used_mb: g.vram_history.iter().copied().collect(),
                 cpu_load_pct: g.cpu_history.iter().copied().collect(),
                 disk_read_mbps: g.disk_history.iter().copied().collect(),
+                gpu_load_per_gpu: g.gpu_history_per.iter().map(|h| h.iter().copied().collect()).collect(),
             },
             expert_cache: g.expert_cache.clone(),
         }
@@ -515,6 +545,7 @@ impl TelemetryStore {
                     unified_memory,
                     disk_read_mbps,
                     disk_write_mbps,
+                    gpus: gpu_sample.gpus,
                 };
 
                 store.record_system_sample(sample);
@@ -604,6 +635,7 @@ struct GpuProbe {
     vram_total_mb: Option<u64>,
     gpu_temp_c: Option<f32>,
     gpu_power_w: Option<f32>,
+    gpus: Vec<GpuMetrics>,
 }
 
 fn probe_gpu_metrics(apple_silicon: bool, is_nvidia: bool) -> GpuProbe {
@@ -611,7 +643,7 @@ fn probe_gpu_metrics(apple_silicon: bool, is_nvidia: bool) -> GpuProbe {
         if let Some(out) = run_probe(
             "nvidia-smi",
             &[
-                "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,index,name",
                 "--format=csv,noheader,nounits",
             ],
         ) {
@@ -671,11 +703,22 @@ fn parse_nvidia_smi_metrics(output: &str) -> GpuProbe {
     let mut power_sum = 0.0f32;
     let mut power_any = false;
 
-    for line in output.lines() {
+    let mut gpus = Vec::new();
+    for (i, line) in output.lines().enumerate() {
         let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
         if parts.len() < 3 {
             continue;
         }
+        // columns 5.. (index, name) are optional; a name may itself contain commas
+        gpus.push(GpuMetrics {
+            index: parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(i as u32),
+            name: if parts.len() > 6 { parts[6..].join(", ") } else { format!("GPU {i}") },
+            load_pct: parts[0].parse().ok(),
+            vram_used_mb: parts[1].parse().ok(),
+            vram_total_mb: parts[2].parse().ok(),
+            temp_c: parts.get(3).and_then(|s| s.parse().ok()),
+            power_w: parts.get(4).and_then(|s| s.parse().ok()),
+        });
         if let Ok(u) = parts[0].parse::<f32>() {
             util_sum += u;
             util_cnt += 1;
@@ -701,6 +744,7 @@ fn parse_nvidia_smi_metrics(output: &str) -> GpuProbe {
         vram_total_mb: (mem_total > 0).then_some(mem_total),
         gpu_temp_c: max_temp,
         gpu_power_w: power_any.then_some(power_sum),
+        gpus,
     }
 }
 
@@ -725,5 +769,25 @@ mod tests {
         assert_eq!(p.vram_total_mb, Some(49152));
         assert_eq!(p.gpu_temp_c, Some(68.0));
         assert_eq!(p.gpu_power_w, Some(470.5));
+        assert_eq!(p.gpus.len(), 2);
+        assert_eq!(p.gpus[1].name, "GPU 1");
+    }
+
+    #[test]
+    fn parses_nvidia_smi_per_gpu_with_index_and_name() {
+        let sample = "12, 9000, 16303, 45, 60.2, 0, NVIDIA GeForce RTX 5080\n87, 21000, 24576, 64, 310.0, 1, NVIDIA GeForce RTX 3090\n";
+        let p = parse_nvidia_smi_metrics(sample);
+        assert_eq!(p.gpus.len(), 2);
+        assert_eq!(p.gpus[1], GpuMetrics {
+            index: 1,
+            name: "NVIDIA GeForce RTX 3090".into(),
+            load_pct: Some(87.0),
+            vram_used_mb: Some(21000),
+            vram_total_mb: Some(24576),
+            temp_c: Some(64.0),
+            power_w: Some(310.0),
+        });
+        assert_eq!(p.gpu_load_pct, Some(49.5));
+        assert_eq!(p.gpu_power_w, Some(370.2));
     }
 }

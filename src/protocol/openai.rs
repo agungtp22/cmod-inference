@@ -30,6 +30,12 @@ pub struct OpenAiChatRequest {
     #[serde(default)]
     pub top_p: Option<f64>,
     #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub max_completion_tokens: Option<u32>,
@@ -296,6 +302,9 @@ fn parse_openai_to_canonical(
             max_tokens: req.max_completion_tokens.or(req.max_tokens),
             stop,
             non_thinking,
+            top_k: req.top_k,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
         },
         stream: req.stream,
         priority,

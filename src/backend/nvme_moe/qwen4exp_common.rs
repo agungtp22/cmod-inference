@@ -129,7 +129,8 @@ pub fn dequant_ple_row(ty: GgmlType, raw: &[u8], dst: &mut [f32]) -> Result<()> 
                 }
             }
         }
-        other => bail!("Tipe PLE table {other:?} belum didukung"),
+        other => crate::backend::nvme_moe::quant::ggml_dequant(other, raw, dst)
+            .map_err(|e| anyhow!("Tipe PLE table {other:?} belum didukung: {e}"))?,
     }
     Ok(())
 }
@@ -573,7 +574,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             response_format: ResponseFormat::Text,
-            sampling: SamplingParams { temperature: None, top_p: None, max_tokens: None, stop: Vec::new(), non_thinking: true },
+            sampling: SamplingParams { non_thinking: true, ..Default::default() },
             stream: false,
             priority: PriorityLane::Interactive,
             prefix_hash: String::new(),

@@ -217,6 +217,15 @@ struct TuiApp {
     status: Option<StatusResponse>,
     last_fetch: Instant,
     poll_interval: Duration,
+    /// `R` pressed: waiting for `y` to restart the server's systemd user service.
+    restart_confirm: bool,
+    /// Short message shown in the footer until the instant passes.
+    notice: Option<(String, Instant)>,
+}
+
+/// systemd user unit that runs the server (`~/.config/systemd/user/cmod.service`).
+fn restart_unit() -> String {
+    std::env::var("CMOD_SERVICE_UNIT").unwrap_or_else(|_| "cmod".to_string())
 }
 
 impl TuiApp {
@@ -277,6 +286,8 @@ pub async fn run_tui(base_url: String, api_key: Option<String>, interval_ms: u64
         status: None,
         last_fetch: Instant::now() - Duration::from_secs(10),
         poll_interval: Duration::from_millis(interval_ms.clamp(250, 5000)),
+        restart_confirm: false,
+        notice: None,
     };
 
     app.fetch_now(&client).await;
@@ -316,6 +327,33 @@ async fn run_event_loop(
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     return Ok(());
+                }
+                if app.restart_confirm {
+                    app.restart_confirm = false;
+                    if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                        let busy = app.status.as_ref().map(|st| {
+                            let sc = &st.scheduler;
+                            sc.interactive_active + sc.batch_active + sc.interactive_queued + sc.batch_queued
+                        });
+                        let msg = match busy {
+                            Some(n) if n > 0 => format!("Batal: server sedang melayani {n} request"),
+                            _ => {
+                                let unit = restart_unit();
+                                match std::process::Command::new("systemctl")
+                                    .args(["--user", "restart", "--no-block", &unit])
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status()
+                                {
+                                    Ok(s) if s.success() => format!("Restart {unit} dimulai (model dimuat ulang ~35 dtk)"),
+                                    Ok(s) => format!("systemctl restart {unit} gagal ({s})"),
+                                    Err(e) => format!("systemctl tidak bisa dijalankan: {e}"),
+                                }
+                            }
+                        };
+                        app.notice = Some((msg, Instant::now() + Duration::from_secs(8)));
+                    }
+                    continue;
                 }
                 if app.filtering {
                     match key.code {
@@ -384,6 +422,7 @@ async fn run_event_loop(
                     KeyCode::Char('r') => {
                         app.fetch_now(client).await;
                     }
+                    KeyCode::Char('R') => app.restart_confirm = true,
                     KeyCode::Char('t') => {
                         app.theme_idx = (app.theme_idx + 1) % THEMES.len();
                     }
@@ -592,14 +631,18 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
     };
 
     let tm = st.telemetry.as_ref();
+    // Per-GPU rows when there is more than one GPU (the cards show aggregates)
+    let gpus: &[crate::telemetry::GpuMetrics] = tm.map(|t| t.system.gpus.as_slice()).unwrap_or(&[]);
+    let gpu_rows = if gpus.len() > 1 { gpus.len() as u16 + 2 } else { 0 };
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Model state + progress bar
-            Constraint::Length(5), // Row 1 metric cards
-            Constraint::Length(5), // Row 2 metric cards
-            Constraint::Min(7),    // Bottom: bars + recent requests
+            Constraint::Length(3),        // Model state + progress bar
+            Constraint::Length(5),        // Row 1 metric cards
+            Constraint::Length(5),        // Row 2 metric cards
+            Constraint::Length(gpu_rows), // Per-GPU breakdown (multi-GPU only)
+            Constraint::Min(7),           // Bottom: bars + recent requests
         ])
         .split(area);
 
@@ -640,9 +683,12 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
     let gpu_label = gpu_pct
         .map(|v| format!("{v:.0} %"))
         .unwrap_or_else(|| "-- %".to_string());
-    let gpu_name = tm
-        .map(|t| short_gpu_name(&t.system.gpu_name))
-        .unwrap_or_else(|| st.hardware.recommended_backend.clone());
+    let gpu_name = if gpus.len() > 1 {
+        format!("avg of {} GPUs", gpus.len())
+    } else {
+        tm.map(|t| short_gpu_name(&t.system.gpu_name))
+            .unwrap_or_else(|| st.hardware.recommended_backend.clone())
+    };
     let gpu_hist: Vec<u64> = tm
         .map(|t| t.history.gpu_load_pct.iter().map(|v| *v as u64).collect())
         .unwrap_or_default();
@@ -777,11 +823,16 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
         th,
     );
 
+    if gpu_rows > 0 {
+        let hist: &[Vec<f32>] = tm.map(|t| t.history.gpu_load_per_gpu.as_slice()).unwrap_or(&[]);
+        draw_gpu_breakdown(f, gpus, hist, vertical[3], th);
+    }
+
     // 4. Bottom split: left gauges (Context fill, KV-Cache L2, System RAM) | right Recent requests
     let bottom = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
-        .split(vertical[3]);
+        .split(vertical[4]);
 
     draw_bottom_bars(f, st, bottom[0], th);
     draw_recent_requests_compact(f, st, bottom[1], th, &app.filter_query);
@@ -896,6 +947,63 @@ fn draw_model_state_bar(f: &mut Frame, app: &TuiApp, st: &StatusResponse, area: 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// One row per GPU: name, load bar, load %, VRAM, temperature, power, and a load sparkline.
+fn draw_gpu_breakdown(
+    f: &mut Frame,
+    gpus: &[crate::telemetry::GpuMetrics],
+    hist: &[Vec<f32>],
+    area: Rect,
+    th: Theme,
+) {
+    let block = Block::default()
+        .title(Span::styled(" GPUs ", Style::default().fg(th.muted)))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    const BAR: usize = 16;
+    for (i, g) in gpus.iter().enumerate() {
+        if i as u16 >= inner.height {
+            break;
+        }
+        let row = Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 };
+        let load = g.load_pct.unwrap_or(0.0).clamp(0.0, 100.0);
+        let filled = ((load / 100.0) * BAR as f32).round() as usize;
+        let bar_color = if load >= 90.0 { th.warn } else { th.accent };
+        let name = short_gpu_name(&g.name.replace("NVIDIA ", "").replace("GeForce ", ""));
+        let vram = match (g.vram_used_mb, g.vram_total_mb) {
+            (Some(u), Some(t)) => format!("{:.1}/{:.0} GB", u as f64 / 1024.0, t as f64 / 1024.0),
+            _ => "--".to_string(),
+        };
+        let temp = g.temp_c.map_or("--".to_string(), |t| format!("{t:.0}°C"));
+        let power = g.power_w.map_or("--".to_string(), |w| format!("{w:.0} W"));
+        let load_txt = g.load_pct.map_or(" --%".to_string(), |v| format!("{v:>3.0}%"));
+        let spans = vec![
+            Span::styled(format!(" GPU{} ", g.index), Style::default().fg(th.muted)),
+            Span::styled(format!("{name:<12} "), Style::default().fg(th.text)),
+            Span::styled("█".repeat(filled), Style::default().fg(bar_color)),
+            Span::styled("░".repeat(BAR - filled), Style::default().fg(th.border)),
+            Span::styled(format!(" {load_txt}"), Style::default().fg(th.text).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  VRAM {vram:<12}"), Style::default().fg(th.text)),
+            Span::styled(format!(" {temp:>5}  {power:>6} "), Style::default().fg(th.muted)),
+        ];
+        let text_w: u16 = spans.iter().map(|s| s.width() as u16).sum();
+        f.render_widget(Paragraph::new(Line::from(spans)), row);
+        // load history in whatever width is left
+        if let Some(h) = hist.get(i) {
+            if row.width > text_w + 4 && !h.is_empty() {
+                let w = row.width - text_w - 2;
+                let data: Vec<u64> = h.iter().rev().take(w as usize).rev().map(|v| *v as u64).collect();
+                let spark_area = Rect { x: row.x + text_w + 1, y: row.y, width: w, height: 1 };
+                f.render_widget(
+                    Sparkline::default().data(&data).max(100).style(Style::default().fg(bar_color)),
+                    spark_area,
+                );
+            }
+        }
+    }
+}
+
 fn draw_metric_card(
     f: &mut Frame,
     area: Rect,
@@ -1686,7 +1794,18 @@ fn draw_connect(f: &mut Frame, app: &TuiApp, area: Rect) {
 
 fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
     let th = app.theme();
-    let line = if app.filtering {
+    let notice = app.notice.as_ref().filter(|(_, until)| Instant::now() < *until);
+    let line = if app.restart_confirm {
+        Line::from(vec![
+            Span::styled(
+                format!("Restart server ({}.service)? ", restart_unit()),
+                Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("y = ya, tombol lain = batal", Style::default().fg(th.muted)),
+        ])
+    } else if let Some((msg, _)) = notice {
+        Line::from(Span::styled(msg.as_str(), Style::default().fg(th.accent).add_modifier(Modifier::BOLD)))
+    } else if app.filtering {
         Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(th.accent).add_modifier(Modifier::BOLD)),
             Span::styled(&app.filter_query, Style::default().fg(th.text)),
@@ -1695,7 +1814,7 @@ fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
     } else {
         Line::from(Span::styled(
             format!(
-                "1-7 views   / filter   Space freeze   r refresh   t theme ({})   b open in browser   ? help   q quit",
+                "1-7 views   / filter   Space freeze   r refresh   R restart   t theme ({})   b open in browser   ? help   q quit",
                 app.theme().name
             ),
             Style::default().fg(th.muted),
@@ -1707,7 +1826,7 @@ fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
 fn draw_help_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
     let th = app.theme();
     let w = area.width.min(58);
-    let h = 13.min(area.height);
+    let h = 14.min(area.height);
     let modal = Rect {
         x: (area.width.saturating_sub(w)) / 2,
         y: (area.height.saturating_sub(h)) / 2,
@@ -1719,6 +1838,7 @@ fn draw_help_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
         Line::from("  1..7 / Tab / ←→   Pindah tab view"),
         Line::from("  Space             Freeze / resume live polling"),
         Line::from("  r                 Refresh segera"),
+        Line::from("  R                 Restart server (systemd, saat idle)"),
         Line::from("  /                 Filter Requests / Logs"),
         Line::from("  ↑↓ / j k          Scroll Requests / Logs"),
         Line::from("  t                 Ganti warna tema"),
@@ -1778,5 +1898,35 @@ fn short_gpu_name(name: &str) -> String {
         trimmed.chars().take(22).collect()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::GpuMetrics;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn gpu_breakdown_renders_one_row_per_gpu() {
+        let gpus = vec![
+            GpuMetrics { index: 0, name: "NVIDIA GeForce RTX 5080".into(), load_pct: Some(12.0), vram_used_mb: Some(14900),
+                         vram_total_mb: Some(16303), temp_c: Some(45.0), power_w: Some(60.2) },
+            GpuMetrics { index: 1, name: "NVIDIA GeForce RTX 3090".into(), load_pct: Some(93.0), vram_used_mb: Some(23300),
+                         vram_total_mb: Some(24576), temp_c: Some(66.0), power_w: Some(312.0) },
+        ];
+        let hist = vec![vec![5.0, 10.0, 12.0], vec![40.0, 90.0, 93.0]];
+        let mut term = Terminal::new(TestBackend::new(110, 4)).unwrap();
+        term.draw(|f| draw_gpu_breakdown(f, &gpus, &hist, f.area(), THEMES[0])).unwrap();
+        let buf = term.backend().buffer().clone();
+        let lines: Vec<String> = (0..4)
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect();
+        for l in &lines {
+            println!("{l}");
+        }
+        assert!(lines[1].contains("GPU0 RTX 5080") && lines[1].contains("12%") && lines[1].contains("14.6/16 GB"));
+        assert!(lines[2].contains("GPU1 RTX 3090") && lines[2].contains("93%") && lines[2].contains("312 W"));
     }
 }

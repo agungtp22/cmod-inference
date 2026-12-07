@@ -114,11 +114,12 @@ __device__ __forceinline__ void mm_store_bf16(const MmBf16Raw& r, uint* dst) {
 #define EPI_HCMIX 1
 #define WT_Q6K 0
 #define WT_BF16 1
+#define WT_GEN 2  // any GGML type through deq8<QT> (cuda_quant.cuh); cols % 128 == 0
 
 // acc[r, t] = sum_c W[r, c] * X[t, c]. W: Q6_K rows of `cols` (multiple of 256, 2-byte aligned) or
 // BF16 rows (cols multiple of 128, 16-byte aligned). X row t: x + xrow(t)*xs, xrow = t (idx == 0) or
 // idx[t] / x_group; xsilu: X = silu(x * xscale). x 16-byte aligned, xs % 4 == 0.
-template <int WT, int EPI>
+template <int WT, int EPI, int QT = 0>
 __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float* __restrict__ x, ulong xs,
         float* __restrict__ y, ulong ys, uint rows, uint cols, uint ntok, uint t0,
         const uint* __restrict__ idx, uint x_group, float xscale, uint xsilu,
@@ -135,7 +136,9 @@ __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float
     uint grow;
     if (EPI == EPI_HCMIX) grow = (lr >> 4) * embd + min(blockIdx.x * 16 + (lr & 15), embd - 1);
     else grow = min(blockIdx.x * MM_BM + lr, rows - 1);
-    const uchar* wrow = WT == WT_Q6K ? w + (ulong)grow * (cols / 256) * 210 : w + (ulong)grow * cols * 2;
+    const uchar* wrow = WT == WT_Q6K ? w + (ulong)grow * (cols / 256) * 210
+                      : WT == WT_GEN ? w + (ulong)grow * qt_row_bytes<QT>(cols)
+                                     : w + (ulong)grow * cols * 2;
 
     const uint xt = tid >> 3, xc = (tid & 7) * 16;
     const bool xv = t0 + xt < ntok;
@@ -153,13 +156,23 @@ __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float
     MmBf16Raw rawb;
     float4 xr4[4];
     if (WT == WT_Q6K) mm_load_raw(raw, wrow, 0, p * 8);
-    else mm_load_bf16(rawb, wrow + p * 64);
+    else if (WT == WT_BF16) mm_load_bf16(rawb, wrow + p * 64);
     #pragma unroll
     for (int i = 0; i < 4; i++) xr4[i] = xv ? *(const float4*)(xrow + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
 
     for (uint kb = 0; kb < cols; kb += MM_BK) {
         if (WT == WT_Q6K) mm_store_w(raw, &Ws[lr][p * 4]);
-        else mm_store_bf16(rawb, &Ws[lr][p * 16]);
+        else if (WT == WT_BF16) mm_store_bf16(rawb, &Ws[lr][p * 16]);
+        else {
+            // weights kb + p*32 .. +31 of row lr, as 16 f16x2 words (same layout as BF16)
+            #pragma unroll
+            for (uint q = 0; q < 4; q++) {
+                float v[8];
+                deq8<QT>(wrow, kb + p * 32 + q * 8, v);
+                *(uint4*)&Ws[lr][p * 16 + q * 4] =
+                    make_uint4(mm_pack(v[0], v[1]), mm_pack(v[2], v[3]), mm_pack(v[4], v[5]), mm_pack(v[6], v[7]));
+            }
+        }
         {
             if (xsilu) {
                 #pragma unroll
@@ -193,7 +206,7 @@ __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float
         __syncthreads();
         if (kb + MM_BK < cols) {  // prefetch the next chunk while the tensor cores work
             if (WT == WT_Q6K) mm_load_raw(raw, wrow, kb + MM_BK, p * 8);
-            else mm_load_bf16(rawb, wrow + (ulong)(kb + MM_BK) * 2 + p * 64);
+            else if (WT == WT_BF16) mm_load_bf16(rawb, wrow + (ulong)(kb + MM_BK) * 2 + p * 64);
             #pragma unroll
             for (int i = 0; i < 4; i++)
                 xr4[i] = xv ? *(const float4*)(xrow + kb + MM_BK + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -306,6 +319,35 @@ extern "C" __global__ void __launch_bounds__(256) mmg_q6_k_tc(const ulong* __res
     }
     mm_body<WT_Q6K, EPI_STORE>(w + off, x, xs, y, ys, rows, cols, tl.z, 0, idx, x_group, 1.0f, 0, 0, 0);
 }
+
+// Generic types (cuda_quant.cuh), cols % 128 == 0: dense mmq_<t>_tc and grouped mmgq_<t>_tc,
+// same launch shapes and arguments as mm_q6_k_tc / mmg_q6_k_tc.
+#define QT_MMA_KERNELS(name, QT) \
+    extern "C" __global__ void __launch_bounds__(256) mmq_##name##_tc(const uchar* __restrict__ w_raw, \
+            const float* __restrict__ x, ulong xs, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off, \
+            uint ntok) { \
+        mm_body<WT_GEN, EPI_STORE, QT>(w_raw + off, x, xs, y, ys, rows, cols, ntok, blockIdx.y * MM_BN, 0, 1, 1.0f, \
+                                       0, 0, 0); \
+    } \
+    extern "C" __global__ void __launch_bounds__(256) mmgq_##name##_tc(const ulong* __restrict__ table, \
+            uint table_base, const uint4* __restrict__ tiles, const uint* __restrict__ perm, \
+            const float* __restrict__ x, ulong xs, uint x_group, float* __restrict__ y, ulong ys, uint rows, \
+            uint cols, ulong off) { \
+        const uint4 tl = tiles[blockIdx.y]; \
+        if (tl.z == 0) return; \
+        const uchar* w = (const uchar*)table[table_base + tl.x]; \
+        const uint* idx = perm + tl.y; \
+        if (w == 0) { \
+            const uint r0 = blockIdx.x * MM_BM; \
+            for (uint i = threadIdx.x; i < MM_BM * tl.z; i += blockDim.x) { \
+                const uint r = r0 + i % MM_BM, t = i / MM_BM; \
+                if (r < rows) y[(ulong)idx[t] * ys + r] = 0.0f; \
+            } \
+            return; \
+        } \
+        mm_body<WT_GEN, EPI_STORE, QT>(w + off, x, xs, y, ys, rows, cols, tl.z, 0, idx, x_group, 1.0f, 0, 0, 0); \
+    }
+QT_FOR_EACH_MMA(QT_MMA_KERNELS)
 
 // Sorts the n pair ids by expert sel[p] (< n_expert <= 1024) into perm and cuts each expert's run
 // into tiles of <= 32: tiles[0..max_tiles) = (expert, start, count), unused ones count 0.

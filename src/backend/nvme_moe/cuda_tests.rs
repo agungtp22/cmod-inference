@@ -661,6 +661,35 @@ fn bench_matvec() {
     }
 }
 
+/// Two-token Q6_K matvecs (MTP verify) at Qwen4 sizes. On the 5080 the larger matrices stay in
+/// its 64 MB L2 across iterations, so only the 3090 numbers reflect DRAM bandwidth.
+#[test]
+#[ignore]
+fn bench_matvec_b2() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for (rows, cols, name) in [(8192usize, 2048usize, "gdn qkv"), (4096, 2048, "gdn z"), (2048, 4096, "ssm_out"),
+                               (512, 2048, "attn k"), (2048, 512, "shexp down")] {
+        let w = rand_weights(T::Q6K, rows, cols, 1);
+        let gw = d.upload_u8(&w).unwrap();
+        let gx = up(&d, &rnd(2 * cols, 2));
+        let gy = d.alloc_f32(2 * rows).unwrap();
+        let run = || d.launch_matvec_rows(&gw, 0, T::Q6K, rows as u32, cols as u32, &gx, cols, &gy, rows, 2).unwrap();
+        for _ in 0..20 {
+            run();
+        }
+        d.synchronize().unwrap();
+        let iters = 500;
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            run();
+        }
+        d.synchronize().unwrap();
+        let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("b2 {name:10} {rows}x{cols}: {us:7.1} us {:6.0} GB/s", w.len() as f64 / us / 1e3);
+    }
+}
+
 /// Host reference of the router (same as qwen4exp_cuda::select_topk_softmax).
 fn topk_softmax_ref(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
     let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -684,11 +713,19 @@ fn gpu_routed_experts_match_host_dispatch() {
     let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let d = CudaMoeDevice::new(ord, 8, 1 << 18, 512, 512).unwrap();
     let (embd, n_expert, k, layer) = (256usize, 8usize, 3usize, 1usize);
-    for (ty, ff, fused) in [(T::Q8_0, 64usize, false), (T::Q8_0, 64, true), (T::Q6K, 256, false), (T::Q6K, 256, true)] {
-        let bytes_of = |rows: usize, cols: usize| match ty {
-            T::Q6K => rows * cols / 256 * 210,
-            _ => rows * cols / 32 * 34,
-        };
+    for (ty, ff, fused) in [
+        (T::Q8_0, 64usize, false),
+        (T::Q8_0, 64, true),
+        (T::Q6K, 256, false),
+        (T::Q6K, 256, true),
+        // generic kernels (mvq_*_multi, mmgq_*_tc)
+        (T::Q4K, 256, false),
+        (T::IQ2XXS, 256, true),
+        (T::IQ4XS, 256, false),
+        (T::Q4_0, 128, true),
+    ] {
+        let (qk, bs) = ty.block_geometry().unwrap();
+        let bytes_of = |rows: usize, cols: usize| rows * cols / qk as usize * bs as usize;
         let tref = |rows: usize, cols: usize| TensorSliceRef {
             shard_idx: 0,
             abs_offset: 0,
@@ -712,14 +749,14 @@ fn gpu_routed_experts_match_host_dispatch() {
         };
         let mut entries = Vec::new();
         for e in 0..n_expert {
-            let mut data = rand_weights(ty, 2 * ff, embd, 100 + e as u64);
-            data.extend(rand_weights(ty, embd, ff, 200 + e as u64));
+            let mut data = rand_blocks(ty, 2 * ff, embd, 100 + e as u64);
+            data.extend(rand_blocks(ty, embd, ff, 200 + e as u64));
             d.write_slot_for_test(e, &data, layer as u16, e as u16).unwrap();
             entries.push((layer, e, e, offsets));
         }
         // 2 and 4 rows (the deduped Q6_K multi kernels): row 1 repeats row 0's experts exactly
         // and row 3 shares part of them, so blocks must merge picks.
-        for n_rows in [2usize, 4, 40] {
+        for n_rows in [2usize, 3, 4, 40] {
             let r = d.build_routed(2, n_expert, k, n_rows, &entries).unwrap();
             let x = rnd(embd * n_rows, 5);
             let gx = up(&d, &x);
@@ -755,7 +792,7 @@ fn gpu_routed_experts_match_host_dispatch() {
             // 16+ rows: grouped tensor-core GEMM (f16 inputs)
             let name = format!("routed {ty:?} fused={fused} rows={n_rows}");
             let (g, h) = (down(&d, &gpu_out, embd * n_rows), down(&d, &host_out, embd * n_rows));
-            if n_rows >= 16 && ty == T::Q6K {
+            if n_rows >= 16 {
                 for t in 0..n_rows {
                     close_rms(&format!("{name} row {t}"), &g[t * embd..(t + 1) * embd], &h[t * embd..(t + 1) * embd], 1e-2);
                 }
@@ -811,7 +848,7 @@ fn matvec_rows_mma_close_to_per_row() {
 fn matvec_rows_matches_per_row() {
     use crate::backend::nvme_moe::gguf::GgmlType as T;
     let Some(d) = dev() else { return };
-    for (ty, rows, cols) in [(T::Q6K, 300usize, 512usize), (T::F32, 37, 256), (T::F16, 5, 2048), (T::BF16, 1, 512), (T::Q8_0, 40, 256)] {
+    for (ty, rows, cols) in [(T::Q6K, 300usize, 512usize), (T::Q6K, 1100, 2048), (T::F32, 37, 256), (T::F16, 5, 2048), (T::BF16, 1, 512), (T::Q8_0, 40, 256)] {
         let w = d.upload_u8(&rand_weights(ty, rows, cols, 9)).unwrap();
         for n in [1usize, 2, 3, 8, 11] {
             let (xs, ys) = (cols + 4, rows + 1);
@@ -1092,9 +1129,9 @@ fn hc_up_mix_matches_separate() {
     use crate::backend::nvme_moe::gguf::GgmlType as T;
     let Some(d) = dev() else { return };
     let (embd, hc, lr) = (2048usize, 4usize, 256usize);
-    for ty in [T::BF16, T::F32] {
+    for ty in [T::BF16, T::F16, T::F32] {
         let w = d.upload_u8(&rand_weights(ty, hc * embd, lr, 21)).unwrap();
-        for rows in [1usize, 2] {
+        for rows in [1usize, 2, 3, 4, 5] {
             let lo0 = rnd(rows * lr, 30 + rows as u64);
             let xn = up(&d, &rnd(rows * hc * embd, 31));
             let (la, lb) = (up(&d, &lo0), up(&d, &lo0));
@@ -1200,7 +1237,7 @@ fn routed_tail_matches_separate() {
         let (oa, ob) = (d.alloc_f32(rows * embd).unwrap(), d.alloc_f32(rows * embd).unwrap());
         d.router_topk(&r, &glog, rows as u32).unwrap();
         let shared: Option<(&dyn DevAddr, &dyn DevAddr)> = with_shared.then_some((&sh_down, &sh_sc));
-        d.moe_experts_routed_tail(&r, 0, &gx, embd as u32, rows as u32, shared, &oa, &ra, &inj, hc as u32).unwrap();
+        d.moe_experts_routed_tail(&r, 0, &gx, embd as u32, rows as u32, shared, None, &oa, &ra, &inj, hc as u32).unwrap();
         d.moe_experts_routed(&r, 0, &gx, &ob, embd as u32, true, 0.0, rows as u32).unwrap();
         if with_shared {
             d.add_sigmoid_scalar_mul_rows(&ob, &sh_down, &sh_sc, embd as u32, rows as u32).unwrap();
@@ -1208,6 +1245,169 @@ fn routed_tail_matches_separate() {
         d.hc_combine_rows(&rb, &ob, &inj, embd as u32, hc as u32, rows as u32).unwrap();
         assert_bits(&format!("moe_out rows={rows}"), &down(&d, &oa, rows * embd), &down(&d, &ob, rows * embd));
         assert_bits(&format!("res_hc rows={rows}"), &down(&d, &ra, rows * hc * embd), &down(&d, &rb, rows * hc * embd));
+    }
+}
+
+/// Few-row Q6_K experts with the shared expert in the same launches (ShexpFused) = routed tail
+/// plus the shared expert's own matvecs and swiglu, bit for bit (2, 3 and 4 rows).
+#[test]
+fn routed_tail_shexp_fused_matches_separate() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::cuda::{DevAddr, ShexpFused};
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (embd, ff, n_expert, k, hc) = (2048usize, 512usize, 16usize, 8usize, 4usize);
+    let mat = ff * embd / 256 * 210;
+    let d = CudaMoeDevice::new(ord, n_expert, 3 * mat, embd, ff).unwrap();
+    let tref = |r: usize, c: usize| TensorSliceRef {
+        shard_idx: 0,
+        abs_offset: 0,
+        byte_len: (r * c / 256 * 210) as u64,
+        cols: c as u32,
+        rows: r as u32,
+        ggml_type: T::Q6K,
+    };
+    let offsets = SlotTensorOffsets::SplitGateUp {
+        gate_offset: 0,
+        gate: tref(ff, embd),
+        up_offset: mat,
+        up: tref(ff, embd),
+        down_offset: 2 * mat,
+        down: tref(embd, ff),
+    };
+    let mut entries = Vec::new();
+    for e in 0..n_expert {
+        let mut data = rand_weights(T::Q6K, 2 * ff, embd, 600 + e as u64);
+        data.extend(rand_weights(T::Q6K, embd, ff, 700 + e as u64));
+        d.write_slot_for_test(e, &data, 0, e as u16).unwrap();
+        entries.push((0, e, e, offsets));
+    }
+    // Shared expert at odd-block offsets of a resident buffer (gate, up, down).
+    let pad = 210 * 3;
+    let mut sw = vec![0u8; pad];
+    sw.extend(rand_weights(T::Q6K, ff, embd, 801));
+    sw.extend(rand_weights(T::Q6K, ff, embd, 802));
+    sw.extend(rand_weights(T::Q6K, embd, ff, 803));
+    let w = d.upload_u8(&sw).unwrap();
+    let (go, uo, dof) = (pad, pad + mat, pad + 2 * mat);
+    let r = d.build_routed(1, n_expert, k, 32, &entries).unwrap();
+    for rows in [2usize, 3, 4] {
+        let gx = up(&d, &rnd(embd * rows, 90 + rows as u64));
+        let glog = up(&d, &rnd(n_expert * rows, 91 + rows as u64));
+        let sh_sc = up(&d, &rnd(rows, 93));
+        let inj = up(&d, &rnd(rows * hc, 94));
+        let res0 = rnd(rows * hc * embd, 95);
+        let (ra, rb) = (up(&d, &res0), up(&d, &res0));
+        let (oa, ob) = (d.alloc_f32(rows * embd).unwrap(), d.alloc_f32(rows * embd).unwrap());
+        let (mid_a, down_a) = (d.alloc_f32(rows * ff).unwrap(), d.alloc_f32(rows * embd).unwrap());
+        let (g_b, u_b, mid_b, down_b) = (
+            d.alloc_f32(rows * ff).unwrap(),
+            d.alloc_f32(rows * ff).unwrap(),
+            d.alloc_f32(rows * ff).unwrap(),
+            d.alloc_f32(rows * embd).unwrap(),
+        );
+        d.router_topk(&r, &glog, rows as u32).unwrap();
+        let q = |off: usize, r_: usize, c: usize| (T::Q6K, r_ as u32, c as u32, off);
+        assert!(d.routed_can_fuse_shexp(&r, 0, &gx, embd as u32, rows as u32, [q(go, ff, embd), q(uo, ff, embd), q(dof, embd, ff)]));
+        let sh = ShexpFused {
+            w: w.addr(),
+            gate_off: go as u64,
+            up_off: uo as u64,
+            down_off: dof as u64,
+            mid: mid_a.addr(),
+            down_out: down_a.addr(),
+        };
+        let sa: Option<(&dyn DevAddr, &dyn DevAddr)> = Some((&down_a, &sh_sc));
+        d.moe_experts_routed_tail(&r, 0, &gx, embd as u32, rows as u32, sa, Some(&sh), &oa, &ra, &inj, hc as u32).unwrap();
+        d.launch_matvec_rows(&w, go, T::Q6K, ff as u32, embd as u32, &gx, embd, &g_b, ff, rows).unwrap();
+        d.launch_matvec_rows(&w, uo, T::Q6K, ff as u32, embd as u32, &gx, embd, &u_b, ff, rows).unwrap();
+        d.swiglu_separate(&g_b, &u_b, &mid_b, (rows * ff) as u32, 0.0).unwrap();
+        d.launch_matvec_rows(&w, dof, T::Q6K, embd as u32, ff as u32, &mid_b, ff, &down_b, embd, rows).unwrap();
+        let sb: Option<(&dyn DevAddr, &dyn DevAddr)> = Some((&down_b, &sh_sc));
+        d.moe_experts_routed_tail(&r, 0, &gx, embd as u32, rows as u32, sb, None, &ob, &rb, &inj, hc as u32).unwrap();
+        assert_bits(&format!("sh mid rows={rows}"), &down(&d, &mid_a, rows * ff), &down(&d, &mid_b, rows * ff));
+        assert_bits(&format!("sh down rows={rows}"), &down(&d, &down_a, rows * embd), &down(&d, &down_b, rows * embd));
+        assert_bits(&format!("moe_out rows={rows}"), &down(&d, &oa, rows * embd), &down(&d, &ob, rows * embd));
+        assert_bits(&format!("res_hc rows={rows}"), &down(&d, &ra, rows * hc * embd), &down(&d, &rb, rows * hc * embd));
+    }
+}
+
+/// The fused few-row expert path gives the same results when captured into a CUDA graph and
+/// replayed (graph exec updated with new inputs) as when launched directly.
+#[test]
+fn routed_tail_shexp_fused_graph_matches_direct() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::cuda::{DevAddr, ShexpFused};
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (embd, ff, n_expert, k, hc, rows) = (2048usize, 512usize, 16usize, 8usize, 4usize, 2usize);
+    let mat = ff * embd / 256 * 210;
+    let d = CudaMoeDevice::new(ord, n_expert, 3 * mat, embd, ff).unwrap();
+    let tref = |r: usize, c: usize| TensorSliceRef {
+        shard_idx: 0,
+        abs_offset: 0,
+        byte_len: (r * c / 256 * 210) as u64,
+        cols: c as u32,
+        rows: r as u32,
+        ggml_type: T::Q6K,
+    };
+    let offsets = SlotTensorOffsets::SplitGateUp {
+        gate_offset: 0,
+        gate: tref(ff, embd),
+        up_offset: mat,
+        up: tref(ff, embd),
+        down_offset: 2 * mat,
+        down: tref(embd, ff),
+    };
+    let mut entries = Vec::new();
+    for e in 0..n_expert {
+        let mut data = rand_weights(T::Q6K, 2 * ff, embd, 600 + e as u64);
+        data.extend(rand_weights(T::Q6K, embd, ff, 700 + e as u64));
+        d.write_slot_for_test(e, &data, 0, e as u16).unwrap();
+        entries.push((0, e, e, offsets));
+    }
+    let mut sw = rand_weights(T::Q6K, 2 * ff, embd, 801);
+    sw.extend(rand_weights(T::Q6K, embd, ff, 803));
+    let w = d.upload_u8(&sw).unwrap();
+    let r = d.build_routed(1, n_expert, k, 32, &entries).unwrap();
+    let gx = d.alloc_f32(embd * rows).unwrap();
+    let glog = d.alloc_f32(n_expert * rows).unwrap();
+    let sh_sc = up(&d, &rnd(rows, 93));
+    let inj = up(&d, &rnd(rows * hc, 94));
+    let res = d.alloc_f32(rows * hc * embd).unwrap();
+    let out = d.alloc_f32(rows * embd).unwrap();
+    let (mid, sdown) = (d.alloc_f32(rows * ff).unwrap(), d.alloc_f32(rows * embd).unwrap());
+    let sh = ShexpFused { w: w.addr(), gate_off: 0, up_off: mat as u64, down_off: 2 * mat as u64, mid: mid.addr(), down_out: sdown.addr() };
+    let step = |graph: bool| {
+        if graph {
+            d.capture_begin().unwrap();
+        }
+        d.router_topk(&r, &glog, rows as u32).unwrap();
+        let sa: Option<(&dyn DevAddr, &dyn DevAddr)> = Some((&sdown, &sh_sc));
+        d.moe_experts_routed_tail(&r, 0, &gx, embd as u32, rows as u32, sa, Some(&sh), &out, &res, &inj, hc as u32).unwrap();
+        if graph {
+            d.capture_end_launch(0xD0D0).unwrap();
+        }
+    };
+    for it in 0..4u64 {
+        let (x, lg, r0) = (rnd(embd * rows, 900 + it), rnd(n_expert * rows, 950 + it), rnd(rows * hc * embd, 990 + it));
+        let mut got = Vec::new();
+        for graph in [false, true] {
+            d.htod_f32(&x, &gx).unwrap();
+            d.htod_f32(&lg, &glog).unwrap();
+            d.htod_f32(&r0, &res).unwrap();
+            step(graph);
+            got.push((down(&d, &out, rows * embd), down(&d, &res, rows * hc * embd), down(&d, &mid, rows * ff)));
+        }
+        assert_bits(&format!("mid it {it}"), &got[1].2, &got[0].2);
+        assert_bits(&format!("moe_out it {it}"), &got[1].0, &got[0].0);
+        assert_bits(&format!("res_hc it {it}"), &got[1].1, &got[0].1);
     }
 }
 
@@ -1450,4 +1650,289 @@ fn bench_routed_q6k_shared_rows() {
     d.synchronize().unwrap();
     let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
     println!("routed q6k 2 rows (4 shared): {us:.1} us");
+}
+
+/// Few-row fused expert path at Qwen4 sizes (split Q6_K gate/up/down, 2 rows with 12 distinct
+/// experts, shared expert along): the time of one moe_experts_routed_tail. On the 5080 the
+/// expert weights stay in its 64 MB L2 across iterations: compare kernels on the 3090.
+#[test]
+#[ignore]
+fn bench_routed_dd_split() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::cuda::{DevAddr, ShexpFused};
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    if dev().is_none() {
+        return;
+    }
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (embd, ff, n_expert, k, n_rows, hc) = (2048usize, 512usize, 16usize, 8usize, 2usize, 4usize);
+    let mat = ff * embd / 256 * 210;
+    let d = CudaMoeDevice::new(ord, n_expert, 3 * mat, embd, ff).unwrap();
+    let tref = |r: usize, c: usize| TensorSliceRef {
+        shard_idx: 0,
+        abs_offset: 0,
+        byte_len: (r * c / 256 * 210) as u64,
+        cols: c as u32,
+        rows: r as u32,
+        ggml_type: T::Q6K,
+    };
+    let offsets = SlotTensorOffsets::SplitGateUp {
+        gate_offset: 0,
+        gate: tref(ff, embd),
+        up_offset: mat,
+        up: tref(ff, embd),
+        down_offset: 2 * mat,
+        down: tref(embd, ff),
+    };
+    let mut entries = Vec::new();
+    for e in 0..n_expert {
+        let mut data = rand_weights(T::Q6K, 2 * ff, embd, 100 + e as u64);
+        data.extend(rand_weights(T::Q6K, embd, ff, 200 + e as u64));
+        d.write_slot_for_test(e, &data, 0, e as u16).unwrap();
+        entries.push((0usize, e, e, offsets));
+    }
+    let mut sw = rand_weights(T::Q6K, 2 * ff, embd, 801);
+    sw.extend(rand_weights(T::Q6K, embd, ff, 803));
+    let w = d.upload_u8(&sw).unwrap();
+    let r = d.build_routed(1, n_expert, k, n_rows, &entries).unwrap();
+    let gx = up(&d, &rnd(embd * n_rows, 5));
+    let mut logits = vec![-5.0f32; n_expert * n_rows];
+    (0..8).for_each(|e| logits[e] = 1.0 + e as f32 * 0.01);
+    (4..12).for_each(|e| logits[n_expert + e] = 1.0 + e as f32 * 0.01);
+    let glog = up(&d, &logits);
+    d.router_topk(&r, &glog, n_rows as u32).unwrap();
+    let (mid, sdown, ssc) = (d.alloc_f32(n_rows * ff).unwrap(), d.alloc_f32(n_rows * embd).unwrap(), up(&d, &rnd(n_rows, 7)));
+    let (out, res, inj) = (d.alloc_f32(n_rows * embd).unwrap(), up(&d, &rnd(n_rows * hc * embd, 8)), up(&d, &rnd(n_rows * hc, 9)));
+    let sh = ShexpFused { w: w.addr(), gate_off: 0, up_off: mat as u64, down_off: 2 * mat as u64, mid: mid.addr(), down_out: sdown.addr() };
+    let run = || {
+        let sa: Option<(&dyn DevAddr, &dyn DevAddr)> = Some((&sdown, &ssc));
+        d.moe_experts_routed_tail(&r, 0, &gx, embd as u32, n_rows as u32, sa, Some(&sh), &out, &res, &inj, hc as u32).unwrap()
+    };
+    for _ in 0..50 {
+        run();
+    }
+    d.synchronize().unwrap();
+    let iters = 2000;
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        run();
+    }
+    d.synchronize().unwrap();
+    let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let mb = 13.0 * 3.0 * mat as f64 / 1e6;
+    println!("dd split 2 rows (12 experts + shared): {us:.1} us, {:.0} GB/s weights", mb * 1e3 / us);
+}
+
+// ---------------------------------------------------------------------------
+// Generic GGML types (cuda_quant.cuh): every type the Qwen4 GGUF variants use
+// ---------------------------------------------------------------------------
+
+/// Types with generic kernels (`GEN_QUANT` in cuda.rs).
+fn gen_types() -> Vec<crate::backend::nvme_moe::gguf::GgmlType> {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    vec![
+        T::Q4_0, T::Q4_1, T::Q5_0, T::Q5_1, T::Q8_0, T::MXFP4, T::Q2K, T::Q3K, T::Q4K, T::Q5K, T::Q6K,
+        T::IQ2XXS, T::IQ2XS, T::IQ2S, T::IQ3XXS, T::IQ3S, T::IQ1S, T::IQ1M, T::IQ4NL, T::IQ4XS,
+    ]
+}
+
+/// Random blocks of any quantised type, with sane scales (finite f16, small e8m0 exponents) so the
+/// values stay in the f16 range.
+fn rand_blocks(ty: crate::backend::nvme_moe::gguf::GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let (qk, bs) = ty.block_geometry().unwrap();
+    let (qk, bs) = (qk as usize, bs as usize);
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out: Vec<u8> = (0..rows * cols / qk * bs)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 24) as u8
+        })
+        .collect();
+    let f16_fields: &[usize] = match ty {
+        T::Q4_1 | T::Q5_1 | T::Q4K | T::Q5K => &[0, 2],
+        T::Q2K => &[80, 82],
+        T::Q3K => &[108],
+        T::Q6K => &[208],
+        T::MXFP4 | T::IQ1M => &[],
+        _ => &[0],
+    };
+    for (bi, blk) in out.chunks_exact_mut(bs).enumerate() {
+        for (k, &o) in f16_fields.iter().enumerate() {
+            let v = 0.002 + 0.001 * ((bi + k) % 7) as f32;
+            blk[o..o + 2].copy_from_slice(&f16::from_f32(v).to_le_bytes());
+        }
+        match ty {
+            T::MXFP4 => blk[0] = 118 + (bi % 8) as u8,
+            T::IQ1M => {
+                // the f16 super-block scale is the top nibble of the 4 u16 scale words
+                let su = f16::from_f32(0.003 + 0.001 * (bi % 5) as f32).to_bits();
+                for w in 0..4 {
+                    let o = 48 + 2 * w;
+                    let cur = u16::from_le_bytes([blk[o], blk[o + 1]]);
+                    let v = (cur & 0x0fff) | (((su >> (4 * w)) & 0xf) << 12);
+                    blk[o..o + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn host_dequant(ty: crate::backend::nvme_moe::gguf::GgmlType, w: &[u8], n: usize) -> Vec<f32> {
+    let mut out = vec![0f32; n];
+    crate::backend::nvme_moe::quant::ggml_dequant(ty, w, &mut out).unwrap();
+    out
+}
+
+/// deq8<QT> on the GPU gives ggml's own to_float values (up to fma contraction).
+#[test]
+fn generic_dequant_matches_ggml() {
+    let Some(d) = dev() else { return };
+    for ty in gen_types() {
+        for &(rows, cols) in &[(3usize, 512usize), (2, 768)] {
+            let w = rand_blocks(ty, rows, cols, 17 + cols as u64);
+            let want = host_dequant(ty, &w, rows * cols);
+            assert!(want.iter().all(|v| v.is_finite()), "{ty:?}: reference not finite");
+            let mut buf = vec![0u8; 3]; // odd offset: every type must cope with unaligned rows
+            buf.extend_from_slice(&w);
+            let gw = d.upload_u8(&buf).unwrap();
+            let out = d.alloc_f32(rows * cols).unwrap();
+            d.dequant_rows(ty, &gw, 3, cols as u32, rows as u32, &out).unwrap();
+            close(&format!("deq {ty:?} {rows}x{cols}"), &down(&d, &out, rows * cols), &want, 1e-6);
+        }
+    }
+}
+
+/// Generic matvec and embedding rows against ggml dequant + an f64 dot product.
+#[test]
+fn generic_matvec_and_embed_match_ggml() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for ty in gen_types() {
+        for &(rows, cols) in &[(37usize, 512usize), (5, 2048), (64, 1024), (9, 768)] {
+            let w = rand_blocks(ty, rows, cols, rows as u64 * 31 + cols as u64);
+            let wf = host_dequant(ty, &w, rows * cols);
+            let x = rnd(cols, 7);
+            let cpu: Vec<f32> = (0..rows)
+                .map(|r| wf[r * cols..(r + 1) * cols].iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32)
+                .collect();
+            let mut buf = vec![0u8; 256];
+            buf.extend_from_slice(&w);
+            let gw = d.upload_u8(&buf).unwrap();
+            let gx = up(&d, &x);
+            let gy = d.alloc_f32(rows).unwrap();
+            d.launch_matvec(&gw, 256, ty, rows as u32, cols as u32, &gx, &gy).unwrap();
+            let got = down(&d, &gy, rows);
+            let scale = cpu.iter().map(|v| v.abs()).fold(1e-3f32, f32::max);
+            for (i, (g, c)) in got.iter().zip(&cpu).enumerate() {
+                assert!((g - c).abs() <= 1e-4 * scale + 1e-6, "{ty:?} {rows}x{cols} row {i}: gpu {g} cpu {c}");
+            }
+            // embedding row 1 (scaled), from a buffer that starts at the matrix
+            if ty != T::Q8_0 && ty != T::Q6K || cols % 256 == 0 {
+                let ge = d.upload_u8(&w).unwrap();
+                let out = d.alloc_f32(cols).unwrap();
+                d.embed_row(ty, &ge, &out, 1, cols as u32, 0.5).unwrap();
+                let want: Vec<f32> = wf[cols..2 * cols].iter().map(|v| v * 0.5).collect();
+                close(&format!("embed {ty:?} {cols}"), &down(&d, &out, cols), &want, 1e-6);
+            }
+        }
+    }
+}
+
+/// Tensor-core GEMM of every generic type (prefill batches) stays close to one matvec per row.
+#[test]
+fn generic_mma_close_to_per_row() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for ty in gen_types().into_iter().filter(|t| *t != T::Q6K) {
+        for (rows, cols) in [(300usize, 512usize), (70, 1024)] {
+            let w = d.upload_u8(&rand_blocks(ty, rows, cols, 9)).unwrap();
+            for n in [32usize, 45] {
+                let (xs, ys) = (cols + 4, rows + 1);
+                let x = up(&d, &rnd(n * xs, 31 + n as u64));
+                let yb = d.alloc_f32(n * ys).unwrap();
+                let yr = d.alloc_f32(n * ys).unwrap();
+                d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &x, xs, &yb, ys, n).unwrap();
+                for t in 0..n {
+                    d.launch_matvec(&w, 0, ty, rows as u32, cols as u32, &at(&x, t * xs), &at(&yr, t * ys)).unwrap();
+                }
+                let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
+                for t in 0..n {
+                    close_rms(&format!("mma {ty:?} {rows}x{cols} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 1e-2);
+                }
+            }
+        }
+    }
+}
+
+/// Generic vs tuned matvec at the Qwen4 decode shapes (run twice, with CMOD_GENERIC_QUANT=0/1):
+/// `cargo test --release --features "cuda nvme-cuda multimodal" --lib bench_generic_matvec -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_generic_matvec() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    let shapes: &[(usize, usize, &str)] = &[(1024, 2048, "expert gate_up"), (2048, 512, "expert down"), (12288, 2048, "attn qkv"), (248320, 2048, "output")];
+    for ty in [T::Q6K, T::Q4K, T::Q5K, T::Q8_0, T::IQ4NL, T::IQ4XS, T::Q4_0, T::Q3K, T::IQ2XXS, T::IQ2S, T::IQ3XXS, T::IQ3S, T::IQ1M] {
+        for &(rows, cols, name) in shapes {
+            if name == "output" && !matches!(ty, T::Q4K | T::Q6K) {
+                continue;
+            }
+            // 4 copies, rotated, so the 5080's L2 does not hold the whole matrix
+            let w = rand_blocks(ty, rows, cols, 1);
+            let copies: Vec<_> = (0..4).map(|_| d.upload_u8(&w).unwrap()).collect();
+            let gx = up(&d, &rnd(cols, 2));
+            let gy = d.alloc_f32(rows).unwrap();
+            for c in &copies {
+                d.launch_matvec(c, 0, ty, rows as u32, cols as u32, &gx, &gy).unwrap();
+            }
+            d.synchronize().unwrap();
+            let iters = 200;
+            let t = std::time::Instant::now();
+            for i in 0..iters {
+                d.launch_matvec(&copies[i % 4], 0, ty, rows as u32, cols as u32, &gx, &gy).unwrap();
+            }
+            d.synchronize().unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("{ty:7?} {name:15} {rows:6}x{cols:<5} {us:8.1} us {:7.1} GB/s", w.len() as f64 / us / 1e3);
+        }
+    }
+}
+
+/// gdn_recurrent_keep (decode / MTP verify rows in one launch) = one gdn_recurrent_step per token,
+/// bit for bit, including every token's state copy.
+#[test]
+fn gdn_recurrent_keep_matches_steps() {
+    let Some(d) = dev() else { return };
+    for (nk, nv, hd) in [(16usize, 32usize, 128usize), (2, 4, 256)] {
+        for ntok in 1usize..=4 {
+            let qkv_len = nk * hd * 2 + nv * hd;
+            let (qs, abs, os) = (qkv_len + 8, nv + 3, nv * hd + 4);
+            let qkv = up(&d, &rnd(ntok * qs, 41));
+            let beta = up(&d, &rnd(ntok * abs, 42).iter().map(|v| (v + 1.0) / 2.0).collect::<Vec<_>>());
+            let gate = up(&d, &rnd(ntok * abs, 43).iter().map(|v| -0.5 * (v + 1.0)).collect::<Vec<_>>());
+            let se = nv * hd * hd;
+            let s0 = rnd(se, 44);
+            // copies 0..=ntok: copy 0 is the input, copy t+1 token t's state (as the engine's ring)
+            let ka = up(&d, &[s0.clone(), vec![0.0; ntok * se]].concat());
+            let kb = up(&d, &[s0.clone(), vec![0.0; ntok * se]].concat());
+            let (oa, ob) = (d.alloc_f32(ntok * os).unwrap(), d.alloc_f32(ntok * os).unwrap());
+            let outs: Vec<u64> = (0..ntok).map(|t| at(&ka, (t + 1) * se).addr()).collect();
+            assert!(d.gdn_recurrent_keep(&qkv, qs as u32, &beta, &gate, abs as u32, &at(&ka, 0), &outs, &oa, os as u32,
+                nk as u32, nv as u32, hd as u32).unwrap());
+            for t in 0..ntok {
+                d.gdn_recurrent_step(&at(&qkv, t * qs), &at(&beta, t * abs), &at(&gate, t * abs), &at(&kb, t * se),
+                    &at(&kb, (t + 1) * se), &at(&ob, t * os), nk as u32, nv as u32, hd as u32).unwrap();
+            }
+            let (ga, gb) = (down(&d, &oa, ntok * os), down(&d, &ob, ntok * os));
+            for t in 0..ntok {
+                assert_bits(&format!("keep hd={hd} n={ntok} out t={t}"), &ga[t * os..t * os + nv * hd], &gb[t * os..t * os + nv * hd]);
+            }
+            assert_bits(&format!("keep hd={hd} n={ntok} states"), &down(&d, &ka, (ntok + 1) * se), &down(&d, &kb, (ntok + 1) * se));
+        }
+    }
 }

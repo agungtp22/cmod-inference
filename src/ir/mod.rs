@@ -81,13 +81,22 @@ pub enum ResponseFormat {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SamplingParams {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
     pub max_tokens: Option<u32>,
     pub stop: Vec<String>,
     pub non_thinking: bool,
+    /// Keep only the k most likely tokens (backends may cap it).
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    /// OpenAI-style: subtracted once from the logit of every token already generated.
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    /// OpenAI-style: subtracted per occurrence from the logit of generated tokens.
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

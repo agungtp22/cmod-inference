@@ -3,6 +3,49 @@ use half::f16;
 
 use crate::backend::nvme_moe::gguf::GgmlType;
 
+/// Dequantizes `out.len()` values of GGML type `t` from `raw` with ggml's own `to_float` (the
+/// llama.cpp linked into this binary), for host-side rows of types without a Rust decoder.
+#[cfg(feature = "native")]
+pub fn ggml_dequant(t: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<()> {
+    use std::ffi::{c_char, c_void};
+    #[repr(C)]
+    struct TypeTraits {
+        type_name: *const c_char,
+        blck_size: i64,
+        blck_size_interleave: i64,
+        type_size: usize,
+        is_quantized: bool,
+        to_float: Option<unsafe extern "C" fn(*const c_void, *mut f32, i64)>,
+        from_float_ref: Option<unsafe extern "C" fn(*const f32, *mut c_void, i64)>,
+    }
+    extern "C" {
+        fn ggml_get_type_traits(t: u32) -> *const TypeTraits;
+    }
+    let Some((qk, bs)) = t.block_geometry() else {
+        bail!("ggml_dequant: tipe {t:?} tidak dikenal");
+    };
+    let n = out.len() as u64;
+    if n % qk != 0 || (raw.len() as u64) < n / qk * bs {
+        bail!("ggml_dequant: {n} nilai {t:?} butuh {} byte, ada {}", n / qk * bs, raw.len());
+    }
+    // SAFETY: ggml returns a pointer into its static type table for every valid id (checked above
+    // through block_geometry); to_float reads n/qk blocks from raw and writes n floats to out.
+    unsafe {
+        let tr = ggml_get_type_traits(t.to_u32());
+        if tr.is_null() || (*tr).blck_size as u64 != qk || (*tr).type_size as u64 != bs {
+            bail!("ggml_dequant: tabel tipe ggml tidak cocok untuk {t:?}");
+        }
+        let f = (*tr).to_float.ok_or_else(|| anyhow::anyhow!("ggml_dequant: {t:?} tanpa to_float"))?;
+        f(raw.as_ptr() as *const c_void, out.as_mut_ptr(), n as i64);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "native"))]
+pub fn ggml_dequant(t: GgmlType, _raw: &[u8], _out: &mut [f32]) -> Result<()> {
+    bail!("ggml_dequant: tipe {t:?} butuh fitur `native` (llama.cpp)")
+}
+
 pub const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];

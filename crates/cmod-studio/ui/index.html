@@ -1031,14 +1031,19 @@
             <div class="inline"><button id="sys-default-btn" class="link-btn">Use as default for new chats</button></div>
           </div>
           <div class="field">
-            <label for="temp-input">Temperature <span id="temp-val" class="val">0.2</span></label>
-            <input id="temp-input" type="range" min="0" max="1.5" step="0.05" value="0.2">
-            <div class="help">Lower is more deterministic. 0.1–0.3 works well for code.</div>
+            <label for="temp-input">Temperature <span id="temp-val" class="val">0.6</span></label>
+            <input id="temp-input" type="range" min="0" max="1.5" step="0.05" value="0.6">
+            <div class="help">Lower is more deterministic. With thinking on, keep it around 0.6: below ~0.4 the model can loop until it runs out of tokens.</div>
           </div>
           <div class="field">
             <label for="topp-input">Top-p <span id="topp-val" class="val">1.00</span></label>
             <input id="topp-input" type="range" min="0.05" max="1" step="0.05" value="1">
-            <div class="help">Nucleus sampling. 1.00 = off (not sent).</div>
+            <div class="help">Nucleus sampling. 1.00 = server default (not sent).</div>
+          </div>
+          <div class="field">
+            <label for="pres-input">Presence penalty <span id="pres-val" class="val">0.00</span></label>
+            <input id="pres-input" type="range" min="0" max="2" step="0.1" value="0">
+            <div class="help">Pushes the model away from tokens it already wrote. 0.5–1.5 stops repetition loops. 0 = off (not sent).</div>
           </div>
           <div class="field">
             <label for="max-tok-input">Max output tokens <span id="max-tok-val" class="val">2048</span></label>
@@ -1525,8 +1530,9 @@ const EXAMPLE_SCHEMA = {
 
 const DEFAULT_PREFS = {
   defaultSystem: DEFAULT_SYSTEM,
-  temp: 0.2,
+  temp: 0.6,
   topP: 1,
+  presence: 0,
   maxTok: 0, // 0 = Max: up to the rest of the server's context window
   stop: '',
   lane: 'interactive',
@@ -1673,6 +1679,14 @@ function loadPrefs() {
   if (!Array.isArray(prefs.userPrompts)) prefs.userPrompts = [];
   migrateMaxTok();
   migrateWeb();
+  migrateTemp();
+}
+// The default temperature was 0.2, which makes thinking-mode output loop: move the untouched old
+// default to 0.6 once.
+function migrateTemp() {
+  if (prefs.tempV === 1) return;
+  if (prefs.temp === 0.2) prefs.temp = 0.6;
+  prefs.tempV = 1;
 }
 // Web search became on by default: turn it on once for prefs saved before.
 function migrateWeb() {
@@ -1741,6 +1755,7 @@ segBind('drawer-tabs', 'pane', setDrawerPane);
 function applyParamUI() {
   $('temp-input').value = prefs.temp; $('temp-val').textContent = Number(prefs.temp).toFixed(2);
   $('topp-input').value = prefs.topP; $('topp-val').textContent = Number(prefs.topP).toFixed(2);
+  $('pres-input').value = prefs.presence || 0; $('pres-val').textContent = Number(prefs.presence || 0).toFixed(2);
   syncMaxTokUI();
   $('stop-input').value = prefs.stop;
   segSet('lane-seg', prefs.lane, 'lane');
@@ -1758,6 +1773,7 @@ function applyParamUI() {
 }
 $('temp-input').addEventListener('input', (e) => { prefs.temp = +e.target.value; $('temp-val').textContent = prefs.temp.toFixed(2); savePrefs(); });
 $('topp-input').addEventListener('input', (e) => { prefs.topP = +e.target.value; $('topp-val').textContent = prefs.topP.toFixed(2); savePrefs(); });
+$('pres-input').addEventListener('input', (e) => { prefs.presence = +e.target.value; $('pres-val').textContent = prefs.presence.toFixed(2); savePrefs(); });
 // Output-token slider: up to the server's context window; its far end (stored as 0) is Max.
 function syncMaxTokUI() {
   const el = $('max-tok-input'), total = state.maxModelLen || 32768;
@@ -2381,6 +2397,7 @@ async function loadServerPrefs() {
     if (!Array.isArray(prefs.userPrompts)) prefs.userPrompts = [];
     if (remote.maxTokV !== 2) { delete prefs.maxTokV; migrateMaxTok(); saveServerPrefs(); }
     if (remote.webV !== 1) { delete prefs.webV; migrateWeb(); saveServerPrefs(); }
+    if (remote.tempV !== 1) { delete prefs.tempV; migrateTemp(); saveServerPrefs(); }
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch (_) {}
     applyAppearance();
     applyParamUI();
@@ -3477,6 +3494,7 @@ function buildRequestBody(thread, upto) {
     enable_thinking: prefs.think,
   };
   if (prefs.topP < 1) body.top_p = prefs.topP;
+  if (prefs.presence > 0) body.presence_penalty = prefs.presence;
   const stops = parseStops();
   if (stops.length) body.stop = stops;
   if (prefs.rf === 'json') body.response_format = { type: 'json_object' };
@@ -4519,7 +4537,7 @@ claude`;
   $('snippet-curl').textContent =
 `curl -N ${origin}/v1/chat/completions \\${auth.key ? '\n  -H "Authorization: Bearer $CMOD_API_KEY" \\' : ''}
   -H "Content-Type: application/json" \\
-  -d '{"model":"${m}","stream":true,"temperature":0.2,"messages":[{"role":"user","content":"Hello!"}]}'`;
+  -d '{"model":"${m}","stream":true,"temperature":0.6,"messages":[{"role":"user","content":"Hello!"}]}'`;
   $('snippet-python').textContent =
 `from openai import OpenAI
 

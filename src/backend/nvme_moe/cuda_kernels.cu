@@ -34,10 +34,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     acc = warp_sum(acc); \
     if (lane == 0) y[row] = acc;
 
-__constant__ i8 KVALUES_IQ4NL[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
-
 __device__ __forceinline__ void matvec_f32_body(MV_ARGS) {
     MV_ROW()
     const float* w = (const float*)(w_raw + off) + (ulong)row * cols;
@@ -61,113 +57,6 @@ __device__ __forceinline__ void matvec_bf16_body(MV_ARGS) {
     for (uint c = lane; c < cols; c += 32) {
         float wf = __uint_as_float(((uint)ld_u16(w + (ulong)c * 2)) << 16);
         acc += wf * x[c];
-    }
-    MV_FINISH()
-}
-
-__device__ __forceinline__ void matvec_q5_1_body(MV_ARGS) {
-    MV_ROW()
-    uint nb = cols / 32;
-    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 24;
-    float acc = 0.0f;
-    for (uint b = lane; b < nb; b += 32) {
-        const uchar* blk = row_ptr + (ulong)b * 24;
-        float d = h2f(ld_u16(blk));
-        float m = h2f(ld_u16(blk + 2));
-        uint qh = (uint)blk[4] | ((uint)blk[5] << 8) | ((uint)blk[6] << 16) | ((uint)blk[7] << 24);
-        const uchar* qs = blk + 8;
-        const float* xb = x + b * 32;
-        float s = 0.0f;
-        for (uint j = 0; j < 16; j++) {
-            uint xh0 = ((qh >> j) << 4) & 0x10u;
-            uint xh1 = (qh >> (j + 12)) & 0x10u;
-            float x0 = (float)((qs[j] & 0x0fu) | xh0);
-            float x1 = (float)((qs[j] >> 4) | xh1);
-            s += (x0 * d + m) * xb[j] + (x1 * d + m) * xb[j + 16];
-        }
-        acc += s;
-    }
-    MV_FINISH()
-}
-
-__device__ __forceinline__ void get_scale_min_k4(uint j, const uchar* q, uchar& d_out, uchar& m_out) {
-    if (j < 4) {
-        d_out = q[j] & 63;
-        m_out = q[j + 4] & 63;
-    } else {
-        d_out = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4);
-        m_out = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-    }
-}
-
-__device__ __forceinline__ void matvec_q4_k_body(MV_ARGS) {
-    MV_ROW()
-    uint nb = cols / 256;
-    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 144;
-    float acc = 0.0f;
-    for (uint b = lane; b < nb; b += 32) {
-        const uchar* blk = row_ptr + (ulong)b * 144;
-        float d = h2f(ld_u16(blk));
-        float dmin = h2f(ld_u16(blk + 2));
-        const uchar* scales = blk + 4;
-        const uchar* qs = blk + 16;
-        uint y_off = b * 256;
-        uint is = 0;
-        for (uint j = 0; j < 4; j++) {
-            uchar sc1, m1_q, sc2, m2_q;
-            get_scale_min_k4(is, scales, sc1, m1_q);
-            get_scale_min_k4(is + 1, scales, sc2, m2_q);
-            float d1 = d * (float)sc1, m1 = dmin * (float)m1_q;
-            float d2 = d * (float)sc2, m2 = dmin * (float)m2_q;
-            const uchar* q = qs + j * 32;
-            float s1 = 0.0f, s2 = 0.0f;
-            for (uint l = 0; l < 32; l++) {
-                s1 += (d1 * (float)(q[l] & 0x0fu) - m1) * x[y_off + l];
-                s2 += (d2 * (float)(q[l] >> 4) - m2) * x[y_off + 32 + l];
-            }
-            acc += s1 + s2;
-            y_off += 64;
-            is += 2;
-        }
-    }
-    MV_FINISH()
-}
-
-__device__ __forceinline__ void matvec_q5_k_body(MV_ARGS) {
-    MV_ROW()
-    uint nb = cols / 256;
-    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 176;
-    float acc = 0.0f;
-    for (uint b = lane; b < nb; b += 32) {
-        const uchar* blk = row_ptr + (ulong)b * 176;
-        float d = h2f(ld_u16(blk));
-        float dmin = h2f(ld_u16(blk + 2));
-        const uchar* scales = blk + 4;
-        const uchar* qh = blk + 16;
-        const uchar* qs = blk + 48;
-        uint y_off = b * 256;
-        uint is = 0;
-        uchar u1 = 1, u2 = 2;
-        for (uint j = 0; j < 4; j++) {
-            uchar sc1, m1_q, sc2, m2_q;
-            get_scale_min_k4(is, scales, sc1, m1_q);
-            get_scale_min_k4(is + 1, scales, sc2, m2_q);
-            float d1 = d * (float)sc1, m1 = dmin * (float)m1_q;
-            float d2 = d * (float)sc2, m2 = dmin * (float)m2_q;
-            const uchar* q = qs + j * 32;
-            float s1 = 0.0f, s2 = 0.0f;
-            for (uint l = 0; l < 32; l++) {
-                float v1 = (float)((q[l] & 0x0fu) + ((qh[l] & u1) ? 16u : 0u));
-                float v2 = (float)((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
-                s1 += (d1 * v1 - m1) * x[y_off + l];
-                s2 += (d2 * v2 - m2) * x[y_off + 32 + l];
-            }
-            acc += s1 + s2;
-            y_off += 64;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
-        }
     }
     MV_FINISH()
 }
@@ -397,71 +286,6 @@ __device__ __forceinline__ void matvec_q8_0_scalar_body(MV_ARGS) {
     MV_FINISH()
 }
 
-__device__ __forceinline__ void matvec_iq4_nl_body(MV_ARGS) {
-    MV_ROW()
-    uint nb = cols / 32;
-    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 18;
-    float acc = 0.0f;
-    for (uint b = lane; b < nb; b += 32) {
-        const uchar* blk = row_ptr + (ulong)b * 18;
-        float d = h2f(ld_u16(blk));
-        const uchar* qs = blk + 2;
-        const float* xb = x + b * 32;
-        float s = 0.0f;
-        for (uint j = 0; j < 16; j++) {
-            uchar q = qs[j];
-            s += (float)KVALUES_IQ4NL[q & 0x0f] * xb[j] + (float)KVALUES_IQ4NL[q >> 4] * xb[j + 16];
-        }
-        acc += d * s;
-    }
-    MV_FINISH()
-}
-
-__device__ __forceinline__ void matvec_iq3_s_body(MV_ARGS, const uint* __restrict__ iq3s_grid) {
-    MV_ROW()
-    uint nb = cols / 256;
-    const uchar* row_ptr = w_raw + off + (ulong)row * nb * 110;
-    float acc = 0.0f;
-    for (uint b = lane; b < nb; b += 32) {
-        const uchar* blk = row_ptr + (ulong)b * 110;
-        float d = h2f(ld_u16(blk));
-        const uchar* qs_all = blk + 2;
-        const uchar* qh_all = blk + 66;
-        const uchar* signs_all = blk + 74;
-        const uchar* scales = blk + 106;
-        uint y_off = b * 256;
-        uint qs_off = 0, qh_off = 0, signs_off = 0;
-        for (uint ib32 = 0; ib32 < 8; ib32 += 2) {
-            uchar sc = scales[ib32 >> 1];
-            float dbs[2];
-            dbs[0] = d * (float)(1 + 2 * (int)(sc & 0x0f));
-            dbs[1] = d * (float)(1 + 2 * (int)(sc >> 4));
-            for (uint half_i = 0; half_i < 2; half_i++) {
-                uint qh0 = (uint)qh_all[qh_off + half_i];
-                for (uint l = 0; l < 4; l++) {
-                    uint idx1 = (uint)qs_all[qs_off + 2 * l] | ((qh0 << (8 - 2 * l)) & 256u);
-                    uint idx2 = (uint)qs_all[qs_off + 2 * l + 1] | ((qh0 << (7 - 2 * l)) & 256u);
-                    uint g1 = iq3s_grid[idx1];
-                    uint g2 = iq3s_grid[idx2];
-                    uchar s = signs_all[signs_off + l];
-                    float sub = 0.0f;
-                    for (uint j = 0; j < 4; j++) {
-                        float v1 = (float)((g1 >> (j * 8)) & 0xffu) * ((s & (1u << j)) ? -1.0f : 1.0f);
-                        float v2 = (float)((g2 >> (j * 8)) & 0xffu) * ((s & (1u << (j + 4))) ? -1.0f : 1.0f);
-                        sub += v1 * x[y_off + j] + v2 * x[y_off + j + 4];
-                    }
-                    acc += dbs[half_i] * sub;
-                    y_off += 8;
-                }
-                qs_off += 8;
-                signs_off += 4;
-            }
-            qh_off += 2;
-        }
-    }
-    MV_FINISH()
-}
-
 __device__ __forceinline__ float safe_tanh(float v) { return tanhf(fminf(fmaxf(v, -15.0f), 15.0f)); }
 __device__ __forceinline__ float gelu_tanh(float g) {
     return 0.5f * g * (1.0f + safe_tanh(0.79788456f * (g + 0.044715f * g * g * g)));
@@ -595,21 +419,6 @@ extern "C" __global__ void matvec_bf16_multi(MVM_ARGS) {
     MVM_SETUP()
     matvec_bf16_body(w, x + (ulong)(j / x_group) * x_stride, yj, rows, cols, off);
 }
-extern "C" __global__ void matvec_q5_1(MV_ARGS) { matvec_q5_1_body(w_raw, x, y, rows, cols, off); }
-extern "C" __global__ void matvec_q5_1_multi(MVM_ARGS) {
-    MVM_SETUP()
-    matvec_q5_1_body(w, x + (ulong)(j / x_group) * x_stride, yj, rows, cols, off);
-}
-extern "C" __global__ void matvec_q4_k(MV_ARGS) { matvec_q4_k_body(w_raw, x, y, rows, cols, off); }
-extern "C" __global__ void matvec_q4_k_multi(MVM_ARGS) {
-    MVM_SETUP()
-    matvec_q4_k_body(w, x + (ulong)(j / x_group) * x_stride, yj, rows, cols, off);
-}
-extern "C" __global__ void matvec_q5_k(MV_ARGS) { matvec_q5_k_body(w_raw, x, y, rows, cols, off); }
-extern "C" __global__ void matvec_q5_k_multi(MVM_ARGS) {
-    MVM_SETUP()
-    matvec_q5_k_body(w, x + (ulong)(j / x_group) * x_stride, yj, rows, cols, off);
-}
 extern "C" __global__ void matvec_q6_k(MV_ARGS) { matvec_q6_k_body(w_raw, x, y, rows, cols, off); }
 extern "C" __global__ void matvec_q6_k_multi(MVM_ARGS) {
     MVM_SETUP()
@@ -620,20 +429,7 @@ extern "C" __global__ void matvec_q8_0_multi(MVM_ARGS) {
     MVM_SETUP()
     matvec_q8_0_body(w, x + (ulong)(j / x_group) * x_stride, yj, rows, cols, off);
 }
-extern "C" __global__ void matvec_iq4_nl(MV_ARGS) { matvec_iq4_nl_body(w_raw, x, y, rows, cols, off); }
-extern "C" __global__ void matvec_iq4_nl_multi(MVM_ARGS) {
-    MVM_SETUP()
-    matvec_iq4_nl_body(w, x + (ulong)(j / x_group) * x_stride, yj, rows, cols, off);
-}
 extern "C" __global__ void matvec_q6_k_split(MV_ARGS) { matvec_q6_k_split_body(w_raw, x, y, rows, cols, off); }
-extern "C" __global__ void matvec_iq3_s(MV_ARGS, const uint* __restrict__ iq3s_grid) {
-    matvec_iq3_s_body(w_raw, x, y, rows, cols, off, iq3s_grid);
-}
-extern "C" __global__ void matvec_iq3_s_multi(MVM_ARGS, const uint* __restrict__ iq3s_grid) {
-    MVM_SETUP()
-    matvec_iq3_s_body(w, x + (ulong)(j / x_group) * x_stride, yj, rows, cols, off, iq3s_grid);
-}
-
 // MoE router on the GPU: softmax over n logits, the k largest (ties -> lower index), weights
 // renormalised over the k (same as the host select_topk_softmax). One block of 256 threads,
 // n <= 1024, k <= 32.
@@ -1041,6 +837,63 @@ __device__ __forceinline__ void gdn_recurrent_multi_body(const float* qkv, uint 
     #pragma unroll
     for (int j = 0; j < PL; j++) state_out[srow + lane + 32 * j] = st[j];
 }
+// gdn_recurrent_multi for 1..4 tokens (decode / MTP verify) that also writes every token's state:
+// token t's state goes to keep.p[t] (the per-row copies MTP rollback needs). Same arithmetic as
+// gdn_recurrent_step per token (bit-identical); state read once, kept in registers.
+struct GdnKeep { ulong p[4]; };
+template <int PL>
+__device__ __forceinline__ void gdn_recurrent_keep_body(const float* qkv, uint qkv_stride, const float* beta,
+        const float* gate, uint ab_stride, const float* state, GdnKeep keep, float* out, uint out_stride,
+        uint num_k_heads, uint num_v_heads, uint head_dim, uint q_off, uint k_off, uint v_off, uint ntok) {
+    const uint lane = threadIdx.x & 31;
+    const uint v_col = blockIdx.x * 4 + (threadIdx.x >> 5), vh = blockIdx.y;
+    if (v_col >= head_dim || vh >= num_v_heads) return;
+    const uint kh = vh % num_k_heads;
+    const ulong srow = ((ulong)vh * head_dim + v_col) * head_dim;
+    float st[PL];
+    #pragma unroll
+    for (int j = 0; j < PL; j++) st[j] = state[srow + lane + 32 * j];
+    const float inv_sqrt = rsqrtf((float)head_dim);
+    #pragma unroll
+    for (int t = 0; t < 4; t++) {  // constant t: keep.p[t] stays in registers
+        if (t >= (int)ntok) break;
+        const float* row = qkv + (ulong)t * qkv_stride;
+        const float* q = row + q_off + (ulong)kh * head_dim;
+        const float* k = row + k_off + (ulong)kh * head_dim;
+        const float v_val = row[v_off + (ulong)vh * head_dim + v_col];
+        const float decay = expf(gate[(ulong)t * ab_stride + vh]);
+        const float b = beta[(ulong)t * ab_stride + vh];
+        float kr[PL];
+        float s_k = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < PL; j++) {
+            kr[j] = k[lane + 32 * j];
+            st[j] *= decay;
+            s_k += st[j] * kr[j];
+        }
+        s_k = warp_sum(s_k);
+        const float d = (v_val - s_k) * b;
+        float y = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < PL; j++) {
+            st[j] += kr[j] * d;
+            y += st[j] * q[lane + 32 * j];
+        }
+        y = warp_sum(y);
+        if (lane == 0) out[(ulong)t * out_stride + (ulong)vh * head_dim + v_col] = y * inv_sqrt;
+        float* so = (float*)keep.p[t];
+        #pragma unroll
+        for (int j = 0; j < PL; j++) so[srow + lane + 32 * j] = st[j];
+    }
+}
+#define GDN_KEEP_ARGS const float* qkv, uint qkv_stride, const float* beta, const float* gate, uint ab_stride, \
+    const float* state, GdnKeep keep, float* out, uint out_stride, uint num_k_heads, uint num_v_heads, \
+    uint head_dim, uint q_off, uint k_off, uint v_off, uint ntok
+#define GDN_KEEP_PASS qkv, qkv_stride, beta, gate, ab_stride, state, keep, out, out_stride, num_k_heads, \
+    num_v_heads, head_dim, q_off, k_off, v_off, ntok
+extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_keep4(GDN_KEEP_ARGS) { gdn_recurrent_keep_body<4>(GDN_KEEP_PASS); }
+extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_keep8(GDN_KEEP_ARGS) { gdn_recurrent_keep_body<8>(GDN_KEEP_PASS); }
+
 #define GDN_MULTI_ARGS const float* qkv, uint qkv_stride, const float* beta, const float* gate, uint ab_stride, \
     const float* state, float* state_out, float* out, uint out_stride, uint num_k_heads, uint num_v_heads, \
     uint head_dim, uint q_off, uint k_off, uint v_off, uint ntok
@@ -1832,6 +1685,61 @@ extern "C" __global__ void hc_up_mix_f32(HC_UP_MIX_ARGS) { hc_up_mix_body<DT_F32
 extern "C" __global__ void hc_up_mix_f16(HC_UP_MIX_ARGS) { hc_up_mix_body<DT_F16, 2>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); }
 extern "C" __global__ void hc_up_mix_bf16(HC_UP_MIX_ARGS) { hc_up_mix_body<DT_BF16, 2>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); }
 
+// hc_up_mix for NR (2..4) token rows in one launch: every weight row is read from memory once for
+// all NR tokens (MTP verify steps). Per token the arithmetic is that of hc_up_mix_body (bit-identical).
+template <int DT, int ES, int NR>
+__device__ __forceinline__ void hc_up_mix_rows_body(const uchar* __restrict__ w_raw, ulong w_off,
+        const float* __restrict__ lo, float lo_scale, uint cols, const float* __restrict__ xn,
+        float* __restrict__ out, uint embd, uint hc) {
+    __shared__ __align__(16) float s_a[NR][1024];
+    for (uint r = 0; r < NR; r++)
+        for (uint k = threadIdx.x; k < cols; k += blockDim.x) {
+            const float v = lo[(ulong)r * cols + k] * lo_scale;
+            s_a[r][k] = v * safe_sigmoid(v);
+        }
+    __syncthreads();
+    const uint i = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (i >= embd) return;
+    float acc[NR];
+    #pragma unroll
+    for (int r = 0; r < NR; r++) acc[r] = 0.0f;
+    for (uint c = 0; c < hc; c++) {
+        const ulong row = (ulong)c * embd + i;
+        const uchar* wr = w_raw + w_off + row * cols * ES;
+        float d[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; r++) d[r] = 0.0f;
+        for (uint k = lane * 8; k < cols; k += 32 * 8) {
+            float wv[8];
+            load8<DT>(wr, k, wv);
+            #pragma unroll
+            for (int r = 0; r < NR; r++) {
+                // same expression as dot8, so each token's sum is bit-identical to hc_up_mix_body
+                const float4 xa = *(const float4*)(s_a[r] + k);
+                const float4 xb = *(const float4*)(s_a[r] + k + 4);
+                d[r] += wv[0] * xa.x + wv[1] * xa.y + wv[2] * xa.z + wv[3] * xa.w
+                      + wv[4] * xb.x + wv[5] * xb.y + wv[6] * xb.z + wv[7] * xb.w;
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const float dr = warp_sum(d[r]);
+            acc[r] += xn[(ulong)r * hc * embd + row] * safe_sigmoid(dr);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < NR; r++) out[(ulong)r * embd + i] = acc[r] / (float)hc;
+    }
+}
+#define HC_UP_MIX_ROWS(N) \
+    extern "C" __global__ void hc_up_mix_bf16_r##N(HC_UP_MIX_ARGS) { hc_up_mix_rows_body<DT_BF16, 2, N>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); } \
+    extern "C" __global__ void hc_up_mix_f16_r##N(HC_UP_MIX_ARGS) { hc_up_mix_rows_body<DT_F16, 2, N>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); } \
+    extern "C" __global__ void hc_up_mix_f32_r##N(HC_UP_MIX_ARGS) { hc_up_mix_rows_body<DT_F32, 4, N>(w_raw, w_off, lo, lo_scale, cols, xn, out, embd, hc); }
+HC_UP_MIX_ROWS(2)
+HC_UP_MIX_ROWS(3)
+HC_UP_MIX_ROWS(4)
+
 // hc_combine_add followed by rmsnorm_grouped of the updated res_hc: block (c, row) updates
 // stream c of token `row` (res += blk · 2σ(inject[c]/hc)) and writes its RMS-normed copy to y
 // (weight group c). Launch with the block size rmsnorm_rows picks for group_len = embd.
@@ -1938,18 +1846,56 @@ extern "C" __global__ void mtp_concat_rows(const float* e, const float* h, float
 // leaves expert sel[j] to the block of its first pick; that block computes the rows of every pick
 // with one pass over the weights. Per pick the arithmetic is q6k_dot_v3's, so results equal
 // matvec_q6_k_multi's (aligned path) bit for bit. Needs gridDim.y (rows × k) ≤ 32.
+// One Q6_K block (half-warp lane `sub`) of a row against the NB x vectors: acc[t] += its part.
 template <int NB>
-__device__ __forceinline__ void q6k_dd_rows(const uchar* __restrict__ w, const float* __restrict__ x,
-        ulong x_stride, uint x_group, float* __restrict__ y, ulong y_stride, uint rows, uint cols, ulong off,
-        uint mask, uint row, uint lane) {
-    uint js[NB];
-    const float* xs[NB];
+__device__ __forceinline__ void q6k_dd_blk(const uchar* __restrict__ blk, const float* const* xs, uint b, uint n,
+                                           uint l0, float* acc) {
+    const uint lo = ld32_a2(blk + n * 64 + l0);
+    const uint hi = ld32_a2(blk + n * 64 + 32 + l0);
+    const uint qh = ld32_a2(blk + 128 + n * 32 + l0);
+    const i8* sc = (const i8*)(blk + 192 + n * 8 + (l0 >> 4));
+    const float d = h2f(*(const ushort*)(blk + 208));
+    const uint q1 = (lo & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
+    const uint q2 = (hi & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
+    const uint q3 = ((lo >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+    const uint q4 = ((hi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+    float w1[4], w2[4], w3[4], w4[4];
+    #pragma unroll
+    for (uint i = 0; i < 4; i++) {
+        w1[i] = q6_to_f(q1, i); w2[i] = q6_to_f(q2, i); w3[i] = q6_to_f(q3, i); w4[i] = q6_to_f(q4, i);
+    }
+    const float c1 = (float)sc[0], c2 = (float)sc[2], c3 = (float)sc[4], c4 = (float)sc[6];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float* xn = xs[t] + b * 256 + n * 128 + l0;
+        const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+        const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+        float s1 = w1[0] * x0.x, s2 = w2[0] * x1.x, s3 = w3[0] * x2.x, s4 = w4[0] * x3.x;
+        s1 += w1[1] * x0.y; s2 += w2[1] * x1.y; s3 += w3[1] * x2.y; s4 += w4[1] * x3.y;
+        s1 += w1[2] * x0.z; s2 += w2[2] * x1.z; s3 += w3[2] * x2.z; s4 += w4[2] * x3.z;
+        s1 += w1[3] * x0.w; s2 += w2[3] * x1.w; s3 += w3[3] * x2.w; s4 += w4[3] * x3.w;
+        acc[t] += d * (c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4);
+    }
+}
+
+template <int NB>
+__device__ __forceinline__ void q6k_dd_picks(uint mask, const float* x, ulong x_stride, uint x_group, uint* js,
+                                             const float** xs) {
     #pragma unroll
     for (int t = 0; t < NB; t++) {
         js[t] = __ffs(mask) - 1;
         mask &= mask - 1;
         xs[t] = x + (ulong)(js[t] / x_group) * x_stride;
     }
+}
+
+template <int NB>
+__device__ __forceinline__ void q6k_dd_rows(const uchar* __restrict__ w, const float* __restrict__ x,
+        ulong x_stride, uint x_group, float* __restrict__ y, ulong y_stride, uint rows, uint cols, ulong off,
+        uint mask, uint row, uint lane) {
+    uint js[NB];
+    const float* xs[NB];
+    q6k_dd_picks<NB>(mask, x, x_stride, x_group, js, xs);
     const uint nb = cols / 256;
     const uchar* row_ptr = w + off + (ulong)row * nb * 210;
     const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
@@ -1957,39 +1903,44 @@ __device__ __forceinline__ void q6k_dd_rows(const uchar* __restrict__ w, const f
     #pragma unroll
     for (int t = 0; t < NB; t++) acc[t] = 0.0f;
     #pragma unroll 2
-    for (uint b = lane >> 4; b < nb; b += 2) {
-        const uchar* blk = row_ptr + (ulong)b * 210;
-        const uint lo = ld32_a2(blk + n * 64 + l0);
-        const uint hi = ld32_a2(blk + n * 64 + 32 + l0);
-        const uint qh = ld32_a2(blk + 128 + n * 32 + l0);
-        const i8* sc = (const i8*)(blk + 192 + n * 8 + (l0 >> 4));
-        const float d = h2f(*(const ushort*)(blk + 208));
-        const uint q1 = (lo & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
-        const uint q2 = (hi & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
-        const uint q3 = ((lo >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
-        const uint q4 = ((hi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
-        float w1[4], w2[4], w3[4], w4[4];
-        #pragma unroll
-        for (uint i = 0; i < 4; i++) {
-            w1[i] = q6_to_f(q1, i); w2[i] = q6_to_f(q2, i); w3[i] = q6_to_f(q3, i); w4[i] = q6_to_f(q4, i);
-        }
-        const float c1 = (float)sc[0], c2 = (float)sc[2], c3 = (float)sc[4], c4 = (float)sc[6];
-        #pragma unroll
-        for (int t = 0; t < NB; t++) {
-            const float* xn = xs[t] + b * 256 + n * 128 + l0;
-            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
-            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
-            float s1 = w1[0] * x0.x, s2 = w2[0] * x1.x, s3 = w3[0] * x2.x, s4 = w4[0] * x3.x;
-            s1 += w1[1] * x0.y; s2 += w2[1] * x1.y; s3 += w3[1] * x2.y; s4 += w4[1] * x3.y;
-            s1 += w1[2] * x0.z; s2 += w2[2] * x1.z; s3 += w3[2] * x2.z; s4 += w4[2] * x3.z;
-            s1 += w1[3] * x0.w; s2 += w2[3] * x1.w; s3 += w3[3] * x2.w; s4 += w4[3] * x3.w;
-            acc[t] += d * (c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4);
-        }
-    }
+    for (uint b = lane >> 4; b < nb; b += 2) q6k_dd_blk<NB>(row_ptr + (ulong)b * 210, xs, b, n, l0, acc);
     #pragma unroll
     for (int t = 0; t < NB; t++) {
         const float v = warp_sum(acc[t]);
         if (lane == 0) y[(ulong)js[t] * y_stride + row] = v;
+    }
+}
+
+// Gate and up rows of the same picks in one pass, then swiglu_separate's math into hidden:
+// hidden[j*ff + row] for each pick j. Gate/up sums equal q6k_dd_rows' bit for bit.
+template <int NB>
+__device__ __forceinline__ void q6k_dd_gu_rows(const uchar* __restrict__ w, const float* __restrict__ x,
+        ulong x_stride, uint x_group, float* __restrict__ hidden, uint ff, uint cols, ulong g_off, ulong u_off,
+        float limit, uint mask, uint row, uint lane) {
+    uint js[NB];
+    const float* xs[NB];
+    q6k_dd_picks<NB>(mask, x, x_stride, x_group, js, xs);
+    const uint nb = cols / 256;
+    const uchar* g_ptr = w + g_off + (ulong)row * nb * 210;
+    const uchar* u_ptr = w + u_off + (ulong)row * nb * 210;
+    const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    float ag[NB], au[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) { ag[t] = 0.0f; au[t] = 0.0f; }
+    #pragma unroll 2
+    for (uint b = lane >> 4; b < nb; b += 2) {
+        q6k_dd_blk<NB>(g_ptr + (ulong)b * 210, xs, b, n, l0, ag);
+        q6k_dd_blk<NB>(u_ptr + (ulong)b * 210, xs, b, n, l0, au);
+    }
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float g = warp_sum(ag[t]);
+        float u = warp_sum(au[t]);
+        if (lane == 0) {
+            float s = silu_clamped(g);
+            if (limit > 0.0f) { u = fminf(fmaxf(u, -limit), limit); s = fminf(s, limit); }
+            hidden[(ulong)js[t] * ff + row] = s * u;
+        }
     }
 }
 
@@ -2001,11 +1952,29 @@ __device__ __noinline__ void q6k_dd_fallback(const uchar* w, const float* x, ulo
     }
 }
 
+// Shared expert riding along a routed launch: the last blockIdx.y slice runs it for every row
+// t < n_rows with x_t = x + t*x_stride, y_t = y + t*y_stride (sum order as for a routed pick).
+struct DdShared { ulong w; ulong off; ulong x; ulong y; ulong x_stride; ulong y_stride; uint n_rows; };
+
 template <int MAXU>
-__device__ __forceinline__ void q6k_multi_dd_body(MVM_ARGS) {
+__device__ __forceinline__ void q6k_multi_dd_body(MVM_ARGS, const DdShared* sh = nullptr) {
     const uint j = blockIdx.y, lane = threadIdx.x & 31;
+    const uint pairs = gridDim.y - (sh ? 1u : 0u);
+    if (sh && j == pairs) {
+        const uint row = blockIdx.x * 4 + (threadIdx.x >> 5);
+        if (row >= rows) return;
+        const uint m = (1u << sh->n_rows) - 1u;
+        const uchar* sw = (const uchar*)sh->w;
+        const float* sx = (const float*)sh->x;
+        float* sy = (float*)sh->y;
+        if (sh->n_rows == 1) q6k_dd_rows<1>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        else if (MAXU == 2 || sh->n_rows == 2) q6k_dd_rows<2>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        else if (sh->n_rows == 3) q6k_dd_rows<MAXU == 2 ? 2 : 3>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        else q6k_dd_rows<MAXU>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        return;
+    }
     // One load per lane, then the pick mask of this block's expert by ballot.
-    const uint s = lane < gridDim.y ? sel[lane] : 0xFFFFFFFFu;
+    const uint s = lane < pairs ? sel[lane] : 0xFFFFFFFFu;
     const uint e = __shfl_sync(0xFFFFFFFFu, s, j);
     uint mask = __ballot_sync(0xFFFFFFFFu, s == e);
     if (mask & ((1u << j) - 1u)) return;
@@ -2035,4 +2004,77 @@ extern "C" __global__ void matvec_q6_k_multi_dd2(MVM_ARGS) {
 
 extern "C" __global__ void matvec_q6_k_multi_dd(MVM_ARGS) {
     q6k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group);
+}
+
+// Down projections with the shared expert's as an extra blockIdx.y slice (aligned only).
+#define DD_SH_ARGS ulong sh_w, ulong sh_off, ulong sh_x, ulong sh_y, ulong sh_xs, ulong sh_ys, uint sh_n
+extern "C" __global__ void matvec_q6_k_multi_dd2_sh(MVM_ARGS, DD_SH_ARGS) {
+    const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
+    q6k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
+}
+extern "C" __global__ void matvec_q6_k_multi_dd_sh(MVM_ARGS, DD_SH_ARGS) {
+    const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
+    q6k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
+}
+
+// Shared expert's gate/up (+ swiglu, no clamp) as the last blockIdx.y slice of the gu launch:
+// mid[t*ff + row] for each row t < n_rows (x_t = x + t*x_stride).
+struct DdGuShared { ulong w; ulong g_off; ulong u_off; ulong mid; uint n_rows; };
+
+// Split gate/up experts + swiglu_separate in one launch (2..MAXU rows, aligned weights and x only:
+// the host checks x and the offsets, slots are separate allocations). Grid (ff/4, rows*k).
+template <int MAXU>
+__device__ __forceinline__ void q6k_multi_dd_gu_body(const ulong* __restrict__ table, uint table_base,
+        const uint* __restrict__ sel, const float* __restrict__ x, ulong x_stride, uint x_group,
+        float* __restrict__ hidden, uint ff, uint cols, ulong g_off, ulong u_off, float limit,
+        const DdGuShared* sh = nullptr) {
+    const uint j = blockIdx.y, lane = threadIdx.x & 31;
+    const uint pairs = gridDim.y - (sh ? 1u : 0u);
+    if (sh && j == pairs) {
+        const uint row = blockIdx.x * 4 + (threadIdx.x >> 5);
+        if (row >= ff) return;
+        const uint m = (1u << sh->n_rows) - 1u, n = sh->n_rows;
+        const uchar* sw = (const uchar*)sh->w;
+        float* sm = (float*)sh->mid;
+        if (n == 1) q6k_dd_gu_rows<1>(sw, x, x_stride, 1, sm, ff, cols, sh->g_off, sh->u_off, 0.0f, m, row, lane);
+        else if (MAXU == 2 || n == 2) q6k_dd_gu_rows<2>(sw, x, x_stride, 1, sm, ff, cols, sh->g_off, sh->u_off, 0.0f, m, row, lane);
+        else if (n == 3) q6k_dd_gu_rows<MAXU == 2 ? 2 : 3>(sw, x, x_stride, 1, sm, ff, cols, sh->g_off, sh->u_off, 0.0f, m, row, lane);
+        else q6k_dd_gu_rows<MAXU>(sw, x, x_stride, 1, sm, ff, cols, sh->g_off, sh->u_off, 0.0f, m, row, lane);
+        return;
+    }
+    const uint s = lane < pairs ? sel[lane] : 0xFFFFFFFFu;
+    const uint e = __shfl_sync(0xFFFFFFFFu, s, j);
+    uint mask = __ballot_sync(0xFFFFFFFFu, s == e);
+    if (mask & ((1u << j) - 1u)) return;
+    const uint row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= ff) return;
+    const uchar* w = (const uchar*)table[table_base + e];
+    if (w == 0) {
+        if (lane == 0) for (; mask; mask &= mask - 1) hidden[(ulong)(__ffs(mask) - 1) * ff + row] = 0.0f;
+        return;
+    }
+    const uint m = __popc(mask);
+    if (m == 1) q6k_dd_gu_rows<1>(w, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, mask, row, lane);
+    else if (MAXU == 2 || m == 2) q6k_dd_gu_rows<2>(w, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, mask, row, lane);
+    else if (m == 3) q6k_dd_gu_rows<MAXU == 2 ? 2 : 3>(w, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, mask, row, lane);
+    else q6k_dd_gu_rows<MAXU>(w, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, mask, row, lane);
+}
+
+#define DD_GU_ARGS const ulong* __restrict__ table, uint table_base, const uint* __restrict__ sel, \
+    const float* __restrict__ x, ulong x_stride, uint x_group, float* __restrict__ hidden, uint ff, uint cols, \
+    ulong g_off, ulong u_off, float limit
+extern "C" __global__ void matvec_q6_k_multi_dd2_gu(DD_GU_ARGS) {
+    q6k_multi_dd_gu_body<2>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit);
+}
+extern "C" __global__ void matvec_q6_k_multi_dd_gu(DD_GU_ARGS) {
+    q6k_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit);
+}
+#define DD_GU_SH_ARGS ulong sh_w, ulong sh_g, ulong sh_u, ulong sh_mid, uint sh_n
+extern "C" __global__ void matvec_q6_k_multi_dd2_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
+    const DdGuShared sh = {sh_w, sh_g, sh_u, sh_mid, sh_n};
+    q6k_multi_dd_gu_body<2>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, &sh);
+}
+extern "C" __global__ void matvec_q6_k_multi_dd_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
+    const DdGuShared sh = {sh_w, sh_g, sh_u, sh_mid, sh_n};
+    q6k_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, &sh);
 }
