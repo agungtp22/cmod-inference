@@ -1944,9 +1944,11 @@ async function loadWebStatus() {
 function webSystemHint() {
   const d = new Date();
   const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-  return 'Today is ' + today + '. You can search the web with the web_search tool and read a page with web_fetch. '
-    + 'Use them for recent events, facts you are unsure of, or when asked to look something up; '
-    + 'then answer in the user\'s language and cite the sources you used as markdown links.';
+  return 'Today is ' + today + '. You have live internet access through two tools: web_search (search the web) and web_fetch (read a page). '
+    + 'Your own knowledge stops at your training cutoff, so for anything that may have changed since — news, "today", prices, '
+    + 'rates, scores, weather, releases, people\'s current roles — call web_search first instead of answering from memory; '
+    + 'never say you cannot browse or access the internet. Skip the tools for things that do not change (math, code, definitions). '
+    + 'Answer in the user\'s language and cite the sources you used as markdown links.';
 }
 async function execWebTool(tc) {
   let args;
