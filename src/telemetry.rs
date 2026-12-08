@@ -623,7 +623,88 @@ fn probe_gpu_metrics(apple_silicon: bool, is_nvidia: bool) -> GpuProbe {
             return parse_apple_ioreg_metrics(&out);
         }
     }
+    if let Some(amd) = probe_linux_amd_drm_metrics() {
+        return amd;
+    }
     GpuProbe::default()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn build_amd_drm_probe(
+    busy_pct: Option<f32>,
+    vram_used_bytes: u64,
+    vram_total_bytes: u64,
+    gtt_used_bytes: u64,
+    gtt_total_bytes: u64,
+    temp_millic: Option<u64>,
+    power_microw: Option<u64>,
+) -> GpuProbe {
+    let used_bytes = vram_used_bytes.saturating_add(gtt_used_bytes);
+    let total_bytes = vram_total_bytes.saturating_add(gtt_total_bytes);
+    GpuProbe {
+        gpu_load_pct: busy_pct.map(|v| v.clamp(0.0, 100.0)),
+        vram_used_mb: (total_bytes > 0).then_some(used_bytes / 1_048_576),
+        vram_total_mb: (total_bytes > 0).then_some(total_bytes / 1_048_576),
+        gpu_temp_c: temp_millic.map(|m| m as f32 / 1000.0),
+        gpu_power_w: power_microw.map(|u| u as f32 / 1_000_000.0),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_amd_drm_metrics() -> Option<GpuProbe> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if !fname_str.starts_with("card") || fname_str.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let Ok(vendor) = std::fs::read_to_string(dev.join("vendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case("0x1002") {
+            continue;
+        }
+        let read_u64 = |p: std::path::PathBuf| -> Option<u64> {
+            std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok()
+        };
+        let busy = read_u64(dev.join("gpu_busy_percent")).map(|v| v as f32);
+        let vram_used = read_u64(dev.join("mem_info_vram_used")).unwrap_or(0);
+        let vram_total = read_u64(dev.join("mem_info_vram_total")).unwrap_or(0);
+        let gtt_used = read_u64(dev.join("mem_info_gtt_used")).unwrap_or(0);
+        let gtt_total = read_u64(dev.join("mem_info_gtt_total")).unwrap_or(0);
+
+        let mut temp_mc = None;
+        let mut power_uw = None;
+        if let Ok(hwmons) = std::fs::read_dir(dev.join("hwmon")) {
+            for hm in hwmons.flatten() {
+                let hp = hm.path();
+                if temp_mc.is_none() {
+                    temp_mc = read_u64(hp.join("temp1_input"));
+                }
+                if power_uw.is_none() {
+                    power_uw = read_u64(hp.join("power1_average"))
+                        .or_else(|| read_u64(hp.join("power1_input")));
+                }
+            }
+        }
+        return Some(build_amd_drm_probe(
+            busy,
+            vram_used,
+            vram_total,
+            gtt_used,
+            gtt_total,
+            temp_mc,
+            power_uw,
+        ));
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_linux_amd_drm_metrics() -> Option<GpuProbe> {
+    None
 }
 
 fn run_probe(bin: &str, args: &[&str]) -> Option<String> {
@@ -725,5 +806,23 @@ mod tests {
         assert_eq!(p.vram_total_mb, Some(49152));
         assert_eq!(p.gpu_temp_c, Some(68.0));
         assert_eq!(p.gpu_power_w, Some(470.5));
+    }
+
+    #[test]
+    fn builds_amd_vega7_drm_uma_plus_gtt_telemetry() {
+        let p = build_amd_drm_probe(
+            Some(94.0),
+            480 * 1_048_576,
+            512 * 1_048_576,
+            3_100 * 1_048_576,
+            8_192 * 1_048_576,
+            Some(63_500),
+            Some(32_400_000),
+        );
+        assert_eq!(p.gpu_load_pct, Some(94.0));
+        assert_eq!(p.vram_used_mb, Some(3_580));
+        assert_eq!(p.vram_total_mb, Some(8_704));
+        assert_eq!(p.gpu_temp_c, Some(63.5));
+        assert_eq!(p.gpu_power_w, Some(32.4));
     }
 }

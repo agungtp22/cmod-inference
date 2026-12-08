@@ -51,6 +51,7 @@ mod imp {
         moe_cpu_offload: bool,
         kv_cache_quant: KvCacheType,
         n_threads: i32,
+        is_vulkan_igpu: bool,
         kv_cache: Arc<TieredKvCache>,
         telemetry: Arc<TelemetryStore>,
         #[cfg(feature = "grammar")]
@@ -218,9 +219,38 @@ mod imp {
                 LlamaSampler::llguidance_tok_env(&model)
             };
 
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| (n.get() as i32).min(8))
+            let hw = crate::hardware::detect_hardware();
+            let is_vulkan_igpu = cfg!(feature = "vulkan")
+                && hw
+                    .gpus
+                    .iter()
+                    .any(|g| g.is_integrated && g.backend_hint == "vulkan");
+            let logical_threads = std::thread::available_parallelism()
+                .map(|n| n.get() as i32)
                 .unwrap_or(4);
+            let n_threads = if is_vulkan_igpu {
+                // On shared-DDR4 iGPUs (e.g. Ryzen 5 5600G 6C/12T Vega 7), capping CPU threads
+                // to physical core count prevents memory-channel contention with Vulkan shaders.
+                (logical_threads / 2).clamp(2, 6)
+            } else {
+                logical_threads.min(8)
+            };
+            if is_vulkan_igpu {
+                let igpu_name = hw
+                    .gpus
+                    .iter()
+                    .find(|g| g.is_integrated && g.backend_hint == "vulkan")
+                    .map(|g| g.name.as_str())
+                    .unwrap_or("Vulkan iGPU");
+                info!(
+                    igpu = igpu_name,
+                    usable_vram_mb = hw.total_usable_vram_mb,
+                    n_threads,
+                    ubatch = 512,
+                    flash_attn = "auto",
+                    "Profil optimalisasi Vulkan iGPU aktif (shared DDR4/GTT + FlashAttention + ubatch 512)"
+                );
+            }
 
             #[cfg(feature = "multimodal")]
             let mmproj_path = if cfg.mmproj_path.trim().is_empty() {
@@ -264,6 +294,7 @@ mod imp {
                 moe_cpu_offload: cfg.moe_cpu_offload,
                 kv_cache_quant: parse_kv_cache_type(&cfg.kv_cache_quant),
                 n_threads,
+                is_vulkan_igpu,
                 kv_cache,
                 telemetry,
                 #[cfg(feature = "grammar")]
@@ -307,15 +338,24 @@ mod imp {
         rx: std::sync::mpsc::Receiver<GenerationJob>,
         ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
     ) {
-        let batch_cap_u32 = inner.max_model_len.min(2048);
+        let batch_cap_u32 = if inner.is_vulkan_igpu {
+            inner.max_model_len.min(1024)
+        } else {
+            inner.max_model_len.min(2048)
+        };
+        let ubatch_u32 = batch_cap_u32.min(512);
         let make_target_params = |with_mtp: bool| {
             let mut p = LlamaContextParams::default()
                 .with_n_ctx(NonZeroU32::new(inner.max_model_len))
                 .with_n_batch(batch_cap_u32)
+                .with_n_ubatch(ubatch_u32)
                 .with_n_threads(inner.n_threads)
                 .with_n_threads_batch(inner.n_threads)
                 .with_type_k(inner.kv_cache_quant)
-                .with_type_v(inner.kv_cache_quant);
+                .with_type_v(inner.kv_cache_quant)
+                .with_offload_kqv(inner.gpu_layers > 0)
+                // LLAMA_FLASH_ATTN_TYPE_AUTO (-1): enables FlashAttention on Vulkan/Metal/CUDA when supported
+                .with_flash_attention_policy(-1);
             if with_mtp {
                 p = p.with_n_rs_seq(2);
             }
