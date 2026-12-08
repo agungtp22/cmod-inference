@@ -106,8 +106,16 @@ fn fnv1a(data: &[u8]) -> u64 {
 
 impl VisionEncoder {
     /// Loads `mmproj` on the CUDA device `gpu` (ggml device `CUDA{gpu}`), with a vocab-only copy
-    /// of the text model for mtmd's tokenizer and shape checks.
-    pub fn load(mmproj: &Path, text_model: &Path, gpu: usize, n_embd: usize, image_token_id: u32) -> Result<Self> {
+    /// of the text model for mtmd's tokenizer and shape checks. Images are encoded into at least
+    /// `image_min_tokens` tokens (smaller ones are upscaled); 0 keeps the projector's minimum.
+    pub fn load(
+        mmproj: &Path,
+        text_model: &Path,
+        gpu: usize,
+        n_embd: usize,
+        image_token_id: u32,
+        image_min_tokens: u32,
+    ) -> Result<Self> {
         let tpath = CString::new(text_model.to_string_lossy().as_bytes())?;
         let mpath = CString::new(mmproj.to_string_lossy().as_bytes())?;
         // SAFETY: plain FFI calls with valid NUL-terminated paths; results checked for null.
@@ -138,6 +146,9 @@ impl VisionEncoder {
             cp.print_timings = false;
             cp.warmup = true;
             cp.n_threads = 4;
+            if image_min_tokens > 0 {
+                cp.image_min_tokens = image_min_tokens.min(i32::MAX as u32) as i32;
+            }
             let ctx = sys::mtmd_init_from_file(mpath.as_ptr(), model, cp);
             if ctx.is_null() {
                 sys::llama_model_free(model);
@@ -153,7 +164,7 @@ impl VisionEncoder {
                 sys::llama_model_free(model);
                 bail!("mmproj {}: engine Qwen4 hanya mendukung projector M-RoPE", mmproj.display());
             }
-            info!(mmproj = %mmproj.display(), device = %want, "Vision encoder (mmproj) dimuat");
+            info!(mmproj = %mmproj.display(), device = %want, image_min_tokens, "Vision encoder (mmproj) dimuat");
             Ok(Self {
                 inner: Mutex::new(Inner { ctx, cache: HashMap::new(), tick: 0 }),
                 model,

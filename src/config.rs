@@ -100,6 +100,10 @@ pub struct BackendConfig {
     pub mlx_server_bin: String,
     pub model_path: String,
     pub mmproj_path: String,
+    /// Smallest number of tokens an image is encoded into: smaller images are upscaled first.
+    /// Qwen-VL projectors need about 1024 to make out small details (counting people, reading
+    /// small text). 0 = the projector's own minimum.
+    pub image_min_tokens: u32,
     /// Optional LoRA GGUF adapter path applied on top of the base model (native backend)
     pub lora_path: String,
     /// Scale factor for the LoRA adapter (default: 1.0)
@@ -156,6 +160,7 @@ impl Default for BackendConfig {
             mlx_server_bin: "mlx_lm.server".to_string(),
             model_path: String::new(),
             mmproj_path: String::new(),
+            image_min_tokens: 1024,
             lora_path: String::new(),
             lora_scale: 1.0,
             default_non_thinking: false,

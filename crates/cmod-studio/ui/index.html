@@ -1061,7 +1061,7 @@
             <div class="composer-bar">
               <div class="composer-tools">
                 <input id="file-input" type="file" multiple hidden>
-                <button id="attach-btn" class="chip-btn" title="Attach files or images"><svg class="i sm"><use href="#i-clip"/></svg><span>Attach</span></button>
+                <button id="attach-btn" class="chip-btn" title="Attach files, documents (PDF, Word, Excel, PowerPoint) or images"><svg class="i sm"><use href="#i-clip"/></svg><span>Attach</span></button>
                 <button id="think-chip" class="chip-btn" title="Toggle model thinking / reasoning" aria-pressed="false"><svg class="i sm"><use href="#i-bulb"/></svg><span>Think</span></button>
                 <button id="web-chip" class="chip-btn" title="Web search" aria-pressed="false"><svg class="i sm"><use href="#i-search"/></svg><span>Web</span></button>
                 <button id="tools-chip" class="chip-btn" title="Tools are enabled for this request — click to edit" hidden><svg class="i sm"><use href="#i-wrench"/></svg><span id="tools-chip-text">Tools</span></button>
@@ -1151,6 +1151,15 @@
             <label for="stop-input">Stop sequences</label>
             <input id="stop-input" type="text" placeholder="e.g. ###, </answer>" autocomplete="off">
             <div class="help">Comma-separated. Use <code>\n</code> for a newline.</div>
+          </div>
+          <div class="field">
+            <label>Thinking effort</label>
+            <div class="seg full" id="effort-seg">
+              <button data-effort="low">Low</button>
+              <button data-effort="high" class="active">High</button>
+              <button data-effort="xhigh">Extra high</button>
+            </div>
+            <div class="help">How long the model reasons when <b>Think</b> is on (sent as <code>reasoning_effort</code>). Low is fastest and uses the fewest tokens.</div>
           </div>
           <div class="field">
             <label>Priority lane</label>
@@ -1739,6 +1748,7 @@ const DEFAULT_PREFS = {
   stop: '',
   lane: 'interactive',
   think: false,
+  effort: 'high',
   rf: 'text',
   schema: JSON.stringify(EXAMPLE_SCHEMA, null, 2),
   toolsOn: false,
@@ -1961,6 +1971,7 @@ function applyParamUI() {
   syncMaxTokUI();
   $('stop-input').value = prefs.stop;
   segSet('lane-seg', prefs.lane, 'lane');
+  segSet('effort-seg', prefs.effort || 'high', 'effort');
   segSet('rf-seg', prefs.rf, 'rf');
   $('schema-field').hidden = prefs.rf !== 'schema';
   $('schema-input').value = prefs.schema;
@@ -1988,6 +1999,7 @@ function maxTokensForRequest() { return prefs.maxTok > 0 ? prefs.maxTok : (state
 $('max-tok-input').addEventListener('input', (e) => { const v = +e.target.value; prefs.maxTok = v >= +e.target.max ? 0 : v; syncMaxTokUI(); savePrefs(); });
 $('stop-input').addEventListener('input', (e) => { prefs.stop = e.target.value; savePrefs(); });
 segBind('lane-seg', 'lane', (v) => { prefs.lane = v; segSet('lane-seg', v, 'lane'); savePrefs(); });
+segBind('effort-seg', 'effort', (v) => { prefs.effort = v; segSet('effort-seg', v, 'effort'); setThinking(prefs.think); });
 segBind('rf-seg', 'rf', (v) => {
   prefs.rf = v;
   segSet('rf-seg', v, 'rf');
@@ -2119,7 +2131,8 @@ function setThinking(on, save = true) {
   prefs.think = on;
   $('think-chip').classList.toggle('active', on);
   $('think-chip').setAttribute('aria-pressed', String(on));
-  $('think-chip').title = on ? 'Thinking enabled — click to disable' : 'Thinking disabled — click to enable';
+  const level = { low: 'low', high: 'high', xhigh: 'extra high' }[prefs.effort] || 'high';
+  $('think-chip').title = on ? `Thinking enabled (${level} effort) — click to disable` : 'Thinking disabled — click to enable';
   if (save) savePrefs();
 }
 $('think-chip').addEventListener('click', () => setThinking(!prefs.think));
@@ -3092,9 +3105,50 @@ function fileExt(name) {
 function isTextFile(f) {
   return f.type.startsWith('text/') || /json|xml|yaml|javascript|typescript|sql|x-sh/.test(f.type) || TEXT_EXT.has(fileExt(f.name));
 }
+// Documents the server turns into text (POST /studio/v1/extract); .doc/.ppt get a clear refusal there.
+const DOC_EXT = new Set('pdf docx docm dotx dotm pptx pptm ppsx ppsm potx xlsx xlsm xlsb xls xla xlam ods odt ott odp otp doc dot ppt pps pot'.split(' '));
+const MAX_DOC_BYTES = 48 * 1024 * 1024;
+const DOC_UNIT = { PDF: 'page', PowerPoint: 'slide', 'OpenDocument presentation': 'slide', spreadsheet: 'sheet' };
+function docSummary(d) {
+  if (!d) return '';
+  const unit = DOC_UNIT[d.kind];
+  const parts = [d.kind];
+  if (unit && d.units) parts.push(d.units + ' ' + unit + (d.units === 1 ? '' : 's'));
+  if (d.truncated) parts.push('first ' + fmtInt(d.shown || 0) + ' of ' + fmtInt(d.chars) + ' characters');
+  return parts.join(', ');
+}
+async function addDocument(file) {
+  if (file.size > MAX_DOC_BYTES) { toast(file.name + ' is larger than ' + fmtBytes(MAX_DOC_BYTES), 'error'); return; }
+  const item = { kind: 'file', name: file.name, size: file.size, content: '', loading: true };
+  state.pending.push(item);
+  renderAttachBar();
+  try {
+    const maxChars = Math.round((state.maxModelLen || 32768) * 3);
+    const r = await fetch('/studio/v1/extract?name=' + encodeURIComponent(file.name) + '&max_chars=' + maxChars, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+      body: file,
+    });
+    let j = null;
+    try { j = await r.json(); } catch (_) {}
+    if (!r.ok) throw new Error((j && j.error && (j.error.message || j.error)) || 'HTTP ' + r.status);
+    item.content = j.text;
+    item.doc = { kind: j.kind, units: j.units, chars: j.chars, shown: j.text.length, truncated: j.truncated };
+    item.loading = false;
+    if (j.truncated) toast(file.name + ': only the first ' + fmtInt(j.text.length) + ' of ' + fmtInt(j.chars) + ' characters fit in the context window');
+  } catch (e) {
+    const i = state.pending.indexOf(item);
+    if (i >= 0) state.pending.splice(i, 1);
+    toast(file.name + ': ' + (e.message || e), 'error');
+  }
+  renderAttachBar();
+  scheduleCtxMeter();
+}
 function addFiles(fileList) {
   for (const file of fileList || []) {
-    if (file.type.startsWith('image/')) {
+    if (DOC_EXT.has(fileExt(file.name || ''))) {
+      addDocument(file);
+    } else if (file.type.startsWith('image/')) {
       if (!state.isMultimodal) {
         toast('This model has no vision projector loaded. Start cmod serve with --mmproj to use images.', 'error');
         continue;
@@ -3112,7 +3166,7 @@ function addFiles(fileList) {
         renderAttachBar();
       });
     } else {
-      toast(file.name + ': unsupported file type (text, code and images only)', 'error');
+      toast(file.name + ': unsupported file type (text, code, documents and images only)', 'error');
     }
   }
 }
@@ -3132,7 +3186,9 @@ function renderAttachBar() {
       chip.append(fi);
     }
     const meta = el('span', 'att-meta');
-    meta.append(el('span', null, a.name), el('small', null, fmtBytes(a.size || 0)));
+    const sub = a.loading ? 'reading…' : a.doc ? docSummary(a.doc) : fmtBytes(a.size || 0);
+    meta.append(el('span', null, a.name), el('small', null, sub));
+    if (a.doc) chip.title = a.name + ' · ' + fmtBytes(a.size || 0) + ' · ' + fmtInt(a.content.length) + ' characters of text';
     const x = el('button', 'icon-btn sm');
     x.title = 'Remove';
     x.append(icon('x', 'i sm'));
@@ -3160,7 +3216,9 @@ function autoGrow() {
   ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
 }
 function updateSendState() {
-  $('send-btn').disabled = !$('prompt-input').value.trim() && !state.pending.length;
+  const reading = state.pending.some((a) => a.loading);
+  $('send-btn').disabled = reading || (!$('prompt-input').value.trim() && !state.pending.length);
+  $('send-btn').title = reading ? 'Wait until the attached documents are read' : '';
 }
 $('prompt-input').addEventListener('input', () => { autoGrow(); updateSendState(); scheduleCtxMeter(); });
 
@@ -3454,7 +3512,7 @@ function createUserDom(thread, msg, idx) {
     const files = el('div', 'msg-files');
     for (const f of msg.files) {
       const chip = el('span', 'file-chip');
-      chip.title = f.name + ' · ' + fmtBytes(f.size || (f.content || '').length);
+      chip.title = f.name + ' · ' + fmtBytes(f.size || (f.content || '').length) + (f.doc ? ' · ' + docSummary(f.doc) : '');
       chip.append(icon('file', 'i sm'), el('span', null, f.name));
       files.append(chip);
     }
@@ -3769,7 +3827,7 @@ function editFrom(idx) {
   $('prompt-input').value = m.text || '';
   state.pending = [
     ...(m.images || []).filter((i) => i.dataUrl).map((i) => ({ kind: 'image', name: i.name, size: 0, dataUrl: i.dataUrl })),
-    ...(m.files || []).map((f) => ({ kind: 'file', name: f.name, size: f.size || 0, content: f.content })),
+    ...(m.files || []).map((f) => ({ kind: 'file', name: f.name, size: f.size || 0, content: f.content, ...(f.doc ? { doc: f.doc } : {}) })),
   ];
   renderAttachBar();
   autoGrow();
@@ -3814,6 +3872,7 @@ async function sendMessage() {
   const input = $('prompt-input');
   const text = input.value.trim();
   if ((!text && !state.pending.length) || state.abortCtrl) return;
+  if (state.pending.some((a) => a.loading)) { toast('Still reading the attached documents'); return; }
   const thread = getActiveThread();
   if (!thread) return;
   if (thread.stub) { toast('This chat is still loading'); return; }
@@ -3821,7 +3880,7 @@ async function sendMessage() {
   if (prefs.toolsOn && parseTools().err) { toast('Fix the tool definitions in Parameters → Tools & output', 'error'); return; }
 
   const images = state.pending.filter((a) => a.kind === 'image').map((a) => ({ name: a.name, dataUrl: a.dataUrl }));
-  const files = state.pending.filter((a) => a.kind === 'file').map((a) => ({ name: a.name, size: a.size, content: a.content }));
+  const files = state.pending.filter((a) => a.kind === 'file').map((a) => ({ name: a.name, size: a.size, content: a.content, ...(a.doc ? { doc: a.doc } : {}) }));
   input.value = '';
   autoGrow();
   state.pending = [];
@@ -3844,11 +3903,18 @@ async function sendMessage() {
 
 function fileLang(name) {
   const e = fileExt(name);
+  if (DOC_EXT.has(e)) return '';
   return { rs: 'rust', py: 'python', js: 'javascript', ts: 'typescript', md: 'markdown', yml: 'yaml', sh: 'bash' }[e] || e;
 }
 function userApiText(m) {
   let text = m.text || '';
-  for (const f of m.files || []) text += `\n\nFile: ${f.name}\n\`\`\`${fileLang(f.name)}\n${f.content || ''}\n\`\`\``;
+  for (const f of m.files || []) {
+    const body = f.content || '';
+    let fence = '```';
+    while (body.includes(fence)) fence += '`';
+    const what = f.doc ? ` (text extracted from ${docSummary(f.doc)})` : '';
+    text += `\n\nFile: ${f.name}${what}\n${fence}${fileLang(f.name)}\n${body}\n${fence}`;
+  }
   return text;
 }
 function fullSystem(thread) {
@@ -3891,6 +3957,7 @@ function buildRequestBody(thread, upto) {
     max_tokens: maxTokensForRequest(),
     enable_thinking: prefs.think,
   };
+  if (prefs.think && prefs.effort && prefs.effort !== 'high') body.reasoning_effort = prefs.effort;
   if (prefs.topP < 1) body.top_p = prefs.topP;
   if (prefs.presence > 0) body.presence_penalty = prefs.presence;
   const stops = parseStops();

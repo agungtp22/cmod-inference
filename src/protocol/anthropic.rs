@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::auth::{authorize, extract_priority, resolve_tenant_id};
 use crate::ir::tokens::{auto_prune_old_tool_results, check_context_window, estimate_request_input_tokens};
 use crate::ir::{
-    CanonicalMessage, CanonicalRequest, CanonicalStreamEvent, ContentPart, ResponseFormat, Role,
+    CanonicalMessage, CanonicalRequest, CanonicalStreamEvent, ContentPart, ReasoningEffort, ResponseFormat, Role,
     SamplingParams, SystemBlock, ToolChoice, ToolDefinition, UsageStats,
 };
 use crate::presets::find_preset;
@@ -45,6 +45,9 @@ pub struct AnthropicMessagesRequest {
     pub tool_choice: Option<Value>,
     #[serde(default)]
     pub thinking: Option<Value>,
+    /// `{"effort": "low" | "medium" | "high" | "max"}`: thinking depth (see [`ReasoningEffort`]).
+    #[serde(default)]
+    pub output_config: Option<Value>,
     #[serde(default)]
     pub verbose: bool,
 }
@@ -298,6 +301,25 @@ fn parse_anthropic_to_canonical(
         Some("enabled") => false,
         _ => preset.as_ref().map(|p| p.non_thinking).unwrap_or(false),
     };
+    // Depth: `output_config.effort` if given, else from `thinking.budget_tokens`
+    // (up to 4k tokens: low, 32k and more: xhigh).
+    let reasoning_effort = if non_thinking {
+        None
+    } else {
+        req.output_config
+            .as_ref()
+            .and_then(|c| c.get("effort").and_then(Value::as_str))
+            .and_then(ReasoningEffort::parse)
+            .flatten()
+            .or_else(|| {
+                let budget = req.thinking.as_ref()?.get("budget_tokens")?.as_u64()?;
+                Some(match budget {
+                    0..=4096 => ReasoningEffort::Low,
+                    32_768.. => ReasoningEffort::Xhigh,
+                    _ => ReasoningEffort::High,
+                })
+            })
+    };
 
     let prefix_hash = CanonicalRequest::compute_prefix_hash(&system, &tools);
 
@@ -315,6 +337,7 @@ fn parse_anthropic_to_canonical(
             max_tokens: req.max_tokens.or(Some(4096)),
             stop: req.stop_sequences.unwrap_or_default(),
             non_thinking,
+            reasoning_effort,
             top_k: req.top_k,
             ..Default::default()
         },

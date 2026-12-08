@@ -209,7 +209,11 @@ pub fn qwen4_request_images(req: &CanonicalRequest) -> Vec<(&str, &str)> {
 /// [`format_qwen4`] with each user image written as `media_marker` (images are dropped when
 /// `None`).
 pub fn format_qwen4_media(req: &CanonicalRequest, media_marker: Option<&str>) -> String {
-    let effort = if req.sampling.non_thinking { "off" } else { "high" };
+    let effort = if req.sampling.non_thinking {
+        "off"
+    } else {
+        req.sampling.reasoning_effort.unwrap_or_default().as_str()
+    };
     let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
     if !req.tools.is_empty() && !matches!(req.tool_choice, Some(ToolChoice::None)) {
         out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n");
@@ -588,5 +592,36 @@ mod tests {
         req.messages.pop();
         assert!(!qwen4_continues_assistant(&req));
         assert!(format_qwen4(&req).ends_with("<|im_start|>assistant\n<think></think>"));
+    }
+    #[test]
+    fn effort_line_follows_reasoning_effort() {
+        use crate::ir::{CanonicalMessage, PriorityLane, ReasoningEffort, ResponseFormat, SamplingParams};
+        let req = |sampling| CanonicalRequest {
+            request_id: "r".into(),
+            model: "qwen4".into(),
+            system: Vec::new(),
+            messages: vec![CanonicalMessage { role: Role::User, parts: vec![ContentPart::Text { text: "hi".into() }] }],
+            tools: Vec::new(),
+            tool_choice: None,
+            response_format: ResponseFormat::Text,
+            sampling,
+            stream: false,
+            priority: PriorityLane::Interactive,
+            prefix_hash: String::new(),
+            tenant_id: "default".into(),
+            assigned_slot: None,
+        };
+        let line = |sampling| format_qwen4(&req(sampling)).lines().nth(1).unwrap_or_default().to_string();
+        assert_eq!(line(SamplingParams::default()), "Reasoning effort is set to high.<|im_end|>");
+        let low = SamplingParams { reasoning_effort: Some(ReasoningEffort::Low), ..Default::default() };
+        assert_eq!(line(low), "Reasoning effort is set to low.<|im_end|>");
+        let xhigh = SamplingParams { reasoning_effort: Some(ReasoningEffort::Xhigh), ..Default::default() };
+        assert_eq!(line(xhigh), "Reasoning effort is set to xhigh.<|im_end|>");
+        // thinking off wins over a level, and the prompt closes the think block
+        let off = SamplingParams { non_thinking: true, reasoning_effort: Some(ReasoningEffort::Low), ..Default::default() };
+        let p = format_qwen4(&req(off));
+        assert!(p.contains("Reasoning effort is set to off.") && p.ends_with("<think></think>"), "{p}");
+        let p = format_qwen4(&req(SamplingParams { reasoning_effort: Some(ReasoningEffort::Low), ..Default::default() }));
+        assert!(p.ends_with("<|im_start|>assistant\n<think>"), "{p}");
     }
 }

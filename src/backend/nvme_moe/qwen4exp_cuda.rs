@@ -669,7 +669,7 @@ mod imp {
         }
         let gpu = best.map(|g| g.ordinal).unwrap_or(ords[0]);
         match VisionEncoder::load(&path, Path::new(cfg.model_path.trim()), gpu, inner.hparams.n_embd as usize,
-                                  inner.hparams.image_token_id) {
+                                  inner.hparams.image_token_id, cfg.image_min_tokens) {
             Ok(v) => Some(Arc::new(v)),
             Err(e) => {
                 warn!(mmproj = %path.display(), "vision (mmproj) tidak aktif: {e:#}");

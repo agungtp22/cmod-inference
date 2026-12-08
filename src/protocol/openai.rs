@@ -15,7 +15,7 @@ use crate::auth::{authorize, extract_priority, resolve_tenant_id};
 use crate::ir::tokens::{auto_prune_old_tool_results, check_context_window};
 use crate::ir::{
     parse_data_image_url, CanonicalMessage, CanonicalRequest, CanonicalStreamEvent, ContentPart,
-    ResponseFormat, Role, SamplingParams, SystemBlock, ToolChoice, ToolDefinition,
+    ReasoningEffort, ResponseFormat, Role, SamplingParams, SystemBlock, ToolChoice, ToolDefinition,
 };
 use crate::presets::{builtin_presets, find_preset};
 use crate::AppState;
@@ -260,6 +260,18 @@ fn parse_openai_to_canonical(
     let temperature = req
         .temperature
         .or_else(|| preset.as_ref().map(|p| p.default_temperature));
+    // `reasoning_effort` (OpenAI, Zed) or `chat_template_kwargs.reasoning_effort` (llama.cpp
+    // style): `none` turns thinking off, a level turns it on at that depth. Unknown values are
+    // ignored.
+    let effort = req
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| {
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|kw| kw.get("reasoning_effort").and_then(Value::as_str))
+        })
+        .and_then(ReasoningEffort::parse);
     let explicit_enable_thinking = req
         .enable_thinking
         .or(req.think)
@@ -268,15 +280,7 @@ fn parse_openai_to_canonical(
                 .as_ref()
                 .and_then(|kw| kw.get("enable_thinking").and_then(Value::as_bool))
         })
-        .or_else(|| {
-            req.reasoning_effort.as_deref().and_then(|eff| {
-                match eff.trim().to_ascii_lowercase().as_str() {
-                    "none" | "off" | "disabled" | "0" => Some(false),
-                    "low" | "medium" | "high" | "minimal" => Some(true),
-                    _ => None,
-                }
-            })
-        });
+        .or_else(|| effort.map(|level| level.is_some()));
     let non_thinking = match explicit_enable_thinking {
         Some(enabled) => !enabled,
         None => {
@@ -302,6 +306,7 @@ fn parse_openai_to_canonical(
             max_tokens: req.max_completion_tokens.or(req.max_tokens),
             stop,
             non_thinking,
+            reasoning_effort: if non_thinking { None } else { effort.flatten() },
             top_k: req.top_k,
             presence_penalty: req.presence_penalty,
             frequency_penalty: req.frequency_penalty,
@@ -964,5 +969,58 @@ pub async fn embeddings(
             "embeddings_error",
             err.to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    fn parse(body: Value, default_non_thinking: bool) -> SamplingParams {
+        let req: OpenAiChatRequest = serde_json::from_value(body).unwrap();
+        parse_openai_to_canonical(req, "qwen4", default_non_thinking, crate::ir::PriorityLane::Interactive).unwrap().sampling
+    }
+
+    fn body(extra: Value) -> Value {
+        let mut b = json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hi" }] });
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    }
+
+    #[test]
+    fn reasoning_effort_sets_level_or_turns_thinking_off() {
+        let s = parse(body(json!({ "reasoning_effort": "low" })), false);
+        assert!(!s.non_thinking);
+        assert_eq!(s.reasoning_effort, Some(ReasoningEffort::Low));
+
+        let s = parse(body(json!({ "reasoning_effort": "max" })), false);
+        assert_eq!(s.reasoning_effort, Some(ReasoningEffort::Xhigh));
+
+        let s = parse(body(json!({ "reasoning_effort": "none" })), false);
+        assert!(s.non_thinking);
+        assert_eq!(s.reasoning_effort, None);
+
+        // a level turns thinking on even when the server default is off (--no-think)
+        let s = parse(body(json!({ "reasoning_effort": "medium" })), true);
+        assert!(!s.non_thinking);
+        assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
+
+        // llama.cpp style
+        let s = parse(body(json!({ "chat_template_kwargs": { "reasoning_effort": "low" } })), false);
+        assert_eq!(s.reasoning_effort, Some(ReasoningEffort::Low));
+    }
+
+    #[test]
+    fn explicit_enable_thinking_wins_and_unknown_effort_is_ignored() {
+        let s = parse(body(json!({ "enable_thinking": false, "reasoning_effort": "high" })), false);
+        assert!(s.non_thinking);
+        assert_eq!(s.reasoning_effort, None);
+
+        let s = parse(body(json!({ "enable_thinking": true, "reasoning_effort": "low" })), false);
+        assert_eq!(s.reasoning_effort, Some(ReasoningEffort::Low));
+
+        let s = parse(body(json!({ "reasoning_effort": "turbo" })), false);
+        assert!(!s.non_thinking);
+        assert_eq!(s.reasoning_effort, None);
     }
 }

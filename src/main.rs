@@ -71,6 +71,7 @@ ENDPOINT UTAMA:
 
 TIPS:
   - Toggle thinking per request : kirim \"enable_thinking\": false|true (OpenAI) atau \"thinking\": {\"type\":\"disabled\"|\"enabled\"} (Anthropic)
+  - Kedalaman thinking (Qwen4)  : \"reasoning_effort\": \"none\"|\"low\"|\"medium\"|\"high\"|\"xhigh\" (OpenAI/Zed) atau \"output_config\": {\"effort\": ...} (Anthropic)
   - Mode verbose per request    : kirim \"verbose\": true atau header X-Cmod-Verbose: 1
   - Bind LAN (0.0.0.0)          : wajib sertakan --api-key (atau CMOD_INFERENCE_API_KEYS)")]
     Serve {
@@ -113,6 +114,11 @@ TIPS:
         /// Path file projector multimodal mmproj-*.gguf untuk model VLM/gambar
         #[arg(long)]
         mmproj: Option<PathBuf>,
+
+        /// Jumlah token minimum per gambar (gambar kecil diperbesar dulu). Default 1024, yang
+        /// dibutuhkan Qwen-VL untuk detail kecil (menghitung orang, teks kecil); 0 = bawaan mmproj.
+        #[arg(long)]
+        image_min_tokens: Option<u32>,
 
         /// Path file LoRA adapter .gguf (opsional, format: PATH atau PATH:SCALE, mis. ./adapter.gguf:0.8)
         #[arg(long)]
@@ -598,6 +604,7 @@ async fn main() -> Result<()> {
             model_path,
             models_dir,
             mmproj,
+            image_min_tokens,
             lora,
             no_think,
             mtp,
@@ -752,6 +759,9 @@ async fn main() -> Result<()> {
 
             if let Some(mm) = mmproj {
                 cfg.backend.mmproj_path = resolve_in_models_dir(&mm).display().to_string();
+            }
+            if let Some(n) = image_min_tokens {
+                cfg.backend.image_min_tokens = n;
             }
             if let Some(lora_spec) = lora {
                 let spec = lora_spec.trim();

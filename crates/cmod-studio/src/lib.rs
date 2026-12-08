@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod db;
+pub mod docs;
 pub mod login;
 #[cfg(feature = "standalone")]
 pub mod proxy;
@@ -146,6 +147,7 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/web/status", get(web::status))
         .route("/studio/v1/web/search", post(web::search))
         .route("/studio/v1/web/fetch", post(web::fetch))
+        .route("/studio/v1/extract", post(docs::extract))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(studio)

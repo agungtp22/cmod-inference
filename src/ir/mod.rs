@@ -81,6 +81,41 @@ pub enum ResponseFormat {
     },
 }
 
+/// How long a thinking model reasons, for models whose chat template has effort levels (Qwen4:
+/// `low`, `high`, `xhigh`). Thinking off is [`SamplingParams::non_thinking`], not a level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    #[default]
+    High,
+    Xhigh,
+}
+
+impl ReasoningEffort {
+    /// An OpenAI / Zed / Qwen `reasoning_effort` value: `Some(None)` turns thinking off,
+    /// `Some(Some(level))` turns it on at that level, `None` is not a known value.
+    /// `minimal` maps to `low`, `medium` to `high` and `max` to `xhigh`.
+    pub fn parse(value: &str) -> Option<Option<ReasoningEffort>> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" | "0" => Some(None),
+            "minimal" | "low" => Some(Some(ReasoningEffort::Low)),
+            "medium" | "high" => Some(Some(ReasoningEffort::High)),
+            "xhigh" | "max" => Some(Some(ReasoningEffort::Xhigh)),
+            _ => None,
+        }
+    }
+
+    /// The level as the Qwen4 template writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Xhigh => "xhigh",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SamplingParams {
     pub temperature: Option<f64>,
@@ -88,6 +123,9 @@ pub struct SamplingParams {
     pub max_tokens: Option<u32>,
     pub stop: Vec<String>,
     pub non_thinking: bool,
+    /// Thinking level when thinking is on; `None` is the model's default (Qwen4: `high`).
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Keep only the k most likely tokens (backends may cap it).
     #[serde(default)]
     pub top_k: Option<u32>,
