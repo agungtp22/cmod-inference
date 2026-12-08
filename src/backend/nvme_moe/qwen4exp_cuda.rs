@@ -3278,6 +3278,8 @@ mod imp {
         accumulated: String,
         started: Instant,
         prefill_t0: Option<Instant>,
+        /// When the prompt last got rows in a step (admission before that): ages a starved prompt.
+        prefill_seen: Instant,
         prefill_ms: u64,
         decode_started: Option<Instant>,
         /// MTP draft tokens for positions `tokens.len()..`, verified by the next step.
@@ -3437,6 +3439,7 @@ mod imp {
             accumulated: String::new(),
             started,
             prefill_t0: None,
+            prefill_seen: Instant::now(),
             prefill_ms: 0,
             decode_started: None,
             draft: Vec::new(),
@@ -3558,6 +3561,9 @@ mod imp {
         })));
         let _ = s.tx.send(Ok(CanonicalStreamEvent::Done { stop_reason }));
     }
+
+    /// A prompt that got no rows for this long is prefilled before shorter ones.
+    const PREFILL_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// Prompt chunks run ahead into the other group's step (`CMOD_QWEN4_RUN_AHEAD=0`: off).
     fn run_ahead_on() -> bool {
@@ -4033,9 +4039,16 @@ mod imp {
                 run_ahead_on() && !ahead_logits[si] && s.draft.is_empty() && s.fed + ahead[si] < s.prefill_end
                     && !(s.snap_at > 0 && s.snap_at == s.fed + ahead[si])
             };
-            let own = order.iter().filter(|&&si| ahead[si] == 0 && mine(&si));
-            let runs = order.iter().filter(|&&si| ahead[si] > 0 && ahead_ok(si, active[si].as_ref().expect("active")));
-            for &si in own.chain(runs) {
+            // The group's own prompts go shortest-remaining first (a short question does not wait
+            // behind a long document), except that one that got no rows for `PREFILL_AGE` goes
+            // first in admission order so a stream of short prompts cannot starve it.
+            let mut own: Vec<usize> = order.iter().copied().filter(|&si| ahead[si] == 0 && mine(&si)).collect();
+            own.sort_by_key(|&si| {
+                let s = active[si].as_ref().expect("active");
+                if s.prefill_seen.elapsed() >= PREFILL_AGE { 0 } else { s.prefill_end.saturating_sub(s.fed).max(1) }
+            });
+            let runs = order.iter().copied().filter(|&si| ahead[si] > 0 && ahead_ok(si, active[si].as_ref().expect("active")));
+            for si in own.into_iter().chain(runs) {
                 let s = active[si].as_ref().expect("active");
                 let fed = s.fed + ahead[si];
                 if fed < s.prefill_end {
@@ -4086,6 +4099,7 @@ mod imp {
                 if s.prefill_t0.is_none() {
                     s.prefill_t0 = Some(Instant::now());
                 }
+                s.prefill_seen = Instant::now();
                 let t = grp.rows.len();
                 // positions past the sampled tokens hold draft tokens
                 let tok_at = |p: usize| if p < s.tokens.len() { s.tokens[p] } else { s.draft[p - s.tokens.len()] };

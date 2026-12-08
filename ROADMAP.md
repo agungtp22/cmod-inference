@@ -1,0 +1,254 @@
+# Roadmap cmod-inference — backend nvme-moe
+
+Fokus: Qwen4-35B-A3B di RTX 5080 (sm_120, 16 GB) + RTX 3090 (sm_86, 24 GB), layer dibagi 16/24.
+Isinya ada dua bagian: format kuantisasi (INT8, FP8, MXFP4/NVFP4 native, format di luar GGUF) dan
+kecepatan (prefill, decode, context).
+
+Angka bertanda *diukur* berasal dari benchmark di mesin dev. Angka bertanda *perkiraan* belum diukur.
+Mesin dev punya RAM host yang rusak (bit flip, segfault acak). Satu hasil yang janggal harus diulang
+dulu sebelum dipercaya (lihat G5).
+
+## Posisi sekarang (2026-12-08, commit 7f2c0f8)
+
+| | Q6_K (yang di-serve) | Q4_K_M | llama.cpp Q4_K_M (pembanding) |
+|---|---|---|---|
+| Decode, 1 user, MTP draft 1 | ~198–207 tok/s | ~200 tok/s | 125–139 tok/s |
+| Prefill, prompt 6.7K | 2.52 s (~2650 tok/s) | belum diukur dengan kernel baru | ~5240 tok/s |
+| Context | 128K, KV pool dibagi 4 slot | sama | 16K (yang diuji) |
+
+Pembanding llama.cpp memuat seluruh model di VRAM dengan context 16K. cmod menyimpan semua expert di
+VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara.
+
+### Sudah selesai
+
+- **Prefill Q6_K 8.41 → 2.52 s** untuk prompt 6.7K token. Prompt 12.3K: 6.41 → 4.84 s. Prompt 15.2K:
+  8.03 → 6.05 s. Tiap langkah bisa dimatikan lewat env.
+  - GEMM tensor-core untuk BF16 di semua jumlah baris dan untuk F16 (blok MTP).
+  - QSA attention, lightning indexer, dan GDN conv prep dibatch per prompt (`CMOD_QWEN4_QSA_ROWS=0`).
+  - Split-K untuk matriks BF16 dengan baris sedikit (`CMOD_SPLITK=0`).
+  - GEMM FP32 bertile untuk router dan shared-expert gate, presisi FP32 penuh (`CMOD_F32_GEMM=0`).
+  - **Run-ahead** (`CMOD_QWEN4_RUN_AHEAD=0`): chunk prompt berikutnya masuk ke grup step kedua
+    selagi chunk sebelumnya masih jalan. 5080 mengerjakan chunk k+1 selagi 3090 di chunk k, dengan
+    batch 512 penuh. Langkah ini sendiri memberi 3.29 → 2.52 s.
+- **Kernel Q4_K khusus** (matvec, batch, segmented, routed expert dd/gu + shared expert, kernel
+  bentuk hc_*): decode Q4_K_M 84 → 200 tok/s (`CMOD_Q4K_TUNED=0` untuk jalur generik).
+- **Decode Q6_K ~198 tok/s:** fusi gate+up+swiglu dan shared expert ke launch expert, `hc rows`,
+  GDN keep.
+- **Server:** body request sampai 64 MB (`CMOD_MAX_BODY_MB`). Sebelumnya batas 2 MB membuat Zed
+  menampilkan "context too large".
+
+### Sudah dicoba dan ditolak
+
+Ini dicatat supaya tidak diulang tanpa alasan baru.
+
+| Ide | Hasil (diukur) |
+|---|---|
+| dp4a matvec Q6_K untuk decode (x int8 per 32) | Kernelnya sendiri 5–10% lebih cepat di 3090, tapi dengan launch kuantisasi x jadi 0.91–0.96×. Di 5080 tidak ada gain. Galat relatif ~1e-2. |
+| MTP `--draft-max 2` | 160–162 tok/s vs ~180 dengan draft 1. Verify 3 baris mahal, draft kedua hanya ~58% diterima. |
+| `--draft-max 3` | 5080 kekurangan 5 slot expert, sehingga routing di GPU hilang. |
+| Rows-per-warp 2–4 untuk kernel expert dd/gu dan `matvec_q6_k_b2` | Di microbench 5080 tampak cepat karena bobot muat di L2 64 MB. Di produksi lebih lambat di kedua GPU. |
+| Matikan micro-batch pipeline saja (`CMOD_QWEN4_NO_PIPELINE=1`) | Prefill 3351 vs 3285 ms, tidak ada untung. Run-ahead (di atas) yang menggabungkan keduanya. |
+
+## Status tipe GGUF
+
+Snapshot di commit 7f2c0f8, dihitung dari `gguf.rs` (parse), makro `QT_FOR_EACH` /
+`QT_FOR_EACH_MMA` di `cuda_quant.cuh` (CUDA), dan `metal.rs`. Q6_K dan BF16 punya GEMM sendiri di
+luar makro MMA. F32 punya GEMM FP32 untuk prefill, tapi tidak lewat tensor core.
+
+| Tipe | ID | Kategori | Parse | CUDA matvec | CUDA MMA | Metal |
+|---|---|---|---|---|---|---|
+| F32 | 0 | float | ya | ya | -- | ya |
+| F16 | 1 | float | ya | ya | ya | -- |
+| BF16 | 30 | float | ya | ya | ya | ya |
+| Q8_0 | 8 | int8 | ya | ya | ya | ya |
+| I8 | 24 | int8 | ya | -- | -- | -- |
+| Q4_0 | 2 | legacy | ya | ya | ya | -- |
+| Q4_1 | 3 | legacy | ya | ya | ya | -- |
+| Q5_0 | 6 | legacy | ya | ya | ya | -- |
+| Q5_1 | 7 | legacy | ya | ya | ya | ya |
+| Q2_K | 10 | k-quant | ya | ya | ya | -- |
+| Q3_K | 11 | k-quant | ya | ya | ya | -- |
+| Q4_K | 12 | k-quant | ya | ya | ya | ya |
+| Q5_K | 13 | k-quant | ya | ya | ya | ya |
+| Q6_K | 14 | k-quant | ya | ya | ya | ya |
+| IQ1_S | 19 | i-quant | ya | ya | ya | -- |
+| IQ1_M | 29 | i-quant | ya | ya | ya | -- |
+| IQ2_XXS | 16 | i-quant | ya | ya | ya | -- |
+| IQ2_XS | 17 | i-quant | ya | ya | ya | -- |
+| IQ2_S | 22 | i-quant | ya | ya | ya | -- |
+| IQ3_XXS | 18 | i-quant | ya | ya | ya | -- |
+| IQ3_S | 21 | i-quant | ya | ya | ya | ya |
+| IQ4_NL | 20 | i-quant | ya | ya | ya | ya |
+| IQ4_XS | 23 | i-quant | ya | ya | ya | -- |
+| TQ1_0 | 34 | ternary | ya | -- | -- | -- |
+| TQ2_0 | 35 | ternary | ya | -- | -- | -- |
+| Q1_0 | 41 | low-bit | -- | -- | -- | -- |
+| Q2_0 | 42 | low-bit | ya | -- | -- | -- |
+| MXFP4 | 39 | fp4 | ya | ya | ya | -- |
+| NVFP4 | 40 | fp4 | -- | -- | -- | -- |
+| MXFP8 / F8_E4M3 | 43 | fp8 | -- | -- | -- | -- |
+
+Total: kernel CUDA 23/30 tipe, MMA 22/30, Metal 9/30. Hanya Qwen4 Q6_K dan Q4_K_M yang sudah diuji
+end-to-end. Modul MMA di-compile NVRTC untuk `compute_80` saja (`cuda.rs`), dan semua tipe di-dequant
+ke f16 (`mma.sync m16n8k16`). Belum ada jalur tensor-core INT8, FP8 atau FP4 native.
+
+### Jalur native per GPU di mesin ini
+
+| GPU | SM | INT8 MMA | FP8 MMA | FP4 MMA | Catatan |
+|---|---|---|---|---|---|
+| RTX 5080 | sm_120 | ya | ya | ya | FP4 blockscale butuh `sm_120a` |
+| RTX 3090 | sm_86 | ya | -- | -- | FP8/FP4 hanya lewat dequant |
+
+Karena GPU-nya campuran, kernel harus dipilih per GPU. Expert FP8/FP4 sebaiknya ditempatkan di GPU
+yang punya tensor core-nya (P6.1).
+
+## Fase
+
+### P0 — Fondasi (prasyarat fase format)
+
+- **P0.1** `GgmlType`: tambah NVFP4 (40) dan Q1_0 (41), termasuk `byte_size` keduanya.
+- **P0.2** ID 43 ambigu: di ggml upstream artinya MXFP8 (E4M3 + skala E8M0), di
+  `third_party/llama-cpp-sys-2` artinya F8_E4M3. Tentukan dari versi/metadata GGUF, dan tolak dengan
+  pesan jelas kalau tidak bisa dipastikan.
+- **P0.3** Compile NVRTC per arsitektur: `compute_80` (dasar), `compute_86`, `compute_89` (FP8),
+  `sm_120a` (FP4 blockscale). Modul dipilih per device saat runtime, dengan fallback ke `compute_80`.
+- **P0.4** Harness kebenaran per tipe: dequant cmod vs referensi (gguf-py / llama.cpp) bit-exact,
+  matvec dan MMA vs dequant→f32 (toleransi relatif), dijalankan di tiap GPU.
+- **P0.5** Harness kualitas: KLD + PPL vs BF16 di wikitext-2, plus tok/s prefill dan decode dengan
+  llama-bench sebagai pembanding. Baseline per tipe disimpan di `tests/`. **Prioritas:** KLD Q4_K_M
+  belum pernah diukur, padahal file yang diuji hasil requant dari Q6_K (dua kali kuantisasi).
+- **P0.6** `cmod-inference scan` dan `--verify-model` melaporkan tipe yang belum didukung sebelum load.
+
+### P1 — Lengkapi tipe GGUF yang sudah dikenali
+
+- **P1.1** Kernel CUDA untuk TQ1_0, TQ2_0, Q2_0 (sudah di-parse, belum ada kernel) dan Q1_0.
+- **P1.2** Paritas Metal: 14 tipe yang ada di CUDA tapi belum di Metal (F16, Q4_0/1, Q5_0, Q2_K,
+  Q3_K, semua IQ1/IQ2, IQ3_XXS, IQ4_XS, MXFP4). Jalur Metal belum pernah diverifikasi di hardware.
+- **P1.3** GEMM Q6_K dan BF16 masih di luar `QT_FOR_EACH_MMA`. Samakan antarmukanya.
+
+### P2 — INT8 (Turing ke atas, termasuk RTX 3090)
+
+- **P2.1 int8 MMQ untuk prefill — item kecepatan paling berharga sekarang.** Aktivasi dikuantisasi
+  ke Q8_1 (per blok 32), lalu `mma.sync` s8 untuk Q6_K, Q4_K dan Q8_0 (pola MMQ llama.cpp). GEMM
+  Q6_K memakan ~1.86 s waktu kernel dari prefill 6.7K (*diukur*: `mmg_q6_k_tc` 1053 ms +
+  `mm_q6_k_tc` 812 ms). Yang dense (`mm_q6_k_tc`) terikat compute. Di GeForce, f16 dengan
+  akumulasi f32 berjalan setengah kecepatan, sedangkan int8 tidak, dan di sinilah llama.cpp unggul.
+  Grouped expert GEMM (`mmg`) lebih terikat bandwidth, jadi gain-nya lebih kecil di sana.
+  *Perkiraan:* GEMM dense 1.5–2× lebih cepat, terutama di 3090.
+- **P2.2** dp4a matvec untuk decode: **ditolak** (lihat tabel "sudah dicoba"). Buka lagi hanya kalau
+  kuantisasi x bisa difusikan ke kernel sebelumnya.
+- **P2.3** Tipe I8 (24) + skala per kanal sebagai format W8A8 murni.
+- **P2.4 KV cache INT8 (q8_0) di nvme-moe.** Selain menghemat VRAM, ini jalan menuju context di atas
+  128K. KV pool sekarang 2.8 GB untuk 131K token dan 5080 tidak punya ruang tersisa.
+
+### P3 — FP8 (E4M3 / E5M2; Ada sm_89 ke atas: RTX 5080 ya, RTX 3090 fallback)
+
+- **P3.1** Dequant + matvec untuk tipe ID 43 (setelah P0.2) dan bobot FP8 dengan skala per tensor
+  atau per blok.
+- **P3.2** `mma.sync kind::f8f6f4` / e4m3 untuk prefill. Fallback dequant→f16 di sm_80/86.
+- **P3.3** KV cache FP8 (E4M3) sebagai opsi `--kv-cache-quant fp8` (alternatif P2.4 khusus 5080).
+- **P3.4** Aktivasi FP8 dinamis (W8A8-FP8) untuk lapisan attention dan shared expert.
+
+### P4 — FP4: MXFP4 & NVFP4 native (Blackwell sm_100/sm_120)
+
+- **P4.1** NVFP4 (40): dequant, matvec, dan MMA lewat dequant→f16 di semua GPU (blok 16, skala E4M3
+  + global FP32).
+- **P4.2** MXFP4: sekarang lewat dequant→f16. Tambah jalur tensor-core native
+  `mma.sync ...kind::mxf4nvf4.block_scale` di sm_120a.
+- **P4.3** NVFP4 native di jalur yang sama (skala E4M3 block_scale).
+- **P4.4** Aktivasi FP4/FP8 (W4A4 / W4A8) opsional di balik flag. Ukur KLD sebelum dijadikan default.
+- **P4.5** Expert streaming NVMe: FP4 sekitar 3.5× lebih sedikit byte dibanding BF16. Ukur dampaknya
+  ke hit-rate `--vram-cache-mb` dan `nvme-bench`.
+
+### P5 — Format di luar GGUF
+
+- **P5.1** Loader safetensors (header + mmap) untuk checkpoint HF yang sudah dikuantisasi.
+- **P5.2** INT4 AWQ / GPTQ (W4A16, group 128): kernel gaya Marlin untuk Ampere ke atas.
+- **P5.3** compressed-tensors / ModelOpt: FP8 per tensor dan NVFP4 dari checkpoint resmi NVIDIA.
+- **P5.4** Alternatif lebih murah: konversi ke GGUF saat load (di-cache di `--models-dir`), sehingga
+  kernelnya tetap satu.
+- **P5.5** Selaraskan teks rekomendasi di `hardware.rs` / `presets.rs` dengan apa yang benar-benar
+  didukung. Sekarang FP8/AWQ/INT4 hanya muncul sebagai rekomendasi untuk backend vllm.
+
+### P6 — Multi-GPU campuran
+
+- **P6.1** `placement.rs`: tempatkan tensor sesuai kemampuan GPU (FP4/FP8 → sm_120, INT8 → sm_86).
+- **P6.2** Pemilihan kernel per (tipe × GPU) saat runtime, dicatat di log startup dan `cmod top`.
+- **P6.3** Uji split 5080 + 3090 dengan model bertipe campuran (mis. UD-Q4_K_XL) di setiap kombinasi.
+
+### P7 — Decode lebih cepat
+
+Baseline (*diukur*, Q6_K, MTP draft 1): ~198–207 tok/s. Satu langkah decode ~8.6 ms untuk ~1.8
+token. 3090 sibuk ~5.5 ms dan 5080 ~2.35 ms, bergantian. Batas bandwidth Q6_K ~2.6 ms per token.
+Angka profil diambil dengan nsys `--cuda-graph-trace=node`, yang membesar-besarkan overhead kernel
+kecil, jadi ukur ulang tanpa nsys untuk baseline akhir.
+
+- **P7.1 Expert parallel antar GPU.** Expert tiap layer dibagi ke 5080 dan 3090 supaya keduanya
+  bekerja serentak (waktu ≈ maksimum, bukan jumlah), lalu hidden state di-reduce per layer lewat
+  PCIe. *Perkiraan:* 1.4–1.6×. Butuh P6.1. Ini item decode terbesar yang tersisa.
+- **P7.2** Default 4-bit: kecil hasilnya. Q4_K_M dengan kernel khusus 200 tok/s vs Q6_K 188 tok/s
+  (*diukur*, ~1.06×), karena decode tidak murni terikat bandwidth. Baru layak setelah KLD diukur (P0.5)
+  dan kalau VRAM yang dibebaskan dipakai untuk P7.7.
+- **P7.3** dp4a: ditolak (lihat P2.2).
+- **P7.4** Sampling sudah di GPU: top-k dihitung di GPU dan hanya 20 kandidat yang disalin ke host
+  (penalti diterapkan di host pada kandidat itu). Sisa transfer D2H per langkah kemungkinan berasal
+  dari perpindahan antar GPU lewat pinned host memory. Ukur dulu sebelum dikerjakan.
+- **P7.5** `--draft-max` 2–3: ditolak (lihat tabel). Opsi yang masih terbuka: draft adaptif per
+  acceptance rate, hanya kalau verify 3 baris bisa dibuat jauh lebih murah.
+- **P7.6** Fusion kernel: ~800 kernel per langkah (3090 ~510, 5080 ~314). Gabungkan rmsnorm→matvec,
+  rantai GDN (prep/conv/l2/recurrent), dan moe_tail + combine. *Perkiraan:* 5–15%.
+- **P7.7** Seimbangkan split layer. 3090 memegang 24/40 layer dan ~1.5× lebih lambat per layer
+  (*diukur* saat prefill: sibuk 2.6 s vs 1.0 s di 5080). Pindahkan layer ke 5080 kalau VRAM-nya lepas
+  (P2.4 atau P7.2). Ini membantu prefill dan decode sekaligus.
+- **P7.8** JIT NVRTC dengan dimensi model sebagai konstanta dan arch yang tepat (sm_120a / sm_86),
+  lihat P0.3.
+
+Target gabungan: 300–400 tok/s untuk satu user.
+
+### P8 — Prefill dan serving
+
+Baseline (*diukur*): 2.52 s untuk 6.7K token. Waktu kernel: GEMM Q6_K ~1.86 s, `attn_gqa8_rows`
+~0.49 s, `gdn_recurrent_multi4` ~0.27 s. Pembanding llama.cpp ~5240 tok/s (model penuh di VRAM).
+
+- **P8.1** int8 MMQ: lihat P2.1. Ini item prefill terbesar.
+- **P8.2** Attention prompt dengan tensor core (gaya flash attention, tile query × key) untuk layer
+  QSA, menggantikan `attn_gqa8_rows_partial` yang memproses satu query per baris.
+  *Perkiraan:* 0.49 s → <0.15 s.
+- **P8.3** GDN recurrent untuk prompt: bentuk chunked (paralel di dalam chunk), bukan sekuensial per
+  token.
+- **P8.4** ~~Fairness prefill~~ **selesai.** Prompt milik grup diurutkan berdasarkan sisa token
+  terkecil. Prompt yang 10 s tidak mendapat baris (`PREFILL_AGE`) didahulukan lagi supaya tidak
+  kelaparan. *Diukur:* request 40 token di belakang prompt 12.3K + 15.2K turun dari 8.8 s ke 0.65 s
+  sebelum token pertama. Kedua prompt panjang hanya 2–4% lebih lambat.
+- **P8.4b** Saat ada yang sedang decode, prefill dibatasi 8 baris per step
+  (`CMOD_QWEN4_PREFILL_ROWS_MIXED`). Batas ini juga berlaku untuk grup yang tidak punya baris decode,
+  sehingga prompt panjang merayap selama user lain sedang menerima jawaban. Cari titik tengah antara
+  tok/s decode dan kecepatan prefill (ukur dulu).
+- **P8.5** Context di atas 128K: butuh P2.4 / P3.3 (KV cache lebih kecil). Klien seperti Zed tetap
+  harus diset sesuai batas server yang sebenarnya (`max_tokens: 131072`). Kalau tidak, auto-compaction
+  di server diam-diam membuang pesan lama dan prefix cache tidak terpakai.
+- **P8.6** Dorong lebih jauh pipeline run-ahead: GPU 3090 masih menjadi bottleneck. Ukur waktu
+  menganggur per GPU setelah run-ahead dan cek apakah chunk 512 masih menyisakan celah.
+
+## Gerbang validasi
+
+Wajib lulus sebelum satu tipe atau optimasi dianggap selesai.
+
+- **G1** Dequant bit-exact vs referensi (P0.4).
+- **G2** KLD vs BF16 tidak lebih buruk dari llama.cpp untuk file GGUF yang sama (P0.5).
+- **G3** Tidak ada regresi tok/s untuk tipe yang sudah ada (Q4_K, Q6_K, Q8_0, MXFP4).
+- **G4** Lulus di tiap arsitektur GPU yang tersedia, termasuk jalur fallback.
+- **G5** Setiap uji dijalankan 2× dengan hasil identik. Mesin dev punya RAM host yang tidak stabil,
+  jadi hasil dari mesin ini saja tidak cukup untuk G1–G4.
+- **G6** Untuk perubahan scheduler atau engine: uji needle-in-haystack di 8K–15K token, request
+  konkuren (prefill panjang + decode), dan prefix cache. Semua harus menjawab benar.
+
+## Urutan yang disarankan
+
+1. **P0.5** (KLD/PPL harness): murah, dan diperlukan sebelum keputusan apa pun soal 4-bit.
+2. **P2.1 / P8.1** int8 MMQ: gain prefill terbesar, paling terasa di 3090.
+3. **P8.2** attention prompt dengan tensor core, lalu **P8.4b** batas prefill saat ada decode.
+4. **P2.4** KV cache INT8: membebaskan VRAM untuk **P7.7** (seimbangkan layer) dan context lebih
+   panjang (**P8.5**).
+5. **P6.1 + P7.1** expert parallel: gain decode terbesar, tapi pekerjaannya paling besar.
+6. Fase format: P0.1–P0.4 → P1.1 → P4.1 (NVFP4 dequant) → P3 → P4.2–P4.5 → P5.
