@@ -123,7 +123,9 @@ template <int WT, int EPI, int QT = 0>
 __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float* __restrict__ x, ulong xs,
         float* __restrict__ y, ulong ys, uint rows, uint cols, uint ntok, uint t0,
         const uint* __restrict__ idx, uint x_group, float xscale, uint xsilu,
-        const float* __restrict__ xn, uint embd) {
+        const float* __restrict__ xn, uint embd, uint k0 = 0, uint k1 = 0xFFFFFFFFu) {
+    // K range [k0, kend) (split-K: multiples of MM_BK; Q6_K needs k0 % 256 == 0)
+    const uint kend = min(k1, cols);
     __shared__ __align__(16) uint Ws[MM_BM][MM_LDS];
     __shared__ __align__(16) uint Xs[MM_BN][MM_LDS];
     __shared__ float Xsc[MM_BN];  // per-token power-of-2 scale of this K chunk (f16 range guard)
@@ -155,12 +157,12 @@ __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float
     MmRaw raw;
     MmBf16Raw rawb;
     float4 xr4[4];
-    if (WT == WT_Q6K) mm_load_raw(raw, wrow, 0, p * 8);
-    else if (WT == WT_BF16) mm_load_bf16(rawb, wrow + p * 64);
+    if (WT == WT_Q6K) mm_load_raw(raw, wrow, k0, p * 8);
+    else if (WT == WT_BF16) mm_load_bf16(rawb, wrow + (ulong)k0 * 2 + p * 64);
     #pragma unroll
-    for (int i = 0; i < 4; i++) xr4[i] = xv ? *(const float4*)(xrow + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int i = 0; i < 4; i++) xr4[i] = xv ? *(const float4*)(xrow + k0 + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
 
-    for (uint kb = 0; kb < cols; kb += MM_BK) {
+    for (uint kb = k0; kb < kend; kb += MM_BK) {
         if (WT == WT_Q6K) mm_store_w(raw, &Ws[lr][p * 4]);
         else if (WT == WT_BF16) mm_store_bf16(rawb, &Ws[lr][p * 16]);
         else {
@@ -204,7 +206,7 @@ __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float
             if ((tid & 7) == 0) Xsc[xt] = sc;
         }
         __syncthreads();
-        if (kb + MM_BK < cols) {  // prefetch the next chunk while the tensor cores work
+        if (kb + MM_BK < kend) {  // prefetch the next chunk while the tensor cores work
             if (WT == WT_Q6K) mm_load_raw(raw, wrow, kb + MM_BK, p * 8);
             else if (WT == WT_BF16) mm_load_bf16(rawb, wrow + (ulong)(kb + MM_BK) * 2 + p * 64);
             #pragma unroll
@@ -286,6 +288,26 @@ extern "C" __global__ void __launch_bounds__(256) mm_bf16_tc(const uchar* __rest
         const float* __restrict__ x, ulong xs, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off,
         uint ntok) {
     mm_body<WT_BF16, EPI_STORE>(w_raw + off, x, xs, y, ys, rows, cols, ntok, blockIdx.y * MM_BN, 0, 1, 1.0f, 0, 0, 0);
+}
+
+// Split-K BF16 for matrices with few rows and long rows (hc_*_down, inject, ssm_beta_alpha):
+// grid (ceil(rows/64), ceil(ntok/32), nsplit); split s covers K [s*kc, (s+1)*kc) and writes its
+// partial to part + s*ntok*rows ([t][r]); mm_splitk_sum adds the splits in order (deterministic).
+extern "C" __global__ void __launch_bounds__(256) mm_bf16_tc_splitk(const uchar* __restrict__ w_raw,
+        const float* __restrict__ x, ulong xs, float* __restrict__ part, uint rows, uint cols, ulong off,
+        uint ntok, uint kc) {
+    const uint s = blockIdx.z;
+    mm_body<WT_BF16, EPI_STORE>(w_raw + off, x, xs, part + (ulong)s * ntok * rows, rows, rows, cols, ntok,
+                                blockIdx.y * MM_BN, 0, 1, 1.0f, 0, 0, 0, s * kc, (s + 1) * kc);
+}
+extern "C" __global__ void mm_splitk_sum(const float* __restrict__ part, float* __restrict__ y, ulong ys, uint rows,
+                                         uint ntok, uint nsplit) {
+    const ulong i = (ulong)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (ulong)rows * ntok) return;
+    const uint t = (uint)(i / rows), r = (uint)(i % rows);
+    float a = 0.0f;
+    for (uint s = 0; s < nsplit; s++) a += part[(ulong)s * ntok * rows + i];
+    y[(ulong)t * ys + r] = a;
 }
 
 // hc_up_mix for hc == 4 and BF16 up weights [4*embd, cols]: out[t*embd + i] =

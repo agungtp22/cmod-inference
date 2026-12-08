@@ -1841,6 +1841,15 @@ mod imp {
         ring: Vec<Option<PinnedBuf<u16>>>,
     }
 
+/// Shortest run of prompt rows of one text sequence whose QSA attention block (q/k norm + rope,
+    /// KV store, attention) goes in one launch per op instead of one per row.
+    const QSA_ROWS_MIN: u32 = 32;
+    /// Batched QSA attention for prompt chunks (`CMOD_QWEN4_QSA_ROWS=0` turns it off).
+    fn qsa_rows_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_QWEN4_QSA_ROWS").map_or(true, |v| v != "0"))
+    }
+
     /// Prefix caching on (`CMOD_QWEN4_PREFIX_CACHE=0` turns it off).
     fn prefix_cache_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2330,7 +2339,42 @@ mod imp {
         let (kp, hd, nh) = (ip.kpool as u32, ip.head_dim as u32, ip.n_head as u32);
         let n_top = ip.n_top_pools() as u32;
         let scale = 1.0 / (ip.head_dim as f32).sqrt();
+        // Prompt chunks of text sequences: push and select every row of the run in a few launches.
+        let mut done = [false; STEP_ROWS];
+        let mut t0 = 0usize;
+        while t0 < n {
+            let r = &rows[t0];
+            let mut t1 = t0 + 1;
+            while t1 < n && rows[t1].slot == r.slot && rows[t1].pos == rows[t1 - 1].pos + 1 {
+                t1 += 1;
+            }
+            let run = (t1 - t0) as u32;
+            if run >= QSA_ROWS_MIN && slots[r.slot].mm.is_none() && qsa_rows_on() {
+                let Some(st) = slots[r.slot].indexer[l].as_ref() else {
+                    bail!("layer {l}: slot {} tanpa cache indexer", r.slot);
+                };
+                m.idx_push_rows(&row(&kreg, t0, d.idx_hd), d.idx_hd as u64, &st.ring, &st.pooled, &layer.buf, ix.k_norm.offset,
+                    r.pos, run, kp, hd, ip.n_rot, ip.rope_base, ip.eps)?;
+                if IndexerState::needs_selection(ip, rows[t1 - 1].pos) {
+                    let q = row(&b.idx_q, t0, d.idx_q);
+                    m.head_norm_rope_rows(&q, d.idx_q as u64, &layer.buf, Some(ix.q_norm.offset), nh, hd, r.pos, hp.rope_base,
+                        hp.rms_eps, true, hp.n_rot, run)?;
+                    m.idx_select_rows(&q, d.idx_q as u64, &st.pooled, &row(&b.idx_sel, t0, d.max_sel), d.max_sel as u64,
+                        r.pos, run, kp, n_top, nh, hd, scale)?;
+                    for t in t0..t1 {
+                        if IndexerState::needs_selection(ip, rows[t].pos) {
+                            n_sel[t] = Some(n_top * kp + (rows[t].pos + 1) % kp);
+                        }
+                    }
+                }
+                done[t0..t1].iter_mut().for_each(|x| *x = true);
+            }
+            t0 = t1;
+        }
         for (t, r) in rows.iter().enumerate() {
+            if done[t] {
+                continue;
+            }
             let Some(st) = slots[r.slot].indexer[l].as_ref() else {
                 bail!("layer {l}: slot {} tanpa cache indexer", r.slot);
             };
@@ -2419,7 +2463,39 @@ mod imp {
                 mvr_segs(m, w, &[(wqkv, &b.gdn_qkv, d.qkv_ch), (wqkv_gate, &b.gdn_z, d.d_inner)], &b.hc_mixed, d.embd, n)?;
                 mvr_segs(m, w, &[(ssm_beta, &b.gdn_beta, d.dt_rank), (ssm_alpha, &b.gdn_alpha, d.dt_rank)], &b.hc_mixed, d.embd, n)?;
                 let k_floats = hp.ssm_n_group * hp.ssm_d_state;
+                // Prompt chunks: the conv prep of a run of rows in one launch (final state only,
+                // as gdn_recurrent_multi keeps only the run's last ssm state).
+                let mut done = [false; STEP_ROWS];
+                let mut t0 = 0usize;
+                while t0 < n && qsa_rows_on() {
+                    let slot = rows[t0].slot;
+                    let mut t1 = t0 + 1;
+                    while t1 < n && rows[t1].slot == slot && ri[t1] == ri[t1 - 1] + 1 {
+                        t1 += 1;
+                    }
+                    let run = t1 - t0;
+                    if run >= QSA_ROWS_MIN as usize && run >= GDN_MULTI_MIN {
+                        let LayerRuntimeState::Gdn { conv_state, .. } = &slots[slot].layers[l] else {
+                            bail!("Mismatch runtime state untuk layer {l}");
+                        };
+                        let cur = slots[slot].cur;
+                        let conv_in = st_io(conv_state, se.conv, t0, cur).0;
+                        let conv_last = at(conv_state, (cur + ri[t0] + run) % nc * se.conv);
+                        let ok = m.gdn_prep_conv_l2_rows(&row(&b.gdn_qkv, t0, d.qkv_ch), d.qkv_ch as u64, &conv_in, &conv_last,
+                            w, ssm_conv1d.offset, &row(&b.gdn_qkv_conv, t0, d.qkv_ch), d.qkv_ch as u64, d.qkv_ch as u32,
+                            hp.ssm_d_conv, hp.ssm_d_conv.saturating_sub(1), hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps,
+                            &row(&b.gdn_beta, t0, d.dt_rank), &row(&b.gdn_alpha, t0, d.dt_rank), d.dt_rank as u64,
+                            ssm_dt.offset, ssm_a.offset, hp.ssm_dt_rank, run as u32)?;
+                        if ok {
+                            done[t0..t1].iter_mut().for_each(|x| *x = true);
+                        }
+                    }
+                    t0 = t1;
+                }
                 for (t, r) in rows.iter().enumerate() {
+                    if done[t] {
+                        continue;
+                    }
                     let LayerRuntimeState::Gdn { conv_state, .. } = &slots[r.slot].layers[l] else {
                         bail!("Mismatch runtime state untuk layer {l}");
                     };
@@ -2514,7 +2590,49 @@ mod imp {
                     n,
                 )?;
                 let kq_scale = 1.0 / (hp.head_dim as f32).sqrt();
+                // Prompt chunks of text sequences: the per-row ops below in one launch each.
+                let mut done = [false; STEP_ROWS];
+                let mut t0 = 0usize;
+                while t0 < n {
+                    let r = &rows[t0];
+                    let mut t1 = t0 + 1;
+                    while t1 < n && rows[t1].slot == r.slot && rows[t1].pos == rows[t1 - 1].pos + 1 {
+                        t1 += 1;
+                    }
+                    let run = (t1 - t0) as u32;
+                    if run >= QSA_ROWS_MIN && slots[r.slot].mm.is_none() && qsa_rows_on() {
+                        let (LayerRuntimeState::Qsa, Some((k_buf, v_buf))) = (&slots[r.slot].layers[l], &inner.kv_pool[l]) else {
+                            bail!("Mismatch runtime state untuk layer {l}");
+                        };
+                        let pages = Some(KvPages { table: at(&inner.kv_pt[layer.gpu], r.slot * kv_max_pages(hp)).0, shift: KV_PAGE_SHIFT });
+                        let (qd, kvd) = (d.q_dim as u64, d.kv_dim as u64);
+                        let sel = match (indexer, hp.indexer.as_ref()) {
+                            (Some(_), Some(ip)) => Some((row(&b.idx_sel, t0, d.max_sel).addr(), d.max_sel as u64, ip.kpool as u32, ip.n_top_pools() as u32)),
+                            _ => None,
+                        };
+                        let q = row(&b.qsa_q, t0, d.q_dim);
+                        let ok = {
+                            m.qsa_split_rows(&row(&b.qsa_q_full, t0, 2 * d.q_dim), 2 * qd, w, q_norm.offset, &q, qd,
+                                &row(&b.qsa_gate, t0, d.q_dim), qd, hp.n_head, hp.head_dim, r.pos, hp.n_rot, hp.rope_base, hp.rms_eps, run)?;
+                            let kk = row(&b.qsa_k, t0, d.kv_dim);
+                            m.head_norm_rope_rows(&kk, kvd, w, Some(k_norm.offset), hp.n_head_kv, hp.head_dim, r.pos, hp.rope_base,
+                                hp.rms_eps, true, hp.n_rot, run)?;
+                            m.kv_store_f16_rows(&kk, &row(&b.qsa_v, t0, d.kv_dim), kvd, k_buf, v_buf, hp.n_head_kv, hp.head_dim,
+                                hp.max_ctx, r.pos, pages, run)?;
+                            m.gqa_attention_rows(&q, qd, k_buf, v_buf, &row(&b.qsa_attn_tmp, t0, d.q_dim), qd, hp.n_head,
+                                hp.n_head_kv, hp.head_dim, hp.max_ctx, sel, r.pos, run, kq_scale, pages)?
+                        };
+                        if !ok {
+                            bail!("layer {l}: attention batch tidak didukung untuk layout ini");
+                        }
+                        done[t0..t1].iter_mut().for_each(|x| *x = true);
+                    }
+                    t0 = t1;
+                }
                 for (t, r) in rows.iter().enumerate() {
+                    if done[t] {
+                        continue;
+                    }
                     let (LayerRuntimeState::Qsa, Some((k_buf, v_buf))) = (&slots[r.slot].layers[l], &inner.kv_pool[l]) else {
                         bail!("Mismatch runtime state untuk layer {l}");
                     };
@@ -3441,6 +3559,12 @@ mod imp {
         let _ = s.tx.send(Ok(CanonicalStreamEvent::Done { stop_reason }));
     }
 
+    /// Prompt chunks run ahead into the other group's step (`CMOD_QWEN4_RUN_AHEAD=0`: off).
+    fn run_ahead_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_QWEN4_RUN_AHEAD").map_or(true, |v| v != "0"))
+    }
+
     /// Prompt rows per step while other sequences are decoding (`CMOD_QWEN4_PREFILL_ROWS_MIXED`).
     fn prefill_rows_mixed() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3830,9 +3954,13 @@ mod imp {
                 // Prefix cache: snapshot sequences that just reached their snapshot position
                 // (queued after this step's work and its MTP pass, before the slot's next step).
                 let mut snap_err = None;
+                let mut in_step = vec![false; n_slots];
+                for r in &groups[g].rows {
+                    in_step[r.slot] = true;
+                }
                 for si in 0..n_slots {
                     let Some(s) = active[si].as_mut() else { continue };
-                    if s.snap_at == 0 || s.fed != s.snap_at || seq_group[si] != g {
+                    if s.snap_at == 0 || s.fed != s.snap_at || !in_step[si] {
                         continue;
                     }
                     if let Err(e) = take_snapshot(&inner, &slots[si]) {
@@ -3849,10 +3977,23 @@ mod imp {
                 }
             }
 
+            // Rows of each sequence queued in another group's step still in flight (a prompt run
+            // ahead there, see below), and whether one of them wants logits.
+            let mut ahead = vec![0usize; n_slots];
+            let mut ahead_logits = vec![false; n_slots];
+            for (h, gs) in groups.iter().enumerate() {
+                if h != g && in_flight[h] {
+                    for r in &gs.rows {
+                        ahead[r.slot] += 1;
+                        ahead_logits[r.slot] |= r.logits;
+                    }
+                }
+            }
+
             // 3. Drop this group's sequences whose client went away (none of its rows is in
             //    flight now).
             order.retain(|&si| {
-                let gone = seq_group[si] == g && active[si].as_ref().is_some_and(|s| s.tx.is_closed());
+                let gone = seq_group[si] == g && ahead[si] == 0 && active[si].as_ref().is_some_and(|s| s.tx.is_closed());
                 if gone {
                     let s = active[si].take().expect("active");
                     finish_seq(&inner, s, SeqOutcome::Dropped);
@@ -3867,7 +4008,7 @@ mod imp {
             let mine = |si: &usize| seq_group[*si] == g;
             for &si in order.iter().filter(|si| mine(si)) {
                 let s = active[si].as_mut().expect("active");
-                if s.fed >= s.prefill_end && s.fed < s.tokens.len() {
+                if ahead[si] == 0 && s.fed >= s.prefill_end && s.fed < s.tokens.len() {
                     // the last token, then the draft tokens that fit
                     let room = STEP_ROWS.saturating_sub(row_seq.len());
                     if room == 0 {
@@ -3883,13 +4024,25 @@ mod imp {
             let anyone_decoding = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed >= s.prefill_end));
             let row_cap =
                 if anyone_decoding { (row_seq.len() + prefill_rows_mixed()).min(STEP_ROWS) } else { STEP_ROWS };
-            for &si in order.iter().filter(|si| mine(si)) {
+            // A prompt whose previous chunk is still in flight in another group runs ahead here
+            // (its next chunk queues behind that one on every GPU): each GPU then works on one
+            // chunk while the next GPU works on the one before, with whole-step batches. Not past
+            // a snapshot position (the state there is copied first) nor after a logits row, and
+            // only with the rows this group's own sequences leave.
+            let ahead_ok = |si: usize, s: &ActiveSeq| {
+                run_ahead_on() && !ahead_logits[si] && s.draft.is_empty() && s.fed + ahead[si] < s.prefill_end
+                    && !(s.snap_at > 0 && s.snap_at == s.fed + ahead[si])
+            };
+            let own = order.iter().filter(|&&si| ahead[si] == 0 && mine(&si));
+            let runs = order.iter().filter(|&&si| ahead[si] > 0 && ahead_ok(si, active[si].as_ref().expect("active")));
+            for &si in own.chain(runs) {
                 let s = active[si].as_ref().expect("active");
-                if s.fed < s.prefill_end {
+                let fed = s.fed + ahead[si];
+                if fed < s.prefill_end {
                     let budget = row_cap.saturating_sub(row_seq.len());
                     // a chunk stops at the snapshot position so the state there can be copied
-                    let end = if s.snap_at > s.fed { s.snap_at } else { s.prefill_end };
-                    for _ in 0..budget.min(end - s.fed) {
+                    let end = if s.snap_at > fed { s.snap_at } else { s.prefill_end };
+                    for _ in 0..budget.min(end - fed) {
                         row_seq.push(si);
                     }
                 }
@@ -3913,6 +4066,7 @@ mod imp {
                 &mut slots,
                 &seq_group,
                 &in_flight,
+                &ahead,
                 max_ctx,
                 kv_extra,
             ) {
@@ -3924,7 +4078,7 @@ mod imp {
             }
             let grp = &mut groups[g];
             grp.rows.clear();
-            let mut next_pos = vec![0usize; n_slots];
+            let mut next_pos = ahead.clone();
             for &si in &row_seq {
                 let s = active[si].as_mut().expect("active");
                 let pos = s.fed + next_pos[si];
@@ -3945,7 +4099,15 @@ mod imp {
             //    there to fill the pipeline.
             let split = !in_flight.iter().enumerate().any(|(o, &f)| o != g && f);
             let t_enq = Instant::now();
+            // Rows running ahead read the state copy the in-flight rows end on.
+            let shift: Vec<(usize, usize)> = (0..n_slots).filter(|&si| ahead[si] > 0 && next_pos[si] > ahead[si]).map(|si| (si, slots[si].cur)).collect();
+            for &(si, c) in &shift {
+                slots[si].cur = (c + ahead[si]) % inner.n_copies;
+            }
             let enq = enqueue_step(&inner, grp, &mut slots, &mut host, split);
+            for &(si, c) in &shift {
+                slots[si].cur = c;
+            }
             trace_add(0, t_enq);
             if trace_on() {
                 TRACE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3973,6 +4135,7 @@ mod imp {
         slots: &mut [SeqState],
         seq_group: &[usize],
         in_flight: &[bool; N_GROUPS],
+        ahead: &[usize],
         max_ctx: usize,
         kv_extra: usize,
     ) -> Result<()> {
@@ -3992,7 +4155,7 @@ mod imp {
                 if kv.free.len() >= need || v == si || age(v) <= age(si) {
                     break;
                 }
-                if kv.pages[v].is_empty() || in_flight[seq_group[v]] {
+                if kv.pages[v].is_empty() || in_flight[seq_group[v]] || ahead[v] > 0 {
                     continue;
                 }
                 if let Some(s) = active[v].as_mut() {
@@ -4025,7 +4188,7 @@ mod imp {
                 count[si] = 0;
                 continue;
             };
-            let (fed, prefilling) = (s.fed, s.fed < s.prefill_end);
+            let (fed, prefilling) = (s.fed + ahead[si], s.fed + ahead[si] < s.prefill_end);
             let cells = |rows: usize| (fed + rows + kv_extra).min(max_ctx);
             let blocked = starving.is_some_and(|st| st != si && age(si) > age(st));
             if blocked && kv.need(si, cells(count[si])) > 0 {
