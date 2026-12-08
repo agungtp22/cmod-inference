@@ -2207,7 +2207,67 @@ fn qsa_attention_rows_match_per_row() {
     assert_bits("gate", &down(&d, &ga, n), &down(&d, &gb, n));
     assert_eq!(down_u16_as_u32(&d, &ka, cache_len), down_u16_as_u32(&d, &kb, cache_len), "k cache");
     assert_eq!(down_u16_as_u32(&d, &va, cache_len), down_u16_as_u32(&d, &vb, cache_len), "v cache");
-    close_rms("attention", &down(&d, &ob, n), &down(&d, &oa, n), 1e-5);
+    // tensor-core attention (CMOD_ATTN_TC, default): q and p rounded to f16
+    close_rms("attention", &down(&d, &ob, n), &down(&d, &oa, n), 1e-2);
+}
+
+/// Prompt attention rows (tensor cores by default) vs the per-row f32 kernels at realistic sizes:
+/// ~1.5K cells over several splits, indexer selections of 1200+ cells, peaky and flat softmax.
+#[test]
+fn gqa_attention_rows_long_match_per_row() {
+    let Some(d) = dev() else { return };
+    let (nh, nkv, hd) = (16u32, 2u32, 256u32);
+    let (q_dim, kv_dim) = ((nh * hd) as usize, (nkv * hd) as usize);
+    let max_seq = 2048u32;
+    let (pos0, run) = (1480u32, 40u32);
+    let total = (pos0 + run) as usize;
+    let cache_len = nkv as usize * max_seq as usize;
+    let (kc, vc) = (d.alloc_u16(cache_len * hd as usize).unwrap(), d.alloc_u16(cache_len * hd as usize).unwrap());
+    let kf = up(&d, &rnd(total * kv_dim, 41));
+    let vf = up(&d, &rnd(total * kv_dim, 42));
+    d.kv_store_f16_rows(&kf, &vf, kv_dim as u64, &kc, &vc, nkv, hd, max_seq, 0, None, total as u32).unwrap();
+    let scale = 1.0 / (hd as f32).sqrt();
+    let (kp, n_top) = (4u32, 300u32);
+    let max_sel = (n_top * kp + kp) as usize;
+    let needs = |p: u32| (p + 1) / kp > n_top;
+    let mut selv = vec![0u32; run as usize * max_sel];
+    for t in 0..run {
+        let p = pos0 + t;
+        if needs(p) {
+            // blocks spread over the history (not sorted by position: indexer order), + tail
+            let nb = (p + 1) / kp;
+            let mut cells: Vec<u32> = (0..n_top).map(|i| (i * 7919 + t * 13) % nb).flat_map(|b| (0..kp).map(move |i| b * kp + i)).collect();
+            let n_tail = (p + 1) % kp;
+            cells.extend((0..n_tail).map(|i| p + 1 - n_tail + i));
+            selv[t as usize * max_sel..t as usize * max_sel + cells.len()].copy_from_slice(&cells);
+        }
+    }
+    let sel = d.alloc_u32(selv.len()).unwrap();
+    d.htod_u32(&selv, &sel).unwrap();
+    for (amp, use_sel) in [(1.0f32, false), (6.0, false), (1.0, true), (6.0, true)] {
+        let q = up(&d, &rnd(run as usize * q_dim, 43).iter().map(|v| v * amp).collect::<Vec<_>>());
+        let (oa, ob) = (d.alloc_f32(run as usize * q_dim).unwrap(), d.alloc_f32(run as usize * q_dim).unwrap());
+        for t in 0..run as usize {
+            let p = pos0 + t as u32;
+            let (qt, ot) = (at(&q, t * q_dim), at(&oa, t * q_dim));
+            if use_sel && needs(p) {
+                let n = n_top * kp + (p + 1) % kp;
+                d.gqa_attention_f16_sel(&qt, &kc, &vc, &ot, nh, nkv, hd, max_seq, &at(&sel, t * max_sel), n, scale, None).unwrap();
+            } else {
+                d.gqa_attention_f16(&qt, &kc, &vc, &ot, nh, nkv, hd, max_seq, 0, p + 1, scale, None).unwrap();
+            }
+        }
+        let s = use_sel.then(|| (sel.addr(), max_sel as u64, kp, n_top));
+        assert!(d.gqa_attention_rows(&q, q_dim as u64, &kc, &vc, &ob, q_dim as u64, nh, nkv, hd, max_seq, s, pos0, run, scale, None).unwrap());
+        let n = run as usize * q_dim;
+        let (gb, ga) = (down(&d, &ob, n), down(&d, &oa, n));
+        for t in 0..run as usize {
+            for h in 0..nh as usize {
+                let r = t * q_dim + h * hd as usize;
+                close_rms(&format!("amp={amp} sel={use_sel} row {t} head {h}"), &gb[r..r + hd as usize], &ga[r..r + hd as usize], 1e-2);
+            }
+        }
+    }
 }
 
 /// Batched GDN conv prep of prompt rows = one gdn_prep_conv_l2 per row: outputs, beta/alpha and

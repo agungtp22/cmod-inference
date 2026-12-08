@@ -165,7 +165,8 @@ fn force_generic(t: GgmlType) -> Option<&'static GenQuant> {
     }
 }
 const MMA_KERNELS: &[&str] = &["mm_q6_k_tc", "mmg_q6_k_tc", "moe_group_pairs", "mm_bf16_tc", "mm_hc_up_mix_bf16",
-    "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "mmq8_q6_k", "mmgq8_q6_k"];
+    "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "mmq8_q6_k", "mmgq8_q6_k",
+    "attn_gqa8_tc_rows_partial"];
 /// BF16 matrices with fewer rows (e.g. the MoE router) keep the exact f32 matvec.
 /// (Prefill batches only, >= MMA_MIN_TOK tokens.) `CMOD_MMA_MIN_BF16_ROWS` overrides it; the
 /// Qwen4 router is F32 and stays exact anyway. Default 1: the small BF16 matrices (hc_*_down /
@@ -181,6 +182,11 @@ fn splitk_on() -> bool {
     *V.get_or_init(|| std::env::var("CMOD_SPLITK").map_or(true, |v| v != "0"))
 }
 /// Q6_K prefill GEMMs in int8 (`mmq8_q6_k` / `mmgq8_q6_k`; `CMOD_MMQ8=0`: f16 `mm_q6_k_tc`).
+/// Prompt attention (GQA8, head_dim 256) on tensor cores (`CMOD_ATTN_TC=0`: f32 kernel).
+fn attn_tc_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMOD_ATTN_TC").map_or(true, |v| v != "0"))
+}
 fn mmq8_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("CMOD_MMQ8").map_or(true, |v| v != "0"))
@@ -2494,8 +2500,11 @@ impl CudaMoeDevice {
             let (qa, oa) = (q.addr() + r0 as u64 * qs * 4, out.addr() + r0 as u64 * os * 4);
             let sa = if sel_on == 1 { sel_a + r0 as u64 * sel_s * 4 } else { sel_a };
             let p0 = pos0 + r0;
-            let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            launch_k!(self, "attn_gqa8_rows_partial", cfg, |b| {
+            // tensor cores (4 warps) or the f32 kernel (8 warps); same partials
+            let (kname, threads) =
+                if self.has_mma && attn_tc_on() { ("attn_gqa8_tc_rows_partial", 128) } else { ("attn_gqa8_rows_partial", 256) };
+            let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+            launch_k!(self, kname, cfg, |b| {
                 b.arg(&qa).arg(&qs).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
                     .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
             });

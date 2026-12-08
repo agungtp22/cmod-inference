@@ -509,6 +509,159 @@ extern "C" __global__ void __launch_bounds__(256) mmgq8_q6_k(const ulong* __rest
     mmq_q6_body(w + off, xq, xd, y, ys, rows, cols, tl.z, 0, idx, x_group);
 }
 
+// ---- Prompt attention on tensor cores (GQA groups of 8 heads, head_dim 256) --------------------
+// Same work and partial layout as attn_gqa8_rows_partial (cuda_kernels.cu), merged by
+// attn_split_combine_rows. One block of 4 warps per (kv head, split, row); each warp takes chunks
+// of 16 cells. The 8 query heads are the M rows 0..7 of mma m16n8k16 (rows 8..15 zero):
+// S = Q K^T (16 dims per step), online softmax per head in f32, then O += P V with P packed to
+// f16 straight from S's accumulator layout. K / V (f16 in the cache) go through shared memory and
+// ldmatrix (.trans for V).
+
+__device__ __forceinline__ ulong at_kv_cell(uint kh, uint c, uint n_head_kv, uint max_seq, const uint* pt, uint sh) {
+    if (pt) return ((((ulong)pt[c >> sh] * n_head_kv + kh) << sh) + (c & ((1u << sh) - 1u)));
+    return (ulong)kh * max_seq + c;
+}
+
+__device__ __forceinline__ void at_ldsm_x4(uint& r0, uint& r1, uint& r2, uint& r3, const void* p) {
+    const uint a = (uint)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+__device__ __forceinline__ void at_ldsm_x4_t(uint& r0, uint& r1, uint& r2, uint& r3, const void* p) {
+    const uint a = (uint)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+
+#define AT_LDS 264  // halves per shared row: 256 + 8 pad (528 B: conflict-free ldmatrix rows)
+#define AT_NEG_INF (-__int_as_float(0x7f800000))
+
+__device__ __forceinline__ void attn_gqa8_tc_body(const float* __restrict__ q, const ushort* __restrict__ k_cache,
+        const ushort* __restrict__ v_cache, float* __restrict__ partial, uint n_head_kv, uint max_seq,
+        const uint* __restrict__ sel, uint use_sel, uint start_pos, uint n_pos, uint per_split, float scale,
+        const uint* __restrict__ pt, uint page_shift) {
+    __shared__ __align__(16) ushort kv_s[4][16][AT_LDS];  // per warp: K tile, then V tile; at the end O
+    __shared__ float s_m[4][8], s_l[4][8];
+    const uint kvh = blockIdx.x, split = blockIdx.y;
+    const uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g4 = lane >> 2, t4 = lane & 3;
+
+    // Q fragments (A, row = head g4; rows 8..15 zero): dims ks*16 + 2t4 (+1) and +8
+    uint qa[16][2];
+    {
+        const float* qh = q + (ulong)(kvh * 8 + g4) * 256;
+        #pragma unroll
+        for (uint ks = 0; ks < 16; ks++) {
+            const float2 lo = *(const float2*)(qh + ks * 16 + 2 * t4), hi = *(const float2*)(qh + ks * 16 + 8 + 2 * t4);
+            qa[ks][0] = mm_pack(lo.x * scale, lo.y * scale);
+            qa[ks][1] = mm_pack(hi.x * scale, hi.y * scale);
+        }
+    }
+    float o[32][4];
+    #pragma unroll
+    for (uint i = 0; i < 32; i++) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    float m_run = AT_NEG_INF, l_run = 0.0f;  // head g4 (l: this lane's cells only)
+
+    const uint i0 = split * per_split, i1 = min(i0 + per_split, n_pos);
+    ushort (*tile)[AT_LDS] = kv_s[warp];
+    for (uint c0 = i0 + warp * 16; c0 < i1; c0 += 64) {
+        const uint nc = min(16u, i1 - c0);
+        // this lane copies 16 B (dims lane*8..+7) of every cell row
+        ulong cell_off[16];
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) {
+            const uint i = c0 + min(j, nc - 1);  // past the end: repeat the last cell (masked below)
+            cell_off[j] = at_kv_cell(kvh, use_sel ? sel[i] : start_pos + i, n_head_kv, max_seq, pt, page_shift) * 256;
+        }
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) *(uint4*)&tile[j][lane * 8] = *(const uint4*)(k_cache + cell_off[j] + lane * 8);
+        __syncwarp();
+        // S (head g4 x cells 2t4, 2t4+1 of n-tile 0 / 1)
+        float sc[2][4];
+        #pragma unroll
+        for (uint i = 0; i < 2; i++) { sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.0f; }
+        #pragma unroll
+        for (uint ks = 0; ks < 16; ks++) {
+            uint b00, b01, b10, b11;  // (n-tile, reg)
+            at_ldsm_x4(b00, b01, b10, b11,
+                       &tile[(lane & 7) + ((lane >> 4) & 1) * 8][ks * 16 + ((lane >> 3) & 1) * 8]);
+            mm_mma(sc[0], qa[ks][0], 0u, qa[ks][1], 0u, b00, b01);
+            mm_mma(sc[1], qa[ks][0], 0u, qa[ks][1], 0u, b10, b11);
+        }
+        float p[4] = {sc[0][0], sc[0][1], sc[1][0], sc[1][1]};  // cells 2t4, 2t4+1, 8+2t4, 9+2t4
+        const uint cid[4] = {2 * t4, 2 * t4 + 1, 8 + 2 * t4, 9 + 2 * t4};
+        float mx = AT_NEG_INF;
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (cid[i] >= nc) p[i] = AT_NEG_INF;
+            mx = fmaxf(mx, p[i]);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        const float m_new = fmaxf(m_run, mx);  // finite: cell 0 of the chunk is valid
+        const float alpha = __expf(m_run - m_new);
+        float ps = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) { p[i] = __expf(p[i] - m_new); ps += p[i]; }
+        l_run = l_run * alpha + ps;
+        m_run = m_new;
+        #pragma unroll
+        for (uint i = 0; i < 32; i++) { o[i][0] *= alpha; o[i][1] *= alpha; }
+        const uint pa0 = mm_pack(p[0], p[1]), pa2 = mm_pack(p[2], p[3]);
+        __syncwarp();
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) *(uint4*)&tile[j][lane * 8] = *(const uint4*)(v_cache + cell_off[j] + lane * 8);
+        __syncwarp();
+        // O (head g4 x dims nt*8 + 2t4, +1) += P V
+        #pragma unroll
+        for (uint np = 0; np < 16; np++) {
+            uint b00, b01, b10, b11;
+            at_ldsm_x4_t(b00, b01, b10, b11, &tile[(lane & 7) + ((lane >> 3) & 1) * 8][np * 16 + (lane >> 4) * 8]);
+            mm_mma(o[2 * np], pa0, 0u, pa2, 0u, b00, b01);
+            mm_mma(o[2 * np + 1], pa0, 0u, pa2, 0u, b10, b11);
+        }
+        __syncwarp();
+    }
+    l_run += __shfl_xor_sync(0xffffffffu, l_run, 1);
+    l_run += __shfl_xor_sync(0xffffffffu, l_run, 2);
+    if (t4 == 0) { s_m[warp][g4] = m_run; s_l[warp][g4] = l_run; }
+    __syncthreads();
+    // merge the 4 warps: O of warp w at (float*)kv_s + w*2048 + head*256 + dim
+    float* os = (float*)&kv_s[0][0][0];
+    #pragma unroll
+    for (uint i = 0; i < 32; i++) *(float2*)&os[warp * 2048 + g4 * 256 + i * 8 + 2 * t4] = make_float2(o[i][0], o[i][1]);
+    __syncthreads();
+    for (uint e = tid; e < 2048; e += blockDim.x) {
+        const uint h = e >> 8, d = e & 255;
+        float m = AT_NEG_INF;
+        #pragma unroll
+        for (uint w = 0; w < 4; w++) m = fmaxf(m, s_m[w][h]);
+        float a = 0.0f, l = 0.0f;
+        #pragma unroll
+        for (uint w = 0; w < 4; w++) {
+            const float wt = s_m[w][h] == AT_NEG_INF ? 0.0f : __expf(s_m[w][h] - m);
+            a += wt * os[w * 2048 + e];
+            l += wt * s_l[w][h];
+        }
+        float* out = partial + ((ulong)(kvh * 8 + h) * gridDim.y + split) * 258;
+        out[2 + d] = a;
+        if (d == 0) { out[0] = m; out[1] = l; }
+    }
+}
+
+// Prompt rows of one sequence, as attn_gqa8_rows_partial: grid (n_head_kv, n_split, rows), block 128.
+extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_rows_partial(const float* q, ulong qs,
+        const ushort* k_cache, const ushort* v_cache, float* partial, uint n_heads, uint n_head_kv, uint max_seq,
+        const uint* sel, ulong sel_stride, uint sel_on, uint kp, uint n_top, uint pos0, float scale, const uint* pt,
+        uint page_shift) {
+    const uint r = blockIdx.z, pos = pos0 + r;
+    const bool use_sel = sel_on && kp > 0 && (pos + 1) / kp > n_top;
+    const uint n_pos = use_sel ? n_top * kp + (pos + 1) % kp : pos + 1;
+    const uint per_split = max(1u, (n_pos + gridDim.y - 1) / gridDim.y);
+    attn_gqa8_tc_body(q + r * qs, k_cache, v_cache, partial + (ulong)r * n_heads * gridDim.y * 258, n_head_kv,
+                      max_seq, use_sel ? sel + r * sel_stride : sel, use_sel ? 1u : 0u, 0, n_pos, per_split, scale,
+                      pt, page_shift);
+}
+
 // Generic types (cuda_quant.cuh), cols % 128 == 0: dense mmq_<t>_tc and grouped mmgq_<t>_tc,
 // same launch shapes and arguments as mm_q6_k_tc / mmg_q6_k_tc.
 #define QT_MMA_KERNELS(name, QT) \
