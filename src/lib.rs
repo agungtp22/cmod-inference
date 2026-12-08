@@ -92,9 +92,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/cmod/v1/models/scan", post(control::scan_model))
         .route("/cmod/v1/models/pull", post(control::start_model_pull))
         .route("/cmod/v1/models/pull/{id}", get(control::model_pull_status))
+        // Agent clients (Zed, Claude Code) resend the whole thread with every image as base64:
+        // the 2 MB axum default rejected such requests (413) long before the context was full.
+        .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes()))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Largest accepted request body (`CMOD_MAX_BODY_MB`, default 64 MB).
+fn max_body_bytes() -> usize {
+    let mb = std::env::var("CMOD_MAX_BODY_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+    mb.max(1) * 1024 * 1024
 }
 
 #[cfg(not(feature = "studio"))]

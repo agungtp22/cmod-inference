@@ -441,6 +441,7 @@ pub async fn messages(
     {
         Ok(n) => n,
         Err(msg) => {
+            tracing::warn!(%msg, "request ditolak: context penuh");
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
         }
     };

@@ -474,6 +474,7 @@ pub async fn chat_completions(
     }
 
     if let Err(msg) = check_context_window(&mut canonical, state.config.backend.max_model_len) {
+        tracing::warn!(%msg, "request ditolak: context penuh");
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
