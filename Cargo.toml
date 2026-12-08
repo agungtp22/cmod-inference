@@ -25,7 +25,8 @@ studio = ["dep:cmod-studio"]
 native = ["dep:llama-cpp-2"]
 grammar = ["native", "llama-cpp-2/llguidance", "dep:llguidance", "dep:toktrie"]
 # Vision input (mmproj) for llama.cpp models and the Qwen4 NVMe-MoE CUDA engine (raw mtmd FFI).
-multimodal = ["native", "llama-cpp-2/mtmd", "dep:llama-cpp-sys-2"]
+# `image` decodes what llama.cpp's stb_image can't (WebP, TIFF) before encoding.
+multimodal = ["native", "llama-cpp-2/mtmd", "dep:llama-cpp-sys-2", "dep:image"]
 metal = ["native", "grammar", "llama-cpp-2/metal"]
 cuda = ["native", "grammar", "llama-cpp-2/cuda"]
 # CUDA backend for NVMe-MoE only (cudarc + NVRTC, no llama.cpp build required).
@@ -37,6 +38,7 @@ vulkan = ["native", "grammar", "llama-cpp-2/vulkan"]
 
 [dependencies]
 anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["webp", "tiff", "png", "jpeg", "bmp", "gif"], optional = true }
 async-stream = "0.3"
 axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"

@@ -2,9 +2,15 @@
 //! can read them. The UI sends the file bytes and inlines the returned text into the prompt like
 //! any other attached text file.
 //!
-//! Supported: PDF (text layer only, no OCR), Word (`.docx`), PowerPoint (`.pptx`), Excel
+//! Supported: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel
 //! (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument (`.odt`, `.odp`, `.ods`). Legacy binary
 //! Word / PowerPoint (`.doc`, `.ppt`) are refused with a hint to save them in the newer format.
+//!
+//! PDF pages without a text layer (scans) are returned as JPEG images for the vision model
+//! instead: the page's scanned image is taken from the file as is (JPEG) or rebuilt from raw pixels
+//! (Flate), scaled to at most [`PAGE_MAX_SIDE`] pixels. Pages stored as JPEG 2000, JBIG2 or CCITT
+//! can't be read this way and are reported in `skipped_pages`. There is no OCR here: the model
+//! reads the page images itself.
 //!
 //! Parsing runs on the blocking pool, a few documents at a time, with a deadline. Decompressed
 //! XML is capped so a zip bomb can't exhaust memory.
@@ -32,6 +38,12 @@ const MAX_PART_BYTES: u64 = 64 << 20;
 const DEFAULT_MAX_CHARS: usize = 400_000;
 const MAX_CHARS: usize = 2_000_000;
 const TIMEOUT: Duration = Duration::from_secs(90);
+/// A PDF page with less text than this is treated as scanned (its image is used instead).
+const MIN_PAGE_TEXT: usize = 20;
+/// Longest side of a page image sent to the vision model; it encodes ~4096 tokens at most anyway.
+pub const PAGE_MAX_SIDE: u32 = 2400;
+const DEFAULT_MAX_IMAGES: usize = 20;
+const MAX_IMAGES: usize = 60;
 /// Documents parsed at the same time; more wait for a slot.
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -86,16 +98,35 @@ impl Kind {
     }
 }
 
-/// Text of a document, plus how many pages / slides / sheets it had.
+/// Text of a document, plus how many pages / slides / sheets it had, and for PDFs the images of
+/// scanned pages.
 #[derive(Debug, Default)]
 pub struct Extracted {
     pub text: String,
     pub units: usize,
+    pub images: Vec<PageImage>,
+    /// Scanned pages whose image could not be read.
+    pub skipped: Vec<u32>,
+    /// Scanned pages left out because of the image limit.
+    pub over_limit: Vec<u32>,
+}
+
+/// A scanned PDF page as a JPEG.
+#[derive(Debug)]
+pub struct PageImage {
+    pub page: u32,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg: Vec<u8>,
 }
 
 pub fn extract_doc(kind: Kind, data: &[u8]) -> Result<Extracted, String> {
+    extract_doc_with(kind, data, DEFAULT_MAX_IMAGES)
+}
+
+pub fn extract_doc_with(kind: Kind, data: &[u8], max_images: usize) -> Result<Extracted, String> {
     let mut out = match kind {
-        Kind::Pdf => pdf(data)?,
+        Kind::Pdf => pdf(data, max_images)?,
         Kind::Docx => docx(data)?,
         Kind::Pptx => pptx(data)?,
         Kind::Sheet => sheet(data)?,
@@ -110,6 +141,8 @@ pub fn extract_doc(kind: Kind, data: &[u8]) -> Result<Extracted, String> {
 pub struct ExtractQuery {
     name: String,
     max_chars: Option<usize>,
+    /// Most scanned-page images to return (PDF); 0 = text only.
+    max_images: Option<usize>,
 }
 
 pub async fn extract(
@@ -132,9 +165,10 @@ pub async fn extract(
     let unreadable = |m: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request_error", m);
     let kind = Kind::detect(&q.name, &body).map_err(unreadable)?;
     let max_chars = q.max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(1_000, MAX_CHARS);
+    let max_images = q.max_images.unwrap_or(DEFAULT_MAX_IMAGES).min(MAX_IMAGES);
 
     let _slot = SLOTS.acquire().await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
-    let job = tokio::task::spawn_blocking(move || extract_doc(kind, &body));
+    let job = tokio::task::spawn_blocking(move || extract_doc_with(kind, &body, max_images));
     let out = match tokio::time::timeout(TIMEOUT, job).await {
         Err(_) => return Err(unreadable(format!("reading this {} took too long", kind.label()))),
         // A parser panic (malformed file) ends up here, not in the server.
@@ -142,9 +176,16 @@ pub async fn extract(
         Ok(Ok(Err(e))) => return Err(unreadable(format!("could not read this {}: {e}", kind.label()))),
         Ok(Ok(Ok(out))) => out,
     };
-    if out.text.trim().is_empty() {
+    let only_index = out.images.is_empty() && out.text.lines().all(|l| l.trim().is_empty() || l.starts_with("(Scanned pages"));
+    if only_index {
         return Err(unreadable(match kind {
-            Kind::Pdf => "this PDF has no text layer (probably scanned images); OCR is not supported, attach the pages as images instead".into(),
+            Kind::Pdf if !out.over_limit.is_empty() && max_images == 0 => {
+                "this PDF is scanned (no text layer): reading it needs a vision model (start cmod serve with --mmproj)".into()
+            }
+            Kind::Pdf if !out.skipped.is_empty() => {
+                "this PDF is scanned, but its page images use a format that can't be read here (JPEG 2000, JBIG2 or CCITT); export the pages as JPEG/PNG images and attach those".into()
+            }
+            Kind::Pdf => "this PDF has no text and no page images".into(),
             _ => format!("this {} has no text", kind.label()),
         }));
     }
@@ -156,6 +197,19 @@ pub async fn extract(
     } else {
         out.text
     };
+    use base64::Engine as _;
+    let images: Vec<Value> = out
+        .images
+        .iter()
+        .map(|im| {
+            json!({
+                "page": im.page,
+                "width": im.width,
+                "height": im.height,
+                "data_url": format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&im.jpeg)),
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "name": q.name,
         "kind": kind.label(),
@@ -163,23 +217,172 @@ pub async fn extract(
         "chars": total,
         "truncated": truncated,
         "text": text,
+        "images": images,
+        "skipped_pages": out.skipped,
+        "over_limit_pages": out.over_limit,
     })))
 }
 
 // ───────────────────────────── PDF ─────────────────────────────
 
-fn pdf(data: &[u8]) -> Result<Extracted, String> {
-    let pages = pdf_extract::extract_text_from_mem_by_pages(data).map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    for (i, page) in pages.iter().enumerate() {
-        if page.trim().is_empty() {
+fn pdf(data: &[u8], max_images: usize) -> Result<Extracted, String> {
+    let doc = lopdf::Document::load_mem(data).map_err(|e| e.to_string())?;
+    let page_ids = doc.get_pages();
+    // pdf-extract has its own error cases (fonts, encodings); a scan has no text to lose anyway.
+    let texts = match pdf_extract::extract_text_from_mem_by_pages(data) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::debug!("pdf text extraction failed, trying page images: {e}");
+            Vec::new()
+        }
+    };
+    let mut out = Extracted { units: page_ids.len(), ..Default::default() };
+    for (&num, &page_id) in &page_ids {
+        let page_text = texts.get(num as usize - 1).map(String::as_str).unwrap_or("");
+        let push_text = |out: &mut Extracted| {
+            if !page_text.trim().is_empty() {
+                out.text.push_str(&format!("\n\n--- Page {num} ---\n"));
+                out.text.push_str(page_text);
+            }
+        };
+        // Pages with real text, and pages without any image (short or blank pages), stay text.
+        if page_text.trim().chars().count() >= MIN_PAGE_TEXT || !has_image(&doc, page_id) {
+            push_text(&mut out);
             continue;
         }
-        text.push_str(&format!("\n\n--- Page {} ---\n", i + 1));
-        text.push_str(page);
+        if out.images.len() >= max_images {
+            push_text(&mut out);
+            out.over_limit.push(num);
+            continue;
+        }
+        match page_image(&doc, page_id) {
+            Some((width, height, jpeg)) => {
+                out.text.push_str(&format!("\n\n--- Page {num}: scanned, attached as image (page {num}) ---\n"));
+                out.images.push(PageImage { page: num, width, height, jpeg });
+            }
+            None => {
+                push_text(&mut out);
+                out.skipped.push(num);
+            }
+        }
     }
-    // Pages without text are skipped; a scanned PDF gives an empty result and a clear error upstream.
-    Ok(Extracted { text, units: pages.len() })
+    let mut missing: Vec<u32> = out.skipped.iter().chain(&out.over_limit).copied().collect();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        let list: Vec<String> = missing.iter().map(u32::to_string).collect();
+        out.text.push_str(&format!("\n\n(Scanned pages not included: {})\n", list.join(", ")));
+    }
+    Ok(out)
+}
+
+fn has_image(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> bool {
+    doc.get_page_images(page_id).is_ok_and(|v| !v.is_empty())
+}
+
+/// The largest image on a page as a JPEG no longer than [`PAGE_MAX_SIDE`], turned upright per
+/// the page's `/Rotate`.
+fn page_image(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Option<(u32, u32, Vec<u8>)> {
+    let images = doc.get_page_images(page_id).ok()?;
+    let im = images.iter().max_by_key(|i| i.width * i.height)?;
+    let (w, h) = (u32::try_from(im.width).ok()?, u32::try_from(im.height).ok()?);
+    if w < 16 || h < 16 || w as u64 * h as u64 > 100_000_000 {
+        return None;
+    }
+    let filters = im.filters.clone().unwrap_or_default();
+    let img: image::DynamicImage = match filters.last().map(String::as_str) {
+        Some("DCTDecode") if filters.len() == 1 => image::load_from_memory_with_format(im.content, image::ImageFormat::Jpeg).ok()?,
+        None | Some("FlateDecode") | Some("LZWDecode") => {
+            let raw = doc.get_object(im.id).ok()?.as_stream().ok()?.decompressed_content().ok()?;
+            raw_pixels(&raw, w, h, im.color_space.as_deref(), im.bits_per_component.unwrap_or(8), im.origin_dict)?
+        }
+        _ => return None, // JPXDecode, JBIG2Decode, CCITTFaxDecode, ...
+    };
+    let img = match rotation(doc, page_id) {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
+    let img = if img.width().max(img.height()) > PAGE_MAX_SIDE {
+        img.resize(PAGE_MAX_SIDE, PAGE_MAX_SIDE, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgb = img.to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&rgb).ok()?;
+    Some((rgb.width(), rgb.height(), jpeg))
+}
+
+/// Uncompressed image samples: 8-bit gray / RGB / CMYK, and 1-bit gray (fax-like scans stored
+/// as Flate).
+fn raw_pixels(raw: &[u8], w: u32, h: u32, cs: Option<&str>, bpc: i64, dict: &lopdf::Dictionary) -> Option<image::DynamicImage> {
+    let comps = match cs {
+        Some("DeviceGray") | Some("CalGray") => 1,
+        Some("DeviceRGB") | Some("CalRGB") => 3,
+        Some("DeviceCMYK") => 4,
+        // The ICC profile's component count is in another object; infer it from the data size.
+        Some("ICCBased") => {
+            let px = w as usize * h as usize;
+            match raw.len() {
+                l if l >= px * 3 => 3,
+                l if l >= px => 1,
+                _ => return None,
+            }
+        }
+        // 1-bit image masks have no colour space.
+        None if bpc == 1 => 1,
+        _ => return None,
+    };
+    let (wu, hu) = (w as usize, h as usize);
+    match (bpc, comps) {
+        (8, 1) => image::GrayImage::from_raw(w, h, raw.get(..wu * hu)?.to_vec()).map(image::DynamicImage::ImageLuma8),
+        (8, 3) => image::RgbImage::from_raw(w, h, raw.get(..wu * hu * 3)?.to_vec()).map(image::DynamicImage::ImageRgb8),
+        (8, 4) => {
+            let px = raw.get(..wu * hu * 4)?;
+            let rgb: Vec<u8> = px
+                .chunks_exact(4)
+                .flat_map(|p| {
+                    let k = 255 - p[3] as u16;
+                    [p[0], p[1], p[2]].map(|c| ((255 - c as u16) * k / 255) as u8)
+                })
+                .collect();
+            image::RgbImage::from_raw(w, h, rgb).map(image::DynamicImage::ImageRgb8)
+        }
+        (1, 1) => {
+            // 0 = black, 1 = white (also for image masks: 0 paints); /Decode [1 0] swaps them.
+            let inverted = dict
+                .get(b"Decode")
+                .ok()
+                .and_then(|d| d.as_array().ok())
+                .and_then(|a| a.first().and_then(|v| v.as_float().ok()))
+                .is_some_and(|v| v > 0.5);
+            let stride = wu.div_ceil(8);
+            let rows = raw.get(..stride * hu)?;
+            let mut px = Vec::with_capacity(wu * hu);
+            for row in rows.chunks_exact(stride) {
+                for x in 0..wu {
+                    let bit = (row[x / 8] >> (7 - x % 8)) & 1 == 1;
+                    px.push(if bit != inverted { 255 } else { 0 });
+                }
+            }
+            image::GrayImage::from_raw(w, h, px).map(image::DynamicImage::ImageLuma8)
+        }
+        _ => None,
+    }
+}
+
+/// The page's `/Rotate` (inherited from parent `Pages` nodes), normalized to 0/90/180/270.
+fn rotation(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> i64 {
+    let mut node = doc.get_dictionary(page_id).ok();
+    for _ in 0..32 {
+        let Some(d) = node else { break };
+        if let Ok(r) = d.get(b"Rotate").and_then(|r| r.as_i64()) {
+            return r.rem_euclid(360);
+        }
+        node = d.get(b"Parent").and_then(|p| p.as_reference()).and_then(|id| doc.get_dictionary(id)).ok();
+    }
+    0
 }
 
 // ───────────────────────── Office Open XML ─────────────────────────
@@ -306,7 +509,7 @@ fn docx(data: &[u8]) -> Result<Extracted, String> {
             }
         }
     })?;
-    Ok(Extracted { text: out, units: 1 })
+    Ok(Extracted { text: out, units: 1, ..Default::default() })
 }
 
 /// Slides in order (`slide2` before `slide10`), each under a `## Slide N` heading.
@@ -341,7 +544,7 @@ fn pptx(data: &[u8]) -> Result<Extracted, String> {
             }
         })?;
     }
-    Ok(Extracted { text: out, units: slides.len() })
+    Ok(Extracted { text: out, units: slides.len(), ..Default::default() })
 }
 
 // ─────────────────────────── OpenDocument ───────────────────────────
@@ -391,7 +594,7 @@ fn odf(data: &[u8], slides: bool) -> Result<Extracted, String> {
             }
         }
     })?;
-    Ok(Extracted { text: out, units: if slides { pages } else { 1 } })
+    Ok(Extracted { text: out, units: if slides { pages } else { 1 }, ..Default::default() })
 }
 
 // ─────────────────────────── Spreadsheets ───────────────────────────
@@ -414,7 +617,7 @@ fn sheet(data: &[u8]) -> Result<Extracted, String> {
             out.push('\n');
         }
     }
-    Ok(Extracted { text: out, units: names.len() })
+    Ok(Extracted { text: out, units: names.len(), ..Default::default() })
 }
 
 fn cell(c: &calamine::Data) -> String {
@@ -557,6 +760,102 @@ mod tests {
         assert_eq!(out.units, 2);
         assert!(out.text.contains("--- Page 1 ---") && out.text.contains("Halo dunia"), "{}", out.text);
         assert!(out.text.contains("--- Page 2 ---") && out.text.contains("Halaman dua"), "{}", out.text);
+    }
+
+    /// A three-page PDF: a text page, a scan stored as JPEG on a page rotated 90°, and a 1-bit
+    /// fax-like scan stored as Flate.
+    #[test]
+    fn scanned_pdf_pages_become_images() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+        let draw_image = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![595.into(), 0.into(), 0.into(), 842.into(), 0.into(), 0.into()]),
+                Operation::new("Do", vec!["Im1".into()]),
+                Operation::new("Q", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let mut kids: Vec<Object> = vec![];
+
+        // page 1: text
+        let text = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 18.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Surat pengantar klaim rawat jalan")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let c = doc.add_object(Stream::new(dictionary! {}, text.encode().unwrap()));
+        let res = doc.add_object(dictionary! { "Font" => dictionary! { "F1" => font_id } });
+        kids.push(doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "Contents" => c, "Resources" => res }).into());
+
+        // page 2: JPEG scan, 300x200, page rotated 90°
+        let mut jpeg = Vec::new();
+        let rgb = image::RgbImage::from_fn(300, 200, |x, _| image::Rgb([(x % 256) as u8, 120, 200]));
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb).unwrap();
+        let im = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 300, "Height" => 200,
+                          "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode" },
+            jpeg,
+        ));
+        let c = doc.add_object(Stream::new(dictionary! {}, draw_image.clone()));
+        let res = doc.add_object(dictionary! { "XObject" => dictionary! { "Im1" => im } });
+        kids.push(doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "Contents" => c, "Resources" => res, "Rotate" => 90 }).into());
+
+        // page 3: 1-bit scan, 64x32, left half black
+        let mut bits = Vec::new();
+        for _ in 0..32 {
+            bits.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        let mut s = Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 64, "Height" => 32,
+                          "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1 },
+            bits,
+        );
+        s.compress().unwrap();
+        let im = doc.add_object(s);
+        let c = doc.add_object(Stream::new(dictionary! {}, draw_image));
+        let res = doc.add_object(dictionary! { "XObject" => dictionary! { "Im1" => im } });
+        kids.push(doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "Contents" => c, "Resources" => res }).into());
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => kids, "Count" => 3,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let out = extract_doc(Kind::Pdf, &bytes).unwrap();
+        assert_eq!(out.units, 3);
+        assert!(out.text.contains("--- Page 1 ---") && out.text.contains("klaim rawat jalan"), "{}", out.text);
+        assert!(out.text.contains("Page 2: scanned") && out.text.contains("Page 3: scanned"), "{}", out.text);
+        assert_eq!(out.images.iter().map(|i| i.page).collect::<Vec<_>>(), vec![2, 3]);
+        // rotated: 300x200 becomes 200x300
+        assert_eq!((out.images[0].width, out.images[0].height), (200, 300));
+        let p3 = image::load_from_memory(&out.images[1].jpeg).unwrap().to_luma8();
+        assert_eq!(p3.dimensions(), (64, 32));
+        assert!(p3.get_pixel(5, 5).0[0] < 60 && p3.get_pixel(60, 5).0[0] > 200, "left black, right white");
+        assert!(out.skipped.is_empty());
+
+        // image limit: the second scan is skipped and reported
+        let out = extract_doc_with(Kind::Pdf, &bytes, 1).unwrap();
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.over_limit, vec![3]);
+        assert!(out.skipped.is_empty());
+        assert!(out.text.contains("(Scanned pages not included: 3)"), "{}", out.text);
     }
 
     /// Manual check on a real file:

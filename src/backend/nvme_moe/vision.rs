@@ -95,6 +95,19 @@ impl Drop for VisionEncoder {
 
 const EMBD_CACHE: usize = 16;
 
+/// Largest image (pixels) decoded here; bigger ones are refused rather than risk running out of memory.
+const MAX_DECODE_PIXELS: u64 = 64 << 20;
+
+/// Decodes an image stb_image can't read (WebP, TIFF, ...) to 8-bit RGB.
+fn decode_rgb(data: &[u8]) -> Result<image::RgbImage> {
+    let reader = || image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format();
+    let (w, h) = reader()?.into_dimensions()?;
+    if w as u64 * h as u64 > MAX_DECODE_PIXELS {
+        bail!("gambar terlalu besar ({w}x{h})");
+    }
+    Ok(reader()?.decode()?.to_rgb8())
+}
+
 fn fnv1a(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in data {
@@ -199,10 +212,20 @@ impl VisionEncoder {
             let mut bitmaps = Bitmaps(Vec::with_capacity(images.len()));
             for (i, img) in images.iter().enumerate() {
                 let w = sys::mtmd_helper_bitmap_init_from_buf(ctx, img.as_ptr(), img.len(), false, sys::mtmd_helper_init_opt_default());
-                if w.bitmap.is_null() {
-                    bail!("gambar {} tidak bisa dibaca (format tidak didukung atau rusak)", i + 1);
-                }
-                bitmaps.0.push(w.bitmap);
+                let bitmap = if !w.bitmap.is_null() {
+                    w.bitmap
+                } else {
+                    // stb_image reads JPEG, PNG, GIF, BMP; decode the rest (WebP, TIFF) here.
+                    let rgb = decode_rgb(img).with_context(|| {
+                        format!("gambar {} tidak bisa dibaca (format didukung: JPEG, PNG, WebP, GIF, BMP, TIFF)", i + 1)
+                    })?;
+                    let b = sys::mtmd_bitmap_init(rgb.width(), rgb.height(), rgb.as_raw().as_ptr());
+                    if b.is_null() {
+                        bail!("gambar {} tidak bisa dibaca", i + 1);
+                    }
+                    b
+                };
+                bitmaps.0.push(bitmap);
             }
             let text = CString::new(prompt.as_bytes()).context("prompt mengandung byte NUL")?;
             let input = sys::mtmd_input_text { text: text.as_ptr(), text_len: prompt.len(), add_special: false, parse_special: true };
@@ -273,6 +296,34 @@ impl VisionEncoder {
             out.next_pos = pos;
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_rgb;
+
+    fn sample() -> image::RgbImage {
+        image::RgbImage::from_fn(5, 3, |x, y| image::Rgb([(x * 50) as u8, (y * 80) as u8, 200]))
+    }
+
+    fn encoded(fmt: image::ImageFormat) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        sample().write_to(&mut buf, fmt).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn decodes_webp_and_tiff() {
+        for fmt in [image::ImageFormat::WebP, image::ImageFormat::Tiff] {
+            let rgb = decode_rgb(&encoded(fmt)).unwrap();
+            assert_eq!(rgb, sample(), "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_garbage() {
+        assert!(decode_rgb(b"not an image at all").is_err());
     }
 }
 }

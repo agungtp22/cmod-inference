@@ -3114,6 +3114,7 @@ function docSummary(d) {
   const unit = DOC_UNIT[d.kind];
   const parts = [d.kind];
   if (unit && d.units) parts.push(d.units + ' ' + unit + (d.units === 1 ? '' : 's'));
+  if (d.scanned) parts.push(d.scanned + ' scanned (as images)');
   if (d.truncated) parts.push('first ' + fmtInt(d.shown || 0) + ' of ' + fmtInt(d.chars) + ' characters');
   return parts.join(', ');
 }
@@ -3124,7 +3125,9 @@ async function addDocument(file) {
   renderAttachBar();
   try {
     const maxChars = Math.round((state.maxModelLen || 32768) * 3);
-    const r = await fetch('/studio/v1/extract?name=' + encodeURIComponent(file.name) + '&max_chars=' + maxChars, {
+    // Scanned PDF pages come back as images (~4k tokens each at most): keep them to half the window.
+    const maxImages = state.isMultimodal ? Math.max(1, Math.min(60, Math.floor((state.maxModelLen || 32768) / 2 / 4096))) : 0;
+    const r = await fetch('/studio/v1/extract?name=' + encodeURIComponent(file.name) + '&max_chars=' + maxChars + '&max_images=' + maxImages, {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
       body: file,
@@ -3136,6 +3139,22 @@ async function addDocument(file) {
     item.doc = { kind: j.kind, units: j.units, chars: j.chars, shown: j.text.length, truncated: j.truncated };
     item.loading = false;
     if (j.truncated) toast(file.name + ': only the first ' + fmtInt(j.text.length) + ' of ' + fmtInt(j.chars) + ' characters fit in the context window');
+    // Scanned pages: attach each page image right after the document, in page order.
+    const pages = j.images || [];
+    if (pages.length) {
+      const at = state.pending.indexOf(item) + 1;
+      state.pending.splice(at, 0, ...pages.map((p) => ({
+        kind: 'image', name: file.name + ' – page ' + p.page, size: Math.round(p.data_url.length * 0.75), dataUrl: p.data_url,
+      })));
+      item.doc.scanned = pages.length;
+    }
+    const skipped = j.skipped_pages || [], over = j.over_limit_pages || [];
+    if (over.length && !state.isMultimodal) {
+      toast(file.name + ': scanned pages need a vision model (start cmod serve with --mmproj); only the text pages are attached', 'error');
+    } else if (over.length) {
+      toast(file.name + ': only the first ' + pages.length + ' scanned pages fit in the context window (left out: page ' + over.join(', ') + ')', 'error');
+    }
+    if (skipped.length) toast(file.name + ': page ' + skipped.join(', ') + ' could not be read (image format not supported)', 'error');
   } catch (e) {
     const i = state.pending.indexOf(item);
     if (i >= 0) state.pending.splice(i, 1);
