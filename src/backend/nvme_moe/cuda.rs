@@ -165,7 +165,7 @@ fn force_generic(t: GgmlType) -> Option<&'static GenQuant> {
     }
 }
 const MMA_KERNELS: &[&str] = &["mm_q6_k_tc", "mmg_q6_k_tc", "moe_group_pairs", "mm_bf16_tc", "mm_hc_up_mix_bf16",
-    "mm_bf16_tc_splitk", "mm_splitk_sum"];
+    "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "mmq8_q6_k", "mmgq8_q6_k"];
 /// BF16 matrices with fewer rows (e.g. the MoE router) keep the exact f32 matvec.
 /// (Prefill batches only, >= MMA_MIN_TOK tokens.) `CMOD_MMA_MIN_BF16_ROWS` overrides it; the
 /// Qwen4 router is F32 and stays exact anyway. Default 1: the small BF16 matrices (hc_*_down /
@@ -179,6 +179,11 @@ fn f32_gemm_on() -> bool {
 fn splitk_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("CMOD_SPLITK").map_or(true, |v| v != "0"))
+}
+/// Q6_K prefill GEMMs in int8 (`mmq8_q6_k` / `mmgq8_q6_k`; `CMOD_MMQ8=0`: f16 `mm_q6_k_tc`).
+fn mmq8_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMOD_MMQ8").map_or(true, |v| v != "0"))
 }
 fn mma_f16_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -679,6 +684,9 @@ pub struct CudaMoeDevice {
     max_ff: usize,
     /// Scratch for split-sequence attention partials (stream-ordered reuse is safe).
     attn_partial: Mutex<Option<CudaSlice<f32>>>,
+    /// Activations quantized for the int8 GEMMs (`quant_q8_rows`): int8 values (as u32 words)
+    /// and one f32 scale per 32.
+    q8_scratch: Mutex<Option<(CudaSlice<u32>, CudaSlice<f32>)>>,
     /// Scratch for split-K GEMM partials (`launch_matvec_rows`, small BF16 matrices).
     splitk_part: Mutex<Option<CudaSlice<f32>>>,
     /// Scratch for the indexer scores of a batch of prompt rows (`idx_select_rows`).
@@ -828,6 +836,7 @@ impl CudaMoeDevice {
             attn_partial: Mutex::new(None),
             idx_rows_scores: Mutex::new(None),
             splitk_part: Mutex::new(None),
+            q8_scratch: Mutex::new(None),
             graphs: Mutex::new(HashMap::new()),
         })
     }
@@ -1078,6 +1087,26 @@ impl CudaMoeDevice {
             _ if cols % 128 == 0 => gen_quant(t).and_then(|g| g.mma).map(|m| m.1),
             _ => None,
         };
+        // Not below MMA_MIN_TOK rows: decode-sized steps are captured as CUDA graphs, and the q8
+        // scratch may be (re)allocated here.
+        if mmg == Some("mmg_q6_k_tc") && grouped && mmq8_on() && off % 2 == 0 && x_group > 0
+            && n_rows as usize >= MMA_MIN_TOK
+        {
+            // one x row per x_group pairs
+            let nx = (n_rows * r.k).div_ceil(x_group);
+            let (qa, da) = self.quant_q8_rows(x.addr(), x_stride, nx, cols)?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows.div_ceil(64), r.max_tiles, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (offu, ya) = (off as u64, y.addr());
+            launch_k!(self, "mmgq8_q6_k", cfg, |b| {
+                b.arg(&r.table).arg(&table_base).arg(&r.tiles).arg(&r.perm).arg(&qa).arg(&da).arg(&x_group)
+                    .arg(&ya).arg(&y_stride).arg(&rows).arg(&cols).arg(&offu);
+            });
+            return Ok(());
+        }
         if let Some(kname) = mmg.filter(|_| grouped && x.addr() % 16 == 0 && x_stride % 4 == 0) {
             let f = self.func(kname)?;
             let cfg = LaunchConfig {
@@ -1503,6 +1532,26 @@ impl CudaMoeDevice {
             .map_err(|e| anyhow!("launch {name} gagal: {e:?}"))
     }
 
+    /// Quantizes `nrows` rows of x (row r at `xa + r*x_stride` floats, `cols % 32 == 0`) for the
+    /// int8 GEMMs: device addresses of xq (`nrows × cols` int8) and xd (`nrows × cols/32` f32
+    /// scales). The scratch is shared: valid until the next call (all on this stream).
+    fn quant_q8_rows(&self, xa: u64, x_stride: u64, nrows: u32, cols: u32) -> Result<(u64, u64)> {
+        let nq = (nrows as usize * cols as usize).div_ceil(4);
+        let nd = nrows as usize * (cols as usize / 32);
+        let mut g = self.q8_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_none_or(|(q, d)| q.len() < nq || d.len() < nd) {
+            *g = Some((self.alloc_u32(nq.max(1 << 20))?, self.alloc_f32(nd.max(1 << 17))?));
+        }
+        let (q, d) = g.as_ref().expect("allocated above");
+        let (qa, da) = (q.addr(), d.addr());
+        let warps = nrows as u64 * (cols / 32) as u64;
+        let blocks = u32::try_from(warps.div_ceil(8)).map_err(|_| anyhow!("quant_q8: terlalu besar"))?;
+        launch_k!(self, "quant_q8_32", cfg1(blocks, 256), |b| {
+            b.arg(&xa).arg(&x_stride).arg(&qa).arg(&da).arg(&nrows).arg(&cols);
+        });
+        Ok((qa, da))
+    }
+
     /// `y_t = W x_t` for `n` tokens: x_t at `x + t*x_stride`, y_t at `y + t*y_stride` (floats).
     /// Q6_K and dense (F32/F16/BF16) matrices are read once per group of up to `MAX_MV_BATCH`
     /// tokens; other types fall back to one launch per token.
@@ -1556,6 +1605,20 @@ impl CudaMoeDevice {
             let (ys, total) = (y_stride as u64, rows * nt);
             launch_k!(self, "mm_splitk_sum", cfg1(total.div_ceil(256), 256), |b| {
                 b.arg(part).arg(&ya).arg(&ys).arg(&rows).arg(&nt).arg(&nsplit);
+            });
+            return Ok(());
+        }
+        if mma == Some("mm_q6_k_tc") && mmq8_on() && self.has_mma && n >= MMA_MIN_TOK && off % 2 == 0 {
+            let nt = n as u32;
+            let (qa, da) = self.quant_q8_rows(xa, x_stride as u64, nt, cols)?;
+            let (ys, offu) = (y_stride as u64, off as u64);
+            let cfg = LaunchConfig {
+                grid_dim: (rows.div_ceil(64), nt.div_ceil(MMA_TILE_TOK as u32), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch_k!(self, "mmq8_q6_k", cfg, |b| {
+                b.arg(w).arg(&qa).arg(&da).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
             });
             return Ok(());
         }

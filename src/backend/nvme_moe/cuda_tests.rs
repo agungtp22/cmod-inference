@@ -790,12 +790,14 @@ fn gpu_routed_experts_match_host_dispatch() {
                 let list: Vec<_> = want.iter().map(|&(e, p)| (e, offsets, p)).collect();
                 d.moe_experts(&at(&gx, t * embd), &list, &at(&host_out, t * embd), embd as u32, true, 0.0).unwrap();
             }
-            // 16+ rows: grouped tensor-core GEMM (f16 inputs)
+            // 16+ rows: grouped tensor-core GEMM (f16 inputs; Q6_K from 32 rows: int8 inputs, whose
+            // rounding of the heavy-tailed swiglu output feeding `down` sets its tolerance)
             let name = format!("routed {ty:?} fused={fused} rows={n_rows}");
             let (g, h) = (down(&d, &gpu_out, embd * n_rows), down(&d, &host_out, embd * n_rows));
             if n_rows >= 16 {
+                let tol = if ty == T::Q6K && n_rows >= 32 { 8e-2 } else { 1e-2 };
                 for t in 0..n_rows {
-                    close_rms(&format!("{name} row {t}"), &g[t * embd..(t + 1) * embd], &h[t * embd..(t + 1) * embd], 1e-2);
+                    close_rms(&format!("{name} row {t}"), &g[t * embd..(t + 1) * embd], &h[t * embd..(t + 1) * embd], tol);
                 }
             } else {
                 close(&name, &g, &h, 1e-4);
@@ -819,7 +821,10 @@ fn close_rms(name: &str, a: &[f32], b: &[f32], tol: f32) {
     assert!(worst <= tol, "{name}: err/rms {worst:.3e} at {at} (gpu={} cpu={} rms={rms})", a[at], b[at]);
 }
 
-/// Wide Q6_K batches (tensor-core GEMM, f16 inputs) stay close to one matvec per row.
+/// Wide Q6_K batches (tensor-core GEMM: int8 activations per 32, or f16 with `CMOD_MMQ8=0`) stay
+/// close to one matvec per row. The int8 rounding of x sets the tolerance (measured: rms error
+/// 0.37% of the output rms, worst value ~3%; f16: 0.03%), see `mma_q6k_noise_stats`;
+/// `mmq8_q6k_exact_on_q8_inputs` checks the arithmetic itself.
 #[test]
 fn matvec_rows_mma_close_to_per_row() {
     use crate::backend::nvme_moe::gguf::GgmlType as T;
@@ -837,7 +842,44 @@ fn matvec_rows_mma_close_to_per_row() {
             }
             let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
             for t in 0..n {
-                close_rms(&format!("mma {rows}x{cols} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 1e-2);
+                close_rms(&format!("mma {rows}x{cols} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 5e-2);
+            }
+        }
+    }
+}
+
+/// x that int8 represents exactly (per block of 32: integers up to ±127 with one at 127, times a
+/// power of two): the int8 Q6_K GEMM then equals the f32 matvec up to f32 rounding, which checks
+/// the weight unpacking, scales and fragment layout exactly.
+#[test]
+fn mmq8_q6k_exact_on_q8_inputs() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for (rows, cols) in [(300usize, 512usize), (64, 2048), (130, 4096)] {
+        let w = d.upload_u8(&rand_weights(T::Q6K, rows, cols, 21)).unwrap();
+        for n in [32usize, 45, 100] {
+            let (xs, ys) = (cols + 4, rows + 1);
+            let r = rnd(n * xs, 7 + n as u64);
+            let mut x = vec![0.0f32; n * xs];
+            for t in 0..n {
+                for b in 0..cols / 32 {
+                    let scale = (2.0f32).powi(-(((t + b) % 9) as i32));
+                    for i in 0..32 {
+                        let q = if i == (b % 32) { 127.0 } else { (r[t * xs + b * 32 + i] * 127.0).round() };
+                        x[t * xs + b * 32 + i] = q * scale;
+                    }
+                }
+            }
+            let gx = up(&d, &x);
+            let yb = d.alloc_f32(n * ys).unwrap();
+            let yr = d.alloc_f32(n * ys).unwrap();
+            d.launch_matvec_rows(&w, 0, T::Q6K, rows as u32, cols as u32, &gx, xs, &yb, ys, n).unwrap();
+            for t in 0..n {
+                d.launch_matvec(&w, 0, T::Q6K, rows as u32, cols as u32, &at(&gx, t * xs), &at(&yr, t * ys)).unwrap();
+            }
+            let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
+            for t in 0..n {
+                close_rms(&format!("mmq8 {rows}x{cols} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 1e-4);
             }
         }
     }
@@ -2204,4 +2246,37 @@ fn gdn_prep_conv_rows_match_per_row() {
     assert_bits("beta", &down(&d, &ba, ab.len()), &down(&d, &bb, ab.len()));
     assert_bits("alpha", &down(&d, &aa, al.len()), &down(&d, &alb, al.len()));
     assert_bits("state", &down(&d, &states[rows], ch * hist), &down(&d, &sb, ch * hist));
+}
+
+/// Error statistics of the Q6_K prefill GEMM vs the f32 matvec (run with CMOD_MMQ8=0 and =1).
+#[test]
+#[ignore]
+fn mma_q6k_noise_stats() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for (rows, cols) in [(2048usize, 256usize), (300, 512), (512, 2048)] {
+        let w = d.upload_u8(&rand_weights(T::Q6K, rows, cols, 9)).unwrap();
+        let n = 45usize;
+        let (xs, ys) = (cols + 4, rows + 1);
+        let x = up(&d, &rnd(n * xs, 31 + n as u64));
+        let yb = d.alloc_f32(n * ys).unwrap();
+        let yr = d.alloc_f32(n * ys).unwrap();
+        d.launch_matvec_rows(&w, 0, T::Q6K, rows as u32, cols as u32, &x, xs, &yb, ys, n).unwrap();
+        for t in 0..n {
+            d.launch_matvec(&w, 0, T::Q6K, rows as u32, cols as u32, &at(&x, t * xs), &at(&yr, t * ys)).unwrap();
+        }
+        let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
+        let (mut se, mut sr, mut mx) = (0f64, 0f64, 0f64);
+        for t in 0..n {
+            let (b, r) = (&gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows]);
+            let rms = (r.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / rows as f64).sqrt();
+            for i in 0..rows {
+                let e = (b[i] - r[i]) as f64;
+                se += e * e;
+                sr += (r[i] as f64).powi(2);
+                mx = mx.max(e.abs() / rms);
+            }
+        }
+        eprintln!("{rows}x{cols}: rms err/rms {:.3e}, max err/rms {:.3e}", (se / sr).sqrt(), mx);
+    }
 }

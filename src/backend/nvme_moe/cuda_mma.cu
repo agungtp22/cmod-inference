@@ -342,6 +342,173 @@ extern "C" __global__ void __launch_bounds__(256) mmg_q6_k_tc(const ulong* __res
     mm_body<WT_Q6K, EPI_STORE>(w + off, x, xs, y, ys, rows, cols, tl.z, 0, idx, x_group, 1.0f, 0, 0, 0);
 }
 
+// ---- int8 MMQ for Q6_K ------------------------------------------------------------------------
+// Activations are quantized once per GEMM by quant_q8_32: xq[r][cols] int8, xd[r][cols/32] f32
+// (x ~= xd * xq per block of 32). Weights are unpacked to int8 (q - 32) with bit operations and
+// multiplied with mma.sync m16n8k16 s8; each 16-weight Q6_K scale is applied in int32, the x scale
+// per 32 and the block scale d in f32. Same tiles and launch shapes as mm_q6_k_tc / mmg_q6_k_tc.
+
+// One warp per block of 32 values of row r (stride xs floats): xd = amax / 127, xq = round(x / xd).
+extern "C" __global__ void quant_q8_32(const float* __restrict__ x, ulong xs, signed char* __restrict__ xq,
+                                       float* __restrict__ xd, uint nrows, uint cols) {
+    const ulong gw = ((ulong)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint lane = threadIdx.x & 31, nb = cols >> 5;
+    if (gw >= (ulong)nrows * nb) return;
+    const uint r = (uint)(gw / nb), b = (uint)(gw % nb);
+    const float v = x[(ulong)r * xs + b * 32 + lane];
+    float am = fabsf(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float id = am > 0.0f ? 127.0f / am : 0.0f;
+    xq[(ulong)r * cols + b * 32 + lane] = (signed char)__float2int_rn(v * id);
+    if (lane == 0) xd[(ulong)r * nb + b] = am * (1.0f / 127.0f);
+}
+
+__device__ __forceinline__ void mmq_mma(int* c, uint a0, uint a1, uint b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
+        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+}
+
+// The 32 weights (l0..l0+7) + 32g, g = 0..3, of a thread's row in one Q6_K half block as int8 words:
+// word 8g + 2p (+1) of the row (l0 = 8p), i.e. element order of the half block.
+__device__ __forceinline__ void mmq_store_w(const MmRaw& r, uint* dst, uint p) {
+    #pragma unroll
+    for (uint g = 0; g < 4; g++) {
+        const uint q0 = (g & 1) ? r.qb0 : r.qa0, q1 = (g & 1) ? r.qb1 : r.qa1;
+        const uint sh = (g >> 1) * 4, hs = 2 * g;
+        const uint v0 = __vsub4(((q0 >> sh) & 0x0F0F0F0Fu) | (((r.qh0 >> hs) & 0x03030303u) << 4), 0x20202020u);
+        const uint v1 = __vsub4(((q1 >> sh) & 0x0F0F0F0Fu) | (((r.qh1 >> hs) & 0x03030303u) << 4), 0x20202020u);
+        *(uint2*)(dst + 8 * g + 2 * p) = make_uint2(v0, v1);
+    }
+}
+
+// y[yrow(t)*ys + r] = sum_c W[r, c] * x[xrow(t), c] (x from quant_q8_32 rows), as mm_body EPI_STORE.
+__device__ __forceinline__ void mmq_q6_body(const uchar* __restrict__ w, const signed char* __restrict__ xq,
+        const float* __restrict__ xd, float* __restrict__ y, ulong ys, uint rows, uint cols, uint ntok, uint t0,
+        const uint* __restrict__ idx, uint x_group) {
+    __shared__ __align__(16) uint Wq[MM_BM][36];  // 128 int8 per row + pad: conflict-free fragments
+    __shared__ __align__(16) uint Xq[MM_BN][36];
+    __shared__ int Wsc[MM_BM][9];
+    __shared__ float Wd[MM_BM];
+    __shared__ __align__(16) float Xd[MM_BN][4];
+    const uint tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint wm = warp >> 1, wn = warp & 1, g4 = lane >> 2, t4 = lane & 3;
+    const uint lr = tid >> 2, p = tid & 3;
+    const uint grow = min(blockIdx.x * MM_BM + lr, rows - 1);
+    const uchar* wrow = w + (ulong)grow * (cols / 256) * 210;
+    const uint nb32 = cols >> 5;
+    const uint xt = tid >> 3, xc = (tid & 7) * 16;
+    const bool xv = t0 + xt < ntok;
+    const ulong xr = xv ? (idx ? (ulong)(idx[t0 + xt] / x_group) : (ulong)(t0 + xt)) : 0;
+    const signed char* xqrow = xq + xr * cols + xc;
+    const float* xdrow = xd + xr * nb32;
+    const bool xdl = xv && (tid & 7) == 0;
+
+    float c[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++) { c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.0f; }
+    MmRaw raw;
+    mm_load_raw(raw, wrow, 0, p * 8);
+    uint4 xv16 = xv ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
+    float4 xd4 = xdl ? *(const float4*)xdrow : make_float4(0.f, 0.f, 0.f, 0.f);
+
+    for (uint kb = 0; kb < cols; kb += MM_BK) {
+        mmq_store_w(raw, &Wq[lr][0], p);
+        if (p == 0 || p == 2) {  // p 0: scales 0,2,4,6 of the half block; p 2: 1,3,5,7
+            const uint o = p >> 1;
+            #pragma unroll
+            for (uint g = 0; g < 4; g++) Wsc[lr][2 * g + o] = (int)(signed char)((raw.sc >> (8 * g)) & 0xffu);
+        }
+        if (p == 0) Wd[lr] = mm_h2f(raw.d);
+        *(uint4*)&Xq[xt][xc >> 2] = xv16;
+        if ((tid & 7) == 0) *(float4*)&Xd[xt][0] = xd4;
+        __syncthreads();
+        if (kb + MM_BK < cols) {  // prefetch the next chunk while the tensor cores work
+            mm_load_raw(raw, wrow, kb + MM_BK, p * 8);
+            xv16 = xv ? *(const uint4*)(xqrow + kb + MM_BK) : make_uint4(0, 0, 0, 0);
+            xd4 = xdl ? *(const float4*)(xdrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        const uint ra = wm * 16 + g4;
+        float ct[2][4];
+        #pragma unroll
+        for (int i = 0; i < 2; i++) { ct[i][0] = ct[i][1] = ct[i][2] = ct[i][3] = 0.0f; }
+        #pragma unroll
+        for (uint kp = 0; kp < 4; kp++) {  // 32 values: one x scale
+            int is[2][4];
+            #pragma unroll
+            for (int i = 0; i < 2; i++) { is[i][0] = is[i][1] = is[i][2] = is[i][3] = 0; }
+            #pragma unroll
+            for (uint h = 0; h < 2; h++) {  // 16 values: one weight scale
+                const uint kk = 2 * kp + h, kw = kk * 4 + t4;
+                const uint a0 = Wq[ra][kw], a1 = Wq[ra + 8][kw];
+                const int s0 = Wsc[ra][kk], s1 = Wsc[ra + 8][kk];
+                #pragma unroll
+                for (uint nt = 0; nt < 2; nt++) {
+                    int d4[4];
+                    mmq_mma(d4, a0, a1, Xq[wn * 16 + nt * 8 + g4][kw]);
+                    is[nt][0] += d4[0] * s0; is[nt][1] += d4[1] * s0;
+                    is[nt][2] += d4[2] * s1; is[nt][3] += d4[3] * s1;
+                }
+            }
+            #pragma unroll
+            for (uint nt = 0; nt < 2; nt++) {
+                const uint tc = wn * 16 + nt * 8 + 2 * t4;
+                const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                ct[nt][0] += (float)is[nt][0] * x0; ct[nt][1] += (float)is[nt][1] * x1;
+                ct[nt][2] += (float)is[nt][2] * x0; ct[nt][3] += (float)is[nt][3] * x1;
+            }
+        }
+        const float d0 = Wd[ra], d1 = Wd[ra + 8];
+        #pragma unroll
+        for (uint nt = 0; nt < 2; nt++) {
+            c[nt][0] += ct[nt][0] * d0; c[nt][1] += ct[nt][1] * d0;
+            c[nt][2] += ct[nt][2] * d1; c[nt][3] += ct[nt][3] * d1;
+        }
+        __syncthreads();
+    }
+    const uint r0 = blockIdx.x * MM_BM;
+    #pragma unroll
+    for (uint nt = 0; nt < 2; nt++) {
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            const uint row = r0 + wm * 16 + g4 + (q >> 1) * 8;
+            const uint tk = t0 + wn * 16 + nt * 8 + 2 * t4 + (q & 1);
+            if (row < rows && tk < ntok) {
+                const ulong yr = idx ? (ulong)idx[tk] : (ulong)tk;
+                y[yr * ys + row] = c[nt][q];
+            }
+        }
+    }
+}
+
+// Dense: grid (ceil(rows/64), ceil(ntok/32)), block 256 (x quantized: ntok rows).
+extern "C" __global__ void __launch_bounds__(256) mmq8_q6_k(const uchar* __restrict__ w_raw,
+        const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, ulong ys, uint rows,
+        uint cols, ulong off, uint ntok) {
+    mmq_q6_body(w_raw + off, xq, xd, y, ys, rows, cols, ntok, blockIdx.y * MM_BN, 0, 1);
+}
+
+// Grouped routed experts, as mmg_q6_k_tc (x quantized: one row per pair / x_group).
+extern "C" __global__ void __launch_bounds__(256) mmgq8_q6_k(const ulong* __restrict__ table, uint table_base,
+        const uint4* __restrict__ tiles, const uint* __restrict__ perm, const signed char* __restrict__ xq,
+        const float* __restrict__ xd, uint x_group, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off) {
+    const uint4 tl = tiles[blockIdx.y];
+    if (tl.z == 0) return;
+    const uchar* w = (const uchar*)table[table_base + tl.x];
+    const uint* idx = perm + tl.y;
+    if (w == 0) {
+        const uint r0 = blockIdx.x * MM_BM;
+        for (uint i = threadIdx.x; i < MM_BM * tl.z; i += blockDim.x) {
+            const uint r = r0 + i % MM_BM, t = i / MM_BM;
+            if (r < rows) y[(ulong)idx[t] * ys + r] = 0.0f;
+        }
+        return;
+    }
+    mmq_q6_body(w + off, xq, xd, y, ys, rows, cols, tl.z, 0, idx, x_group);
+}
+
 // Generic types (cuda_quant.cuh), cols % 128 == 0: dense mmq_<t>_tc and grouped mmgq_<t>_tc,
 // same launch shapes and arguments as mm_q6_k_tc / mmg_q6_k_tc.
 #define QT_MMA_KERNELS(name, QT) \

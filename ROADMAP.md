@@ -13,7 +13,7 @@ dulu sebelum dipercaya (lihat G5).
 | | Q6_K (yang di-serve) | Q4_K_M | llama.cpp Q4_K_M (pembanding) |
 |---|---|---|---|
 | Decode, 1 user, MTP draft 1 | ~198–207 tok/s | ~200 tok/s | 125–139 tok/s |
-| Prefill, prompt 6.7K | 2.52 s (~2650 tok/s) | belum diukur dengan kernel baru | ~5240 tok/s |
+| Prefill, prompt 6.7K | 2.18 s (~3060 tok/s) | belum diukur dengan kernel baru | ~5240 tok/s |
 | Context | 128K, KV pool dibagi 4 slot | sama | 16K (yang diuji) |
 
 Pembanding llama.cpp memuat seluruh model di VRAM dengan context 16K. cmod menyimpan semua expert di
@@ -30,6 +30,10 @@ VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara
   - **Run-ahead** (`CMOD_QWEN4_RUN_AHEAD=0`): chunk prompt berikutnya masuk ke grup step kedua
     selagi chunk sebelumnya masih jalan. 5080 mengerjakan chunk k+1 selagi 3090 di chunk k, dengan
     batch 512 penuh. Langkah ini sendiri memberi 3.29 → 2.52 s.
+- **int8 MMQ untuk GEMM Q6_K prefill** (`mmq8_q6_k`, `mmgq8_q6_k`; `CMOD_MMQ8=0` kembali ke f16):
+  prefill 6.7K 2.52 → 2.18 s, 12.3K 4.84 → 4.17 s, 15.2K 6.05 → 5.24 s. Di 3090 GEMM dense 535 →
+  340 ms dan GEMM expert 559 → 387 ms. Galat x int8 per 32: rms 0.37% dari keluaran (f16: 0.03%),
+  jauh di bawah galat bobot Q6_K sendiri. Needle dan A/B jawaban greedy tetap benar.
 - **Kernel Q4_K khusus** (matvec, batch, segmented, routed expert dd/gu + shared expert, kernel
   bentuk hc_*): decode Q4_K_M 84 → 200 tok/s (`CMOD_Q4K_TUNED=0` untuk jalur generik).
 - **Decode Q6_K ~198 tok/s:** fusi gate+up+swiglu dan shared expert ke launch expert, `hc rows`,
@@ -128,7 +132,9 @@ yang punya tensor core-nya (P6.1).
 
 ### P2 — INT8 (Turing ke atas, termasuk RTX 3090)
 
-- **P2.1 int8 MMQ untuk prefill — item kecepatan paling berharga sekarang.** Aktivasi dikuantisasi
+- **P2.1 int8 MMQ untuk prefill — selesai untuk Q6_K** (lihat "Sudah selesai"). Sisa: tile lebih besar
+  untuk GEMM dense (sekarang ~35 TOPS di 3090, jauh dari puncak int8); GEMM expert sudah ~63%
+  bandwidth. Q4_K dan Q8_0 masih lewat jalur f16 generik. Catatan awal sebelum dikerjakan: Aktivasi dikuantisasi
   ke Q8_1 (per blok 32), lalu `mma.sync` s8 untuk Q6_K, Q4_K dan Q8_0 (pola MMQ llama.cpp). GEMM
   Q6_K memakan ~1.86 s waktu kernel dari prefill 6.7K (*diukur*: `mmg_q6_k_tc` 1053 ms +
   `mm_q6_k_tc` 812 ms). Yang dense (`mm_q6_k_tc`) terikat compute. Di GeForce, f16 dengan
@@ -207,10 +213,11 @@ Target gabungan: 300–400 tok/s untuk satu user.
 
 ### P8 — Prefill dan serving
 
-Baseline (*diukur*): 2.52 s untuk 6.7K token. Waktu kernel: GEMM Q6_K ~1.86 s, `attn_gqa8_rows`
-~0.49 s, `gdn_recurrent_multi4` ~0.27 s. Pembanding llama.cpp ~5240 tok/s (model penuh di VRAM).
+Baseline (*diukur*): 2.18 s untuk 6.7K token. 3090 sibuk 2.0 s dari 2.24 s, jadi semua gain harus
+datang dari 3090. Di 3090: GEMM expert int8 387 ms, attention prompt 355 ms, GEMM dense int8
+340 ms, GDN recurrent 184 ms. Pembanding llama.cpp ~5240 tok/s (model penuh di VRAM).
 
-- **P8.1** int8 MMQ: lihat P2.1. Ini item prefill terbesar.
+- **P8.1** int8 MMQ: selesai untuk Q6_K (P2.1).
 - **P8.2** Attention prompt dengan tensor core (gaya flash attention, tile query × key) untuk layer
   QSA, menggantikan `attn_gqa8_rows_partial` yang memproses satu query per baris.
   *Perkiraan:* 0.49 s → <0.15 s.
@@ -246,8 +253,8 @@ Wajib lulus sebelum satu tipe atau optimasi dianggap selesai.
 ## Urutan yang disarankan
 
 1. **P0.5** (KLD/PPL harness): murah, dan diperlukan sebelum keputusan apa pun soal 4-bit.
-2. **P2.1 / P8.1** int8 MMQ: gain prefill terbesar, paling terasa di 3090.
-3. **P8.2** attention prompt dengan tensor core, lalu **P8.4b** batas prefill saat ada decode.
+2. **P8.2** attention prompt dengan tensor core: kini hotspot terbesar kedua di 3090.
+3. **P8.4b** batas prefill saat ada decode, lalu tile GEMM dense lebih besar (sisa P2.1).
 4. **P2.4** KV cache INT8: membebaskan VRAM untuk **P7.7** (seimbangkan layer) dan context lebih
    panjang (**P8.5**).
 5. **P6.1 + P7.1** expert parallel: gain decode terbesar, tapi pekerjaannya paling besar.
