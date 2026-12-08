@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod db;
+pub mod login;
 #[cfg(feature = "standalone")]
 pub mod proxy;
 pub mod vendor;
@@ -38,6 +39,11 @@ pub struct StudioConfig {
     pub data_dir: Option<PathBuf>,
     /// Accepted API keys (same semantics as the engine: empty = open, for localhost).
     pub api_keys: Vec<String>,
+    /// Sign in with directory accounts instead of API keys. Needs at least one API key: the
+    /// first one is what signed-in users' requests are made with.
+    pub ldap: Option<login::LdapConfig>,
+    /// The studio's own admin account `(name, password)`, checked locally (not in the directory).
+    pub local_admin: Option<(String, String)>,
 }
 
 /// Shared state of the studio routes.
@@ -46,6 +52,7 @@ pub struct Studio {
     db_error: Option<String>,
     api_keys: Vec<String>,
     web: web::WebConfig,
+    login: Option<login::Login>,
 }
 
 /// `~/.cmod/studio`, next to the engine's `~/.cmod/models`.
@@ -60,6 +67,18 @@ pub fn default_data_dir() -> PathBuf {
 /// Build the studio routes. Never fails: if the database can't be opened, the UI still loads
 /// and falls back to browser storage, and inference is unaffected.
 pub fn router(cfg: StudioConfig) -> Router {
+    routes(Arc::new(build(cfg)))
+}
+
+/// Merge the studio routes into `app` (the engine's router) and put studio sign-in in front of
+/// all of it, so signed-in browsers reach the engine API without holding its key.
+pub fn mount(app: Router, cfg: StudioConfig) -> Router {
+    let studio = Arc::new(build(cfg));
+    app.merge(routes(studio.clone()))
+        .layer(axum::middleware::from_fn_with_state(studio, login::inject))
+}
+
+fn build(cfg: StudioConfig) -> Studio {
     let (db, db_error) = match &cfg.data_dir {
         None => (None, None),
         Some(dir) => {
@@ -76,13 +95,44 @@ pub fn router(cfg: StudioConfig) -> Router {
             }
         }
     };
-    router_with(Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env() })
+    let login = match (cfg.ldap, cfg.api_keys.first()) {
+        (Some(ldap), Some(key)) => {
+            tracing::info!(servers = ?ldap.urls, base = %ldap.base_dn, group = ?ldap.group, "cmod-studio: sign-in with LDAP");
+            if ldap.no_tls_verify {
+                tracing::warn!("cmod-studio: LDAP server certificates are NOT verified");
+            }
+            let local_admin = cfg.local_admin.as_ref().and_then(|(n, p)| login::LocalAdmin::new(n, p));
+            match &local_admin {
+                Some(a) => tracing::info!(user = %a.name, "cmod-studio: local admin account enabled"),
+                None => tracing::warn!("cmod-studio: no admin account (set CMOD_STUDIO_ADMIN_PASSWORD); nobody can open Monitor or Models from the web UI"),
+            }
+            Some(login::Login { ldap, engine_key: key.clone(), sessions: login::Sessions::new(db.clone()), local_admin })
+        }
+        (Some(_), None) => {
+            tracing::error!("cmod-studio: LDAP sign-in needs --api-key on the server; sign-in disabled");
+            None
+        }
+        (None, _) => None,
+    };
+    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), login }
 }
 
+#[cfg(test)]
 fn router_with(studio: Studio) -> Router {
+    routes(Arc::new(studio))
+}
+
+fn routes(studio: Arc<Studio>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/studio/v1/info", get(api::info))
+        .route("/studio/v1/login", post(login::login))
+        .route("/studio/v1/logout", post(login::logout))
+        .route("/studio/v1/me", get(login::me))
+        .route("/studio/v1/keys", get(login::list_keys).post(login::create_key))
+        .route("/studio/v1/keys/{id}", axum::routing::delete(login::delete_key))
+        .route("/studio/v1/users", get(login::list_users))
+        .route("/studio/v1/users/{name}", axum::routing::patch(login::patch_user))
         .route(
             "/studio/v1/threads",
             get(api::list_threads).post(api::import_threads).delete(api::delete_all),
@@ -98,7 +148,7 @@ fn router_with(studio: Studio) -> Router {
         .route("/studio/v1/web/fetch", post(web::fetch))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(Arc::new(studio))
+        .with_state(studio)
 }
 
 async fn index() -> Response {
@@ -128,6 +178,7 @@ mod tests {
             db_error: None,
             api_keys: keys.iter().map(|k| k.to_string()).collect(),
             web: web::WebConfig::default(),
+            login: None,
         })
     }
 
@@ -191,8 +242,184 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_in_browser_reaches_engine_without_key() {
+        use axum::http::HeaderMap;
+        // stand-in for an engine route: checks the key like the real handlers do
+        async fn engine_route(h: HeaderMap) -> (StatusCode, String) {
+            let keys = vec!["engine-key".to_string()];
+            if !cmod_auth::authorize(&h, &keys) {
+                return (StatusCode::UNAUTHORIZED, String::new());
+            }
+            (StatusCode::OK, cmod_auth::resolve_tenant_id(&h, &keys))
+        }
+        async fn status_route(h: HeaderMap) -> (StatusCode, axum::Json<Value>) {
+            if !cmod_auth::authorize(&h, &["engine-key".to_string()]) {
+                return (StatusCode::UNAUTHORIZED, axum::Json(Value::Null));
+            }
+            (StatusCode::OK, axum::Json(json!({
+                "version": "9", "maxModelLen": 4096,
+                "backend": { "ready": true, "kind": "nvme-moe", "model": "qwen4", "detail": "path=/secret multimodal=true" },
+                "hardware": { "usableVramMb": 1 }, "telemetry": { "modelState": "idle", "system": {} }
+            })))
+        }
+        let engine = Router::new()
+            .route("/v1/models", get(engine_route).post(engine_route))
+            .route("/cmod/v1/status", get(status_route))
+            .route("/cmod/v1/hardware", get(engine_route))
+            .route("/metrics", get(engine_route));
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let db2 = db.clone();
+        let sessions = login::Sessions::new(Some(db.clone()));
+        let studio = Arc::new(Studio {
+            db: Some(db),
+            db_error: None,
+            api_keys: vec!["engine-key".into()],
+            web: web::WebConfig::default(),
+            login: Some(login::Login {
+                ldap: login::LdapConfig::new(vec![], "DC=x".into()),
+                engine_key: "engine-key".into(),
+                sessions,
+                local_admin: login::LocalAdmin::new("admin", "pw"),
+            }),
+        });
+        let token = studio.login.as_ref().unwrap().sessions_create_for_test("budi");
+        let app_state = studio.clone();
+        let app = engine
+            .merge(routes(studio.clone()))
+            .layer(axum::middleware::from_fn_with_state(studio, login::inject));
+        let send = |method: &str, uri: &str, extra: &[(&str, &str)]| {
+            let mut b = Request::builder().method(method).uri(uri).header("host", "gpu:8797");
+            for (k, v) in extra {
+                b = b.header(*k, *v);
+            }
+            let app = app.clone();
+            let req = b.body(Body::empty()).unwrap();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                (st, String::from_utf8(to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
+            }
+        };
+        let cookie = format!("{}={token}", login::COOKIE);
+        assert_eq!(send("GET", "/v1/models", &[]).await.0, StatusCode::UNAUTHORIZED);
+        let (st, tenant) = send("GET", "/v1/models", &[("cookie", &cookie)]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(tenant.ends_with("_u_budi"), "{tenant}");
+        // a client can't pick another user's tenant
+        let (_, tenant) = send("GET", "/v1/models", &[("cookie", &cookie), ("x-cmod-tenant", "u_ani")]).await;
+        assert!(tenant.ends_with("_u_budi"), "{tenant}");
+        // cross-site POST gets no key
+        let (st, _) = send("POST", "/v1/models", &[("cookie", &cookie), ("origin", "http://evil.example")]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _) = send("POST", "/v1/models", &[("cookie", &cookie), ("origin", "http://gpu:8797")]).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, me) = send("GET", "/studio/v1/me", &[("cookie", &cookie)]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(me.contains("budi"));
+        let (st, _) = send("GET", "/studio/v1/me", &[("cookie", &format!("{}={}", login::COOKIE, "0".repeat(64)))]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // threads of a signed-in user are theirs
+        let (st, _) = send("GET", "/studio/v1/threads", &[("cookie", &cookie)]).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // role user: no control API, a trimmed status, no user admin
+        for path in ["/cmod/v1/hardware", "/metrics"] {
+            assert_eq!(send("GET", path, &[("cookie", &cookie)]).await.0, StatusCode::FORBIDDEN, "{path}");
+        }
+        let (st, body) = send("GET", "/cmod/v1/status", &[("cookie", &cookie)]).await;
+        assert_eq!(st, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["backend"]["model"].as_str(), v["backend"]["detail"].as_str()), (Some("qwen4"), Some("multimodal=true")));
+        assert!(v.get("hardware").is_none() && !body.contains("secret"), "{body}");
+        assert_eq!(send("GET", "/studio/v1/users", &[("cookie", &cookie)]).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send("GET", "/studio/v1/users", &[("authorization", "Bearer engine-key")]).await.0, StatusCode::OK);
+
+        // promoted to admin: everything, at once
+        db2.user_login("budi", "Budi", false, 1).unwrap();
+        db2.user_update("budi", Some("admin"), None).unwrap();
+        assert_eq!(send("GET", "/cmod/v1/hardware", &[("cookie", &cookie)]).await.0, StatusCode::OK);
+        let (_, body) = send("GET", "/cmod/v1/status", &[("cookie", &cookie)]).await;
+        assert!(body.contains("usableVramMb"));
+        let (st, users) = send("GET", "/studio/v1/users", &[("cookie", &cookie)]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(users.contains("\"budi\""));
+        // an admin can't lock themselves out
+        let req = Request::builder().method("PATCH").uri("/studio/v1/users/budi").header("host", "gpu:8797")
+            .header("cookie", &cookie).header("content-type", "application/json")
+            .body(Body::from(r#"{"role":"user"}"#)).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        // blocking ends the session
+        db2.user_update("budi", None, Some(true)).unwrap();
+        assert_eq!(send("GET", "/v1/models", &[("cookie", &cookie)]).await.0, StatusCode::UNAUTHORIZED);
+
+        // the local admin signs in without the directory (none is configured here)
+        let login = |pw: &str| {
+            let req = Request::builder().method("POST").uri("/studio/v1/login").header("host", "gpu:8797")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "username": "Admin", "password": pw }).to_string())).unwrap();
+            app.clone().oneshot(req)
+        };
+        assert_eq!(login("nope").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let res = login("pw").await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let set = res.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"), "{set}");
+        let admin_cookie = set.split(';').next().unwrap().to_string();
+        assert_eq!(send("GET", "/cmod/v1/hardware", &[("cookie", &admin_cookie)]).await.0, StatusCode::OK);
+        let (_, me) = send("GET", "/studio/v1/me", &[("cookie", &admin_cookie)]).await;
+        assert!(me.contains("\"role\":\"admin\""), "{me}");
+        // its role can't be taken away from the web
+        let req = Request::builder().method("PATCH").uri("/studio/v1/users/admin").header("host", "gpu:8797")
+            .header("authorization", "Bearer engine-key").header("content-type", "application/json")
+            .body(Body::from(r#"{"blocked":true}"#)).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // personal API keys: made from a session, used like the user, revoked at will
+        db2.user_login("ani", "Ani", false, 3).unwrap();
+        let ani = studio_login_token(&app_state, "ani");
+        let ani_cookie = format!("{}={ani}", login::COOKIE);
+        let req = Request::builder().method("POST").uri("/studio/v1/keys").header("host", "gpu:8797")
+            .header("cookie", &ani_cookie).header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"zed"}"#)).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let made: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let key = made["key"].as_str().unwrap().to_string();
+        assert!(key.starts_with("cmod_"));
+        let bearer = format!("Bearer {key}");
+        let (st, tenant) = send("GET", "/v1/models", &[("authorization", &bearer)]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(tenant.ends_with("_u_ani"), "{tenant}");
+        // Anthropic-style header works too, and role rules apply
+        let (st, tenant) = send("GET", "/v1/models", &[("x-api-key", &key)]).await;
+        assert!(st == StatusCode::OK && tenant.ends_with("_u_ani"), "{st} {tenant}");
+        assert_eq!(send("GET", "/cmod/v1/hardware", &[("authorization", &bearer)]).await.0, StatusCode::FORBIDDEN);
+        // a key can't mint keys, and its owner sees it listed without the secret
+        let (st, _) = send("GET", "/studio/v1/keys", &[("authorization", &bearer)]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (_, list) = send("GET", "/studio/v1/keys", &[("cookie", &ani_cookie)]).await;
+        assert!(list.contains("zed") && !list.contains(&key), "{list}");
+        // blocked owner: key dead; unblocked: alive; revoked: dead
+        db2.user_update("ani", None, Some(true)).unwrap();
+        assert_eq!(send("GET", "/v1/models", &[("authorization", &bearer)]).await.0, StatusCode::UNAUTHORIZED);
+        db2.user_update("ani", None, Some(false)).unwrap();
+        assert_eq!(send("GET", "/v1/models", &[("authorization", &bearer)]).await.0, StatusCode::OK);
+        let ani = studio_login_token(&app_state, "ani");
+        let req = Request::builder().method("DELETE").uri(format!("/studio/v1/keys/{}", made["id"])).header("host", "gpu:8797")
+            .header("cookie", format!("{}={ani}", login::COOKIE)).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(send("GET", "/v1/models", &[("authorization", &bearer)]).await.0, StatusCode::UNAUTHORIZED);
+        // a made-up cmod_ key is just rejected
+        assert_eq!(send("GET", "/v1/models", &[("authorization", "Bearer cmod_00")]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    fn studio_login_token(studio: &Arc<Studio>, name: &str) -> String {
+        studio.login.as_ref().unwrap().sessions_create_for_test(name)
+    }
+
+    #[tokio::test]
     async fn disabled_db_and_vendor_routes() {
-        let app = router(StudioConfig { data_dir: None, api_keys: vec![] });
+        let app = router(StudioConfig { data_dir: None, api_keys: vec![], ldap: None, local_admin: None });
         let (_, info) = call(&app, "GET", "/studio/v1/info", None, None).await;
         assert_eq!(info["db"], false);
         let (s, _) = call(&app, "GET", "/studio/v1/threads", None, None).await;
@@ -263,6 +490,7 @@ mod tests {
                 // the unreachable second provider is never asked: the first one has results
                 providers: vec![web::Provider::Searxng(format!("http://{addr}")), web::Provider::Searxng("http://127.0.0.1:9".into())],
             },
+            login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust", "max_results": 1}))).await;
         assert_eq!(s, StatusCode::OK, "{r}");
@@ -277,6 +505,7 @@ mod tests {
             web: web::WebConfig {
                 providers: vec![web::Provider::Searxng("http://127.0.0.1:9".into()), web::Provider::Searxng(format!("http://{addr}"))],
             },
+            login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
         assert_eq!((s, r["results"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)));
@@ -285,6 +514,7 @@ mod tests {
             db_error: None,
             api_keys: vec![],
             web: web::WebConfig { providers: vec![web::Provider::Searxng("http://127.0.0.1:9".into())] },
+            login: None,
         });
         let (s, _) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
         assert_eq!(s, StatusCode::BAD_GATEWAY);

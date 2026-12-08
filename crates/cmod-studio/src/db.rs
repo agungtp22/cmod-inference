@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 4;
 /// Upper bound on the text indexed per thread, so one huge paste can't bloat the FTS index.
 const MAX_INDEXED_CHARS: usize = 200_000;
 /// Markers around matched terms in search snippets; the UI turns them into <mark>.
@@ -26,6 +26,26 @@ pub struct ThreadMeta {
     pub pinned: bool,
     pub updated: i64,
     pub messages: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct UserRow {
+    pub username: String,
+    pub display: String,
+    pub role: String,
+    pub blocked: bool,
+    pub created: i64,
+    pub last_login: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct KeyRow {
+    pub id: i64,
+    pub name: String,
+    /// The first characters of the key, to tell keys apart.
+    pub prefix: String,
+    pub created: i64,
+    pub last_used: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,12 +108,194 @@ impl Db {
                  COMMIT;",
             )?;
         }
+        if version < 2 {
+            // Studio sign-in sessions (src/login.rs); only a hash of each token is stored.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS sessions(
+                     token_hash TEXT PRIMARY KEY,
+                     username   TEXT    NOT NULL,
+                     display    TEXT    NOT NULL,
+                     expires    INTEGER NOT NULL
+                 );
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
+        if version < 3 {
+            // Directory accounts that have signed in to studio, with their studio role.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS users(
+                     username   TEXT PRIMARY KEY,
+                     display    TEXT    NOT NULL,
+                     role       TEXT    NOT NULL DEFAULT 'user',
+                     blocked    INTEGER NOT NULL DEFAULT 0,
+                     created    INTEGER NOT NULL,
+                     last_login INTEGER NOT NULL
+                 );
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            )?;
+        }
+        if version < 4 {
+            // Personal API keys for IDEs and other clients (src/login.rs); only a hash is kept.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS api_keys(
+                     id        INTEGER PRIMARY KEY,
+                     username  TEXT    NOT NULL,
+                     name      TEXT    NOT NULL,
+                     key_hash  TEXT    NOT NULL UNIQUE,
+                     prefix    TEXT    NOT NULL,
+                     created   INTEGER NOT NULL,
+                     last_used INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS api_keys_by_user ON api_keys(username);
+                 PRAGMA user_version = 4;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         // A panic while holding the lock leaves SQLite itself consistent; keep serving.
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record a sign-in. Creates the user on first sign-in; `force_admin` (configured admins)
+    /// always ends up as role admin. Returns `(role, blocked)`.
+    pub fn user_login(&self, username: &str, display: &str, force_admin: bool, now: i64) -> Result<(String, bool)> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO users(username, display, role, blocked, created, last_login) VALUES (?1, ?2, 'user', 0, ?3, ?3)
+             ON CONFLICT(username) DO UPDATE SET display = excluded.display, last_login = excluded.last_login",
+            params![username, display, now],
+        )?;
+        if force_admin {
+            conn.execute("UPDATE users SET role = 'admin' WHERE username = ?1", [username])?;
+        }
+        Ok(conn.query_row("SELECT role, blocked FROM users WHERE username = ?1", [username], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))
+        })?)
+    }
+
+    pub fn users(&self) -> Result<Vec<UserRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached(
+            "SELECT username, display, role, blocked, created, last_login FROM users ORDER BY last_login DESC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(UserRow {
+                username: r.get(0)?,
+                display: r.get(1)?,
+                role: r.get(2)?,
+                blocked: r.get::<_, i64>(3)? != 0,
+                created: r.get(4)?,
+                last_login: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Change role and/or blocked; blocking also ends the user's sessions. False if no such user.
+    pub fn user_update(&self, username: &str, role: Option<&str>, blocked: Option<bool>) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut n = 0;
+        if let Some(r) = role {
+            n += tx.execute("UPDATE users SET role = ?2 WHERE username = ?1", params![username, r])?;
+        }
+        if let Some(b) = blocked {
+            n += tx.execute("UPDATE users SET blocked = ?2 WHERE username = ?1", params![username, b as i64])?;
+            if b {
+                tx.execute("DELETE FROM sessions WHERE username = ?1", [username])?;
+            }
+        }
+        if role.is_none() && blocked.is_none() {
+            n = tx.query_row("SELECT COUNT(*) FROM users WHERE username = ?1", [username], |r| r.get::<_, i64>(0))? as usize;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Store a new personal key. Fails when the user already has `max` keys.
+    pub fn key_create(&self, username: &str, name: &str, key_hash: &str, prefix: &str, now: i64, max: i64) -> Result<i64> {
+        let conn = self.conn();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM api_keys WHERE username = ?1", [username], |r| r.get(0))?;
+        if n >= max {
+            bail!("you already have {max} API keys; revoke one first");
+        }
+        conn.execute(
+            "INSERT INTO api_keys(username, name, key_hash, prefix, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![username, name, key_hash, prefix, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn keys(&self, username: &str) -> Result<Vec<KeyRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached(
+            "SELECT id, name, prefix, created, last_used FROM api_keys WHERE username = ?1 ORDER BY created DESC",
+        )?;
+        let rows = st.query_map([username], |r| {
+            Ok(KeyRow { id: r.get(0)?, name: r.get(1)?, prefix: r.get(2)?, created: r.get(3)?, last_used: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn key_delete(&self, username: &str, id: i64) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM api_keys WHERE username = ?1 AND id = ?2", params![username, id])? > 0)
+    }
+
+    /// The owner `(username, display, role)` of a personal key, unless they are blocked. Marks the
+    /// key used (at most once a minute).
+    pub fn key_owner(&self, key_hash: &str, now: i64) -> Result<Option<(String, String, String)>> {
+        let conn = self.conn();
+        let row: Option<(i64, String, String, String)> = conn
+            .query_row(
+                "SELECT k.id, k.username, COALESCE(u.display, k.username), COALESCE(u.role, 'user') FROM api_keys k
+                 LEFT JOIN users u ON u.username = k.username
+                 WHERE k.key_hash = ?1 AND COALESCE(u.blocked, 0) = 0",
+                [key_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, name, display, role)) = row else { return Ok(None) };
+        conn.execute("UPDATE api_keys SET last_used = ?2 WHERE id = ?1 AND last_used < ?2 - 60", params![id, now])?;
+        Ok(Some((name, display, role)))
+    }
+
+    pub fn session_put(&self, token_hash: &str, username: &str, display: &str, expires: i64) -> Result<()> {
+        let conn = self.conn();
+        // Drop expired sessions on the way: there are few, and sign-ins are rare.
+        conn.execute("DELETE FROM sessions WHERE expires <= strftime('%s','now')", [])?;
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions(token_hash, username, display, expires) VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, username, display, expires],
+        )?;
+        Ok(())
+    }
+
+    /// `(username, display, expires, role)` of a session whose user is not blocked. A session
+    /// without a users row (made before roles existed) counts as role user.
+    pub fn session_get(&self, token_hash: &str) -> Result<Option<(String, String, i64, String)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT s.username, s.display, s.expires, COALESCE(u.role, 'user') FROM sessions s
+                 LEFT JOIN users u ON u.username = s.username
+                 WHERE s.token_hash = ?1 AND COALESCE(u.blocked, 0) = 0",
+                [token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn session_delete(&self, token_hash: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
+        Ok(())
     }
 
     pub fn list(&self, tenant: &str) -> Result<Vec<ThreadMeta>> {

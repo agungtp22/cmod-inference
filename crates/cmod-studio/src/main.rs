@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
     }
 
     let data_dir = (!args.no_db).then(|| args.data_dir.unwrap_or_else(cmod_studio::default_data_dir));
-    let app = cmod_studio::router(StudioConfig { data_dir, api_keys: api_keys.clone() }).merge(proxy::router(
+    let app = cmod_studio::router(StudioConfig { data_dir, api_keys: api_keys.clone(), ldap: None, local_admin: None }).merge(proxy::router(
         proxy::ProxyConfig { engine: args.engine.clone(), engine_key: args.engine_key, client_keys: api_keys },
     )?);
 

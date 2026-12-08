@@ -230,6 +230,33 @@ TIPS:
         /// Jangan simpan riwayat chat Web UI di server (UI memakai penyimpanan browser)
         #[arg(long)]
         no_studio_db: bool,
+
+        /// Login Web UI dengan akun Active Directory/LDAP (bisa lebih dari satu, dicoba berurutan),
+        /// mis. ldaps://dc01.example.co.id. User tidak perlu tahu API key; wajib dengan --api-key.
+        #[arg(long = "studio-ldap-url", env = "CMOD_STUDIO_LDAP_URLS", value_delimiter = ',')]
+        studio_ldap_urls: Vec<String>,
+
+        /// Base DN pencarian user, mis. DC=admedika,DC=co,DC=id
+        #[arg(long, env = "CMOD_STUDIO_LDAP_BASE_DN")]
+        studio_ldap_base_dn: Option<String>,
+
+        /// Akhiran UPN untuk bind (user@<suffix>); default diturunkan dari base DN
+        #[arg(long, env = "CMOD_STUDIO_LDAP_UPN_SUFFIX")]
+        studio_ldap_upn_suffix: Option<String>,
+
+        /// Hanya anggota grup ini yang boleh login (DN lengkap, atau CN grup)
+        #[arg(long, env = "CMOD_STUDIO_LDAP_GROUP")]
+        studio_ldap_group: Option<String>,
+
+        /// Jangan verifikasi sertifikat server LDAP (tetap terenkripsi). Untuk CA internal, lebih
+        /// baik arahkan SSL_CERT_FILE ke sertifikat CA-nya.
+        #[arg(long, env = "CMOD_STUDIO_LDAP_INSECURE")]
+        studio_ldap_insecure: bool,
+
+        /// Nama akun admin lokal Web UI (bukan akun AD). Aktif bila CMOD_STUDIO_ADMIN_PASSWORD
+        /// di-set. Hanya admin yang boleh membuka Monitor dan Models serta mengelola user.
+        #[arg(long, env = "CMOD_STUDIO_ADMIN_USER", default_value = "admin")]
+        studio_admin_user: String,
     },
     /// Deteksi GPU/CPU/VRAM dan rekomendasikan backend terbaik
     Hardware,
@@ -600,6 +627,12 @@ async fn main() -> Result<()> {
             llama_logs,
             studio_data_dir,
             no_studio_db,
+            studio_ldap_urls,
+            studio_ldap_base_dn,
+            studio_ldap_upn_suffix,
+            studio_ldap_group,
+            studio_ldap_insecure,
+            studio_admin_user,
         } => {
             if llama_logs {
                 std::env::set_var("CMOD_INFERENCE_LLAMA_LOGS", "1");
@@ -941,9 +974,40 @@ async fn main() -> Result<()> {
             let studio_cfg = cmod_studio::StudioConfig {
                 data_dir: (!no_studio_db).then(|| studio_data_dir.unwrap_or_else(cmod_studio::default_data_dir)),
                 api_keys: cfg.server.api_keys.clone(),
+                ldap: if studio_ldap_urls.is_empty() {
+                    None
+                } else {
+                    let Some(base_dn) = studio_ldap_base_dn else {
+                        anyhow::bail!("--studio-ldap-url memerlukan --studio-ldap-base-dn");
+                    };
+                    if cfg.server.api_keys.is_empty() {
+                        anyhow::bail!("login LDAP Web UI memerlukan --api-key (dipakai server atas nama user yang login)");
+                    }
+                    let mut l = cmod_studio::login::LdapConfig::new(studio_ldap_urls, base_dn);
+                    if let Some(sfx) = studio_ldap_upn_suffix {
+                        l.upn_suffix = sfx;
+                    }
+                    l.group = studio_ldap_group;
+                    l.no_tls_verify = studio_ldap_insecure;
+                    Some(l)
+                },
+                // Password only from the environment: command-line arguments show up in `ps`.
+                local_admin: std::env::var("CMOD_STUDIO_ADMIN_PASSWORD")
+                    .ok()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| (studio_admin_user.clone(), p)),
             };
             #[cfg(not(feature = "studio"))]
-            let _ = (studio_data_dir, no_studio_db);
+            let _ = (
+                studio_data_dir,
+                no_studio_db,
+                studio_ldap_urls,
+                studio_ldap_base_dn,
+                studio_ldap_upn_suffix,
+                studio_ldap_group,
+                studio_ldap_insecure,
+                studio_admin_user,
+            );
 
             let state = AppState {
                 config: Arc::new(cfg),
@@ -958,7 +1022,7 @@ async fn main() -> Result<()> {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             let app = build_router(state);
             #[cfg(feature = "studio")]
-            let app = app.merge(cmod_studio::router(studio_cfg));
+            let app = cmod_studio::mount(app, studio_cfg);
             axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;

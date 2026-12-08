@@ -110,6 +110,7 @@ pub async fn info(State(s): State<Arc<Studio>>) -> Json<Value> {
         "db": s.db.is_some(),
         "db_error": s.db_error,
         "auth": !s.api_keys.is_empty(),
+        "login": s.login.is_some(),
         "vendor_base": "/studio/vendor/",
         "vendor": vendor::manifest(),
     }))

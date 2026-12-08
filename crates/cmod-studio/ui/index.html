@@ -822,7 +822,103 @@
     .lightbox { border: 0; padding: 0; background: transparent; max-width: 92vw; max-height: 92vh; }
     .lightbox::backdrop { background: rgba(0, 0, 0, .75); }
     .lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 10px; display: block; }
-  </style>
+  
+    /* ═════════════ Sign-in screen ═════════════ */
+    .login-screen {
+      position: fixed; inset: 0; z-index: 1000; display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+      background: var(--bg); overflow: auto;
+    }
+    .login-side {
+      position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between;
+      padding: 44px 52px; background: var(--panel); border-right: 1px solid var(--border);
+    }
+    .login-side::before {
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background:
+        radial-gradient(600px 380px at 15% 110%, color-mix(in srgb, var(--brand) 22%, transparent), transparent 70%),
+        radial-gradient(520px 320px at 100% -10%, color-mix(in srgb, var(--brand) 12%, transparent), transparent 70%);
+    }
+    .login-side::after {
+      content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .5;
+      background-image: linear-gradient(var(--border) 1px, transparent 1px), linear-gradient(90deg, var(--border) 1px, transparent 1px);
+      background-size: 36px 36px;
+      -webkit-mask-image: radial-gradient(ellipse at 30% 40%, #000 0%, transparent 70%);
+      mask-image: radial-gradient(ellipse at 30% 40%, #000 0%, transparent 70%);
+    }
+    .login-side > * { position: relative; z-index: 1; }
+    .login-brand { display: flex; align-items: center; gap: 12px; font-weight: 650; font-size: 17px; letter-spacing: -.01em; }
+    .login-brand svg { width: 34px; height: 34px; }
+    .login-hero h1 { font-size: clamp(28px, 3.2vw, 40px); line-height: 1.12; letter-spacing: -.025em; margin: 0 0 14px; font-weight: 700; max-width: 15ch; }
+    .login-hero h1 span { color: var(--brand); }
+    .login-hero p { color: var(--text-2); font-size: 15px; line-height: 1.6; margin: 0; max-width: 44ch; }
+    .login-points { list-style: none; margin: 28px 0 0; padding: 0; display: grid; gap: 14px; max-width: 46ch; }
+    .login-points li { display: flex; gap: 12px; align-items: flex-start; color: var(--text-2); font-size: 13.5px; line-height: 1.5; }
+    .login-points .lp-ico { flex: none; width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: var(--surface); border: 1px solid var(--border); color: var(--brand); box-shadow: var(--shadow-sm); }
+    .login-points b { color: var(--text); font-weight: 600; display: block; }
+    .login-side-foot { color: var(--muted); font-size: 12px; display: flex; gap: 8px; align-items: center; }
+    .login-main { display: grid; place-items: center; padding: 40px 24px; }
+    .login-card { width: 100%; max-width: 380px; animation: login-in .35s ease-out both; }
+    @keyframes login-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+    .login-card .login-brand { display: none; margin-bottom: 28px; }
+    .login-card h2 { font-size: 24px; letter-spacing: -.02em; margin: 0 0 6px; font-weight: 700; }
+    .login-card .login-lead { color: var(--muted); margin: 0 0 28px; font-size: 14px; line-height: 1.5; }
+    .lf { display: grid; gap: 7px; margin-bottom: 16px; }
+    .lf label { font-size: 12.5px; font-weight: 600; color: var(--text-2); display: flex; justify-content: space-between; align-items: baseline; }
+    .lf label .muted { font-weight: 400; }
+    .lf-input { position: relative; display: flex; align-items: center; }
+    .lf-input > .i { position: absolute; left: 13px; color: var(--muted); pointer-events: none; }
+    .lf-input input {
+      width: 100%; height: 44px; padding: 0 44px 0 40px; border-radius: 10px; border: 1px solid var(--border-strong);
+      background: var(--surface); color: var(--text); font-size: 14.5px; outline: none; transition: border-color .15s, box-shadow .15s;
+    }
+    .lf-input input::placeholder { color: var(--muted); opacity: .8; }
+    .lf-input input:focus { border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 22%, transparent); }
+    .login-card[data-error] .lf-input input { border-color: color-mix(in srgb, var(--danger) 55%, var(--border-strong)); }
+    .lf-input .icon-btn { position: absolute; right: 6px; }
+    .lf-hint { font-size: 12px; color: var(--warn); display: flex; gap: 6px; align-items: center; min-height: 0; }
+    .login-row { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 20px; font-size: 13px; color: var(--text-2); }
+    .login-row label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+    .login-submit {
+      width: 100%; height: 44px; border: 0; border-radius: 10px; background: var(--ink); color: var(--ink-fg);
+      font-weight: 600; font-size: 14.5px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 9px;
+      transition: opacity .15s, transform .05s;
+    }
+    .login-submit:hover:not(:disabled) { opacity: .9; }
+    .login-submit:active:not(:disabled) { transform: translateY(1px); }
+    .login-submit:disabled { opacity: .65; cursor: progress; }
+    .login-spin { width: 15px; height: 15px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: login-spin .7s linear infinite; }
+    @keyframes login-spin { to { transform: rotate(360deg); } }
+    .login-error {
+      display: flex; gap: 9px; align-items: flex-start; padding: 11px 13px; border-radius: 10px; margin-bottom: 16px;
+      background: var(--danger-soft); color: var(--danger); font-size: 13px; line-height: 1.45;
+      border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+    }
+    .login-error .i { flex: none; margin-top: 1px; }
+    .login-card.shake { animation: login-shake .35s; }
+    @keyframes login-shake { 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
+    .login-foot { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; line-height: 1.55; display: flex; gap: 8px; }
+    .login-foot .i { flex: none; margin-top: 2px; }
+    @media (max-width: 860px) {
+      .login-screen { grid-template-columns: 1fr; }
+      .login-side { display: none; }
+      .login-card .login-brand { display: flex; }
+    }
+    @media (prefers-reduced-motion: reduce) { .login-card, .login-card.shake { animation: none; } }
+
+    /* ═════════════ Setup: personal keys & tool snippets ═════════════ */
+    .snip-wrap { position: relative; }
+    .snip-wrap .snip-copy { position: absolute; top: 8px; right: 8px; background: var(--surface); border: 1px solid var(--border); }
+    .snippet-pane h4 { margin: 6px 0 0; font-size: 13px; font-weight: 600; color: var(--text-2); }
+    .snippet-pane ol.steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 13px; color: var(--text-2); line-height: 1.55; }
+    .key-new { display: flex; gap: 8px; flex-wrap: wrap; }
+    .key-new input { flex: 1; min-width: 180px; height: 34px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); outline: none; }
+    .key-new input:focus { border-color: var(--brand); }
+    .key-reveal { display: grid; gap: 8px; padding: 12px 14px; border-radius: 10px; background: var(--ok-soft); border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent); }
+    .key-reveal .kr-head { display: flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 600; color: var(--ok); }
+    .key-reveal .endpoint { background: var(--surface); }
+    .key-reveal .kr-note { font-size: 12px; color: var(--text-2); }
+    .keys-empty { font-size: 13px; color: var(--muted); padding: 4px 0; }
+</style>
 </head>
 <body>
 <!-- Icon sprite -->
@@ -861,6 +957,7 @@
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7M16 7l3 3M14 9l2 2"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
   <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17 17 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
   <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4h6l-1 6 4 3v2H6v-2l4-3-1-6zM12 15v6"/></symbol>
   <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></symbol>
@@ -1293,11 +1390,33 @@ Cara mengganti kata sandi akun saya</textarea>
             </div>
           </div>
 
+          <div class="card" id="keys-card" hidden>
+            <div class="card-h" style="display:flex;align-items:center;gap:8px"><svg class="i sm"><use href="#i-key"/></svg>Your API keys</div>
+            <p class="help" style="margin:0">Editors and other tools need an API key. A key acts as you: chats use your account and the same access rules apply. Make one key per tool so you can revoke it on its own.</p>
+            <form id="key-new-form" class="key-new">
+              <input id="key-new-name" type="text" maxlength="60" placeholder="What is it for? e.g. Zed on my laptop" autocomplete="off">
+              <button type="submit" class="btn primary sm"><svg class="i sm"><use href="#i-plus"/></svg>Create key</button>
+            </form>
+            <div id="key-reveal" class="key-reveal" hidden>
+              <div class="kr-head"><svg class="i sm"><use href="#i-check"/></svg><span id="key-reveal-title">Key created</span></div>
+              <div class="endpoint"><span id="key-reveal-value" class="mono"></span><button class="icon-btn sm" data-copy="key-reveal-value" title="Copy"><svg class="i sm"><use href="#i-copy"/></svg></button></div>
+              <div class="kr-note">Copy it now: it is shown only once. The examples below already include it.</div>
+            </div>
+            <div style="overflow-x:auto">
+              <table class="data" id="keys-table"><thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody></tbody></table>
+            </div>
+            <div id="keys-empty" class="keys-empty" hidden>No keys yet.</div>
+          </div>
+
           <div class="card">
             <div class="toolbar">
               <div class="seg" id="snippet-tabs" style="flex-wrap:wrap">
                 <button data-pane="zed" class="active">Zed</button>
+                <button data-pane="opencode">OpenCode</button>
                 <button data-pane="claude">Claude Code</button>
+                <button data-pane="continue">Continue</button>
+                <button data-pane="cline">Cline / Roo Code</button>
+                <button data-pane="aider">Aider</button>
                 <button data-pane="curl">cURL</button>
                 <button data-pane="python">Python</button>
                 <button data-pane="node">Node.js</button>
@@ -1305,8 +1424,36 @@ Cara mengganti kata sandi akun saya</textarea>
               </div>
               <button class="btn sm" id="snippet-copy-btn"><svg class="i sm"><use href="#i-copy"/></svg><span class="lbl">Copy</span></button>
             </div>
-            <div class="snippet-pane active" data-pane="zed"><p class="help">Add to <code>~/.config/zed/settings.json</code></p><pre id="snippet-zed" class="snippet"></pre></div>
-            <div class="snippet-pane" data-pane="claude"><p class="help">Run Claude Code against the Anthropic Messages API served here.</p><pre id="snippet-claude" class="snippet"></pre></div>
+            <div class="snippet-pane active" data-pane="zed">
+              <p class="help">1. Add this to <code>~/.config/zed/settings.json</code> (Zed → Settings → Open Settings).</p>
+              <pre id="snippet-zed" class="snippet"></pre>
+              <p class="help">2. Open the Agent panel → <b>Settings</b> → <b>cmod</b>, paste your API key and pick <b><span class="snip-model"></span></b> as the model.</p>
+            </div>
+            <div class="snippet-pane" data-pane="opencode">
+              <p class="help">1. Put your key in the environment (add the line to <code>~/.bashrc</code> / <code>~/.zshrc</code>, or <code>setx</code> on Windows):</p>
+              <div class="snip-wrap"><pre id="snippet-opencode-env" class="snippet"></pre><button class="icon-btn sm snip-copy" data-copy="snippet-opencode-env" title="Copy"><svg class="i sm"><use href="#i-copy"/></svg></button></div>
+              <p class="help">2. Save as <code>~/.config/opencode/opencode.json</code> (all projects) or <code>opencode.json</code> in a project, then run <code>opencode</code>.</p>
+              <pre id="snippet-opencode" class="snippet"></pre>
+            </div>
+            <div class="snippet-pane" data-pane="claude">
+              <p class="help">For every session: add this to <code>~/.claude/settings.json</code> (Windows: <code>%USERPROFILE%\.claude\settings.json</code>), then run <code>claude</code>.</p>
+              <pre id="snippet-claude" class="snippet"></pre>
+              <p class="help">Or just once, from a terminal:</p>
+              <div class="snip-wrap"><pre id="snippet-claude-shell" class="snippet"></pre><button class="icon-btn sm snip-copy" data-copy="snippet-claude-shell" title="Copy"><svg class="i sm"><use href="#i-copy"/></svg></button></div>
+            </div>
+            <div class="snippet-pane" data-pane="continue">
+              <p class="help">Continue for VS Code / JetBrains: open <code>~/.continue/config.yaml</code> (Continue → gear icon → Open config) and add the model.</p>
+              <pre id="snippet-continue" class="snippet"></pre>
+            </div>
+            <div class="snippet-pane" data-pane="cline">
+              <p class="help">In VS Code, open the Cline (or Roo Code) settings and fill in:</p>
+              <pre id="snippet-cline" class="snippet"></pre>
+              <ol class="steps"><li>API Provider: <b>OpenAI Compatible</b></li><li>Base URL, API Key and Model ID: the values above</li><li>Context window: the value above, so long tasks are trimmed in time</li></ol>
+            </div>
+            <div class="snippet-pane" data-pane="aider">
+              <p class="help">Aider (terminal pair programmer), from your project folder:</p>
+              <pre id="snippet-aider" class="snippet"></pre>
+            </div>
             <div class="snippet-pane" data-pane="curl"><p class="help">Streaming chat completion from the terminal.</p><pre id="snippet-curl" class="snippet"></pre></div>
             <div class="snippet-pane" data-pane="python"><p class="help">Using the official <code>openai</code> Python SDK.</p><pre id="snippet-python" class="snippet"></pre></div>
             <div class="snippet-pane" data-pane="node"><p class="help">Using the official <code>openai</code> npm package.</p><pre id="snippet-node" class="snippet"></pre></div>
@@ -1379,6 +1526,17 @@ Cara mengganti kata sandi akun saya</textarea>
             </div>
           </div>
 
+          <div class="card" id="users-card" hidden>
+            <div class="card-h" style="display:flex;align-items:center;gap:8px">Users<span class="muted" style="font-weight:400;font-size:12px">people who have signed in · admins can open Monitor and Models</span>
+              <span style="flex:1"></span><button id="users-refresh" class="btn sm">Refresh</button></div>
+            <div style="overflow-x:auto">
+              <table class="data" id="users-table">
+                <thead><tr><th>User</th><th>Name</th><th>Role</th><th>Blocked</th><th>Last sign-in</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-h">Data</div>
             <div>
@@ -1417,6 +1575,50 @@ Cara mengganti kata sandi akun saya</textarea>
 </div>
 
 <!-- ═════════════ DIALOGS ═════════════ -->
+<div id="login-screen" class="login-screen" hidden>
+  <aside class="login-side" aria-hidden="true">
+    <div class="login-brand"><svg><use href="#logo"/></svg>cmod Studio</div>
+    <div class="login-hero">
+      <h1>Your AI assistant, <span>running in-house.</span></h1>
+      <p>Chat, write and analyse with a large language model hosted on our own GPU server.</p>
+      <ul class="login-points">
+        <li><span class="lp-ico"><svg class="i sm"><use href="#i-shield"/></svg></span><div><b>Hosted on our own server</b>The model runs in-house, not at an outside AI provider.</div></li>
+        <li><span class="lp-ico"><svg class="i sm"><use href="#i-db"/></svg></span><div><b>Your own history</b>Each account sees only its own chats.</div></li>
+        <li><span class="lp-ico"><svg class="i sm"><use href="#i-zap"/></svg></span><div><b>Fast</b>Runs on local GPUs; no queue at an outside provider.</div></li>
+      </ul>
+    </div>
+    <div class="login-side-foot"><svg class="i sm"><use href="#i-lock"/></svg>Sign-in is checked against the company directory.</div>
+  </aside>
+  <main class="login-main">
+    <form id="login-form" class="login-card" novalidate>
+      <div class="login-brand"><svg><use href="#logo"/></svg>cmod Studio</div>
+      <h2 id="login-title">Sign in</h2>
+      <p class="login-lead">Use your Windows account: the same user name and password you use to log on to your PC.</p>
+      <div id="login-status" class="login-error" role="alert" hidden></div>
+      <div class="lf">
+        <label for="login-user">User name</label>
+        <div class="lf-input">
+          <svg class="i sm"><use href="#i-user"/></svg>
+          <input id="login-user" type="text" placeholder="e.g. budi.santoso" autocomplete="username" spellcheck="false" autocapitalize="off" required>
+        </div>
+      </div>
+      <div class="lf">
+        <label for="login-pass">Password</label>
+        <div class="lf-input">
+          <svg class="i sm"><use href="#i-lock"/></svg>
+          <input id="login-pass" type="password" placeholder="Password" autocomplete="current-password" required>
+          <button type="button" id="login-reveal" class="icon-btn sm" title="Show password" aria-label="Show password"><svg class="i sm"><use href="#i-eye"/></svg></button>
+        </div>
+        <div id="login-caps" class="lf-hint" hidden><svg class="i sm"><use href="#i-alert"/></svg>Caps Lock is on</div>
+      </div>
+      <div class="login-row">
+        <label><input id="login-remember" type="checkbox" checked>Remember my user name</label>
+      </div>
+      <button type="submit" id="login-save" class="login-submit"><span id="login-save-text">Sign in</span></button>
+      <div class="login-foot"><svg class="i sm"><use href="#i-alert"/></svg><span>Forgot your password or locked out? Contact IT, the same as for your Windows account. Studio admins sign in with the local <code>admin</code> account.</span></div>
+    </form>
+  </main>
+</div>
 <dialog id="key-dialog" class="modal" aria-labelledby="key-title">
   <form id="key-form" class="modal-body" autocomplete="off">
     <div class="modal-head">
@@ -2001,7 +2203,9 @@ async function runWebTools(thread, msg) {
 }
 
 // ═════════════════════════════ API key ═════════════════════════════
-const auth = { key: '', remember: true, state: 'unknown', prompted: false };
+// login: null until /studio/v1/info answers, then true when the server signs people in with
+// directory accounts (the server holds the engine key) or false for API-key mode.
+const auth = { key: '', remember: true, state: 'unknown', prompted: false, login: null, user: null };
 function loadApiKey() {
   try {
     const local = localStorage.getItem(APIKEY_KEY);
@@ -2024,12 +2228,24 @@ const AUTH_TEXT = { unknown: 'Checking…', open: 'Not required', ok: 'Connected
 function setAuthState(st) {
   auth.state = st;
   $('key-chip').dataset.auth = st;
-  $('key-chip-state').textContent = AUTH_TEXT[st];
-  $('key-chip-text').textContent = auth.key ? maskKey(auth.key) : 'API key';
-  const desc = auth.key ? maskKey(auth.key) + ' · ' + AUTH_TEXT[st] : st === 'open' ? 'Not required by this server' : 'Not set';
-  $('drawer-key-text').textContent = desc;
-  $('set-key-text').textContent = desc + (auth.key ? (auth.remember ? ' · remembered on this device' : ' · this tab only') : '');
-  if ((st === 'required' || st === 'invalid') && !auth.prompted && !$('key-dialog').open) {
+  if (auth.login) {
+    const who = auth.user ? auth.user.display : 'Not signed in';
+    $('key-chip-state').textContent = auth.user ? (st === 'offline' ? 'Offline' : 'Sign out') : 'Sign in';
+    $('key-chip-text').textContent = who;
+    $('key-chip').title = auth.user ? 'Signed in as ' + auth.user.user + ' — click to sign out' : 'Sign in';
+    const desc = auth.user ? auth.user.display + ' (' + auth.user.user + ')' : 'Not signed in';
+    $('drawer-key-text').textContent = desc;
+    $('set-key-text').textContent = auth.user ? 'Signed in as ' + desc : desc;
+  } else {
+    $('key-chip-state').textContent = AUTH_TEXT[st];
+    $('key-chip-text').textContent = auth.key ? maskKey(auth.key) : 'API key';
+    const desc = auth.key ? maskKey(auth.key) + ' · ' + AUTH_TEXT[st] : st === 'open' ? 'Not required by this server' : 'Not set';
+    $('drawer-key-text').textContent = desc;
+    $('set-key-text').textContent = desc + (auth.key ? (auth.remember ? ' · remembered on this device' : ' · this tab only') : '');
+  }
+  // Before /studio/v1/info has answered we don't know which dialog applies: initAuth decides.
+  if (auth.login === null) return;
+  if ((st === 'required' || st === 'invalid') && !auth.prompted && !$('key-dialog').open && !loginOpen()) {
     auth.prompted = true;
     openKeyDialog(st);
   }
@@ -2048,6 +2264,7 @@ function setReveal(on) {
   $('key-reveal').title = on ? 'Hide key' : 'Show key';
 }
 function openKeyDialog(reason) {
+  if (auth.login) { if (!auth.user) openLoginDialog(); return; }
   $('key-input').value = auth.key;
   $('key-remember').checked = auth.remember;
   $('key-remove').hidden = !auth.key;
@@ -2108,7 +2325,187 @@ $('key-remove').addEventListener('click', () => {
 $('key-reveal').addEventListener('click', () => setReveal($('key-input').type === 'password'));
 $('key-cancel').addEventListener('click', () => $('key-dialog').close());
 $('key-close').addEventListener('click', () => $('key-dialog').close());
-for (const id of ['key-chip', 'drawer-key-btn', 'set-key-btn']) $(id).addEventListener('click', () => openKeyDialog());
+for (const id of ['key-chip', 'drawer-key-btn', 'set-key-btn']) $(id).addEventListener('click', () => {
+  if (auth.login && auth.user) { if (confirm('Sign out ' + auth.user.display + '?')) signOut(); }
+  else openKeyDialog();
+});
+
+// ═════════════════════════════ Sign-in (directory accounts) ═════════════════════════════
+async function initAuth() {
+  let info = null;
+  try { const r = await fetch('/studio/v1/info'); info = r.ok ? await r.json() : null; } catch (_) {}
+  auth.login = !!(info && info.login);
+  if (!auth.login) return;
+  auth.key = ''; // the server makes requests with its own key for signed-in users
+  try { const r = await fetch('/studio/v1/me'); if (r.ok) auth.user = await r.json(); } catch (_) {}
+  if (!auth.user) { auth.prompted = true; openLoginDialog(); }
+}
+const LOGIN_USER_KEY = 'cmod_studio_login_user_v1';
+function loginOpen() { return !$('login-screen').hidden; }
+function setLoginStatus(kind, text) {
+  const s = $('login-status');
+  s.replaceChildren();
+  s.hidden = !text;
+  const card = $('login-form');
+  if (kind === 'danger') card.dataset.error = ''; else delete card.dataset.error;
+  if (!text) return;
+  s.append(icon('alert', 'i sm'));
+  const t = document.createElement('span');
+  t.textContent = text;
+  s.append(t);
+}
+function setLoginBusy(on) {
+  const b = $('login-save');
+  b.disabled = on;
+  b.replaceChildren();
+  if (on) { const sp = document.createElement('span'); sp.className = 'login-spin'; b.append(sp); }
+  const t = document.createElement('span');
+  t.textContent = on ? 'Signing in…' : 'Sign in';
+  b.append(t);
+}
+function openLoginDialog() {
+  setLoginStatus('', '');
+  $('login-pass').value = '';
+  try { const u = localStorage.getItem(LOGIN_USER_KEY); if (u && !$('login-user').value) $('login-user').value = u; } catch (_) {}
+  $('login-screen').hidden = false;
+  setTimeout(() => ($('login-user').value ? $('login-pass') : $('login-user')).focus(), 0);
+}
+function setLoginReveal(on) {
+  $('login-pass').type = on ? 'text' : 'password';
+  $('login-reveal').replaceChildren(icon(on ? 'eye-off' : 'eye', 'i sm'));
+  $('login-reveal').title = on ? 'Hide password' : 'Show password';
+  $('login-reveal').setAttribute('aria-label', $('login-reveal').title);
+}
+$('login-reveal').addEventListener('click', () => { setLoginReveal($('login-pass').type === 'password'); $('login-pass').focus(); });
+for (const ev of ['keydown', 'keyup']) $('login-pass').addEventListener(ev, (e) => {
+  if (e.getModifierState) $('login-caps').hidden = !e.getModifierState('CapsLock');
+});
+$('login-pass').addEventListener('blur', () => { $('login-caps').hidden = true; });
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!$('login-user').value.trim()) { setLoginStatus('danger', 'Enter your user name.'); $('login-user').focus(); return; }
+  if (!$('login-pass').value) { setLoginStatus('danger', 'Enter your password.'); $('login-pass').focus(); return; }
+  setLoginStatus('', '');
+  setLoginBusy(true);
+  let r, j = null;
+  try {
+    r = await fetch('/studio/v1/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: $('login-user').value, password: $('login-pass').value }),
+    });
+    try { j = await r.json(); } catch (_) {}
+  } catch (_) { r = null; }
+  setLoginBusy(false);
+  if (r && r.ok && j) {
+    auth.user = j;
+    auth.prompted = false;
+    try {
+      if ($('login-remember').checked) localStorage.setItem(LOGIN_USER_KEY, $('login-user').value.trim());
+      else localStorage.removeItem(LOGIN_USER_KEY);
+    } catch (_) {}
+    $('login-pass').value = '';
+    setLoginReveal(false);
+    $('login-screen').hidden = true;
+    toast('Signed in as ' + j.display);
+    applyRole();
+    setAuthState('ok');
+    state.modelsLoaded = false;
+    if (store.info && store.info.db) reloadServerThreads();
+    pollStatus();
+    loadWebStatus();
+    if ($('tab-models').classList.contains('active')) loadModels();
+    return;
+  }
+  const msg = !r ? 'Server unreachable — is cmod serve running?' : (j && j.error && j.error.message) || 'Sign-in failed (HTTP ' + r.status + ')';
+  setLoginStatus('danger', msg.charAt(0).toUpperCase() + msg.slice(1) + (/[.!?]$/.test(msg) ? '' : '.'));
+  const card = $('login-form');
+  card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake');
+  $('login-pass').select();
+  $('login-pass').focus();
+});
+async function signOut() {
+  if (store.mode === 'server') { try { await flushThreads(); } catch (_) {} }
+  try { await fetch('/studio/v1/logout', { method: 'POST' }); } catch (_) {}
+  location.reload();
+}
+// Monitor and Models are for admins when people sign in; API-key mode shows everything.
+const ADMIN_TABS = ['monitor', 'models'];
+function isAdmin() { return !auth.login || (auth.user && auth.user.role === 'admin'); }
+function applyRole() {
+  const admin = isAdmin();
+  document.querySelectorAll('.nav-item').forEach((b) => { if (ADMIN_TABS.includes(b.dataset.tab)) b.hidden = !admin; });
+  $('users-card').hidden = !(auth.login && auth.user && auth.user.role === 'admin');
+  if (!admin && ADMIN_TABS.some((t) => $('tab-' + t).classList.contains('active'))) switchTab('chat');
+}
+async function loadUsers() {
+  const tb = $('users-table').querySelector('tbody');
+  let data;
+  try { data = await studioFetch('GET', '/studio/v1/users'); } catch (e) { tb.replaceChildren(); toast('Users: ' + e.message, 'error'); return; }
+  const fixed = new Set(data.configured_admins || []);
+  tb.replaceChildren(...(data.users || []).map((u) => {
+    const tr = document.createElement('tr');
+    const td = (x) => { const c = document.createElement('td'); if (typeof x === 'string') c.textContent = x; else c.append(x); return c; };
+    const self = auth.user && u.username === auth.user.user;
+    const role = document.createElement('select');
+    for (const r of ['user', 'admin']) { const o = document.createElement('option'); o.value = r; o.textContent = r; role.append(o); }
+    role.value = u.role;
+    role.disabled = self || fixed.has(u.username);
+    if (fixed.has(u.username)) role.title = 'Admin set on the server (--studio-admin)';
+    role.addEventListener('change', () => patchUser(u.username, { role: role.value }));
+    const blocked = document.createElement('input');
+    blocked.type = 'checkbox';
+    blocked.checked = !!u.blocked;
+    blocked.disabled = self || fixed.has(u.username);
+    blocked.addEventListener('change', () => patchUser(u.username, { blocked: blocked.checked }));
+    tr.append(td(u.username), td(u.display), td(role), td(blocked), td(u.last_login ? new Date(u.last_login * 1000).toLocaleString() : '—'));
+    return tr;
+  }));
+}
+async function patchUser(name, change) {
+  try { await studioFetch('PATCH', '/studio/v1/users/' + encodeURIComponent(name), change); toast('Updated ' + name); }
+  catch (e) { toast(e.message, 'error'); }
+  loadUsers();
+}
+$('users-refresh').addEventListener('click', loadUsers);
+async function loadKeys() {
+  $('keys-card').hidden = false;
+  let data;
+  try { data = await studioFetch('GET', '/studio/v1/keys'); } catch (e) { toast('API keys: ' + e.message, 'error'); return; }
+  const keys = data.keys || [];
+  $('keys-empty').hidden = keys.length > 0;
+  $('keys-table').hidden = !keys.length;
+  const when = (t) => (t ? new Date(t * 1000).toLocaleString() : 'never');
+  $('keys-table').querySelector('tbody').replaceChildren(...keys.map((k) => {
+    const tr = document.createElement('tr');
+    for (const v of [k.name, k.prefix + '…', when(k.created), when(k.last_used)]) { const td = document.createElement('td'); td.textContent = v; tr.append(td); }
+    const td = document.createElement('td');
+    const b = document.createElement('button');
+    b.className = 'btn sm';
+    b.append(icon('trash', 'i sm'), 'Revoke');
+    b.addEventListener('click', async () => {
+      if (!confirm('Revoke "' + k.name + '"? Tools using it stop working at once.')) return;
+      try { await studioFetch('DELETE', '/studio/v1/keys/' + k.id); toast('Key revoked'); } catch (e) { toast(e.message, 'error'); }
+      loadKeys();
+    });
+    td.append(b);
+    tr.append(td);
+    return tr;
+  }));
+}
+$('key-new-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  let made;
+  try { made = await studioFetch('POST', '/studio/v1/keys', { name: $('key-new-name').value }); }
+  catch (err) { toast(err.message, 'error'); return; }
+  $('key-new-name').value = '';
+  state.newApiKey = made.key;
+  $('key-reveal-title').textContent = 'Key "' + made.name + '" created';
+  $('key-reveal-value').textContent = made.key;
+  $('key-reveal').hidden = false;
+  renderSnippets();
+  loadKeys();
+});
 async function reloadServerThreads() {
   if (store.mode === 'server') { try { await flushThreads(); } catch (_) {} }
   if (state.abortCtrl) state.abortCtrl.abort();
@@ -2137,14 +2534,15 @@ $('close-drawer-btn').addEventListener('click', () => setDrawer(false));
 
 const TABS = ['chat', 'playground', 'monitor', 'models', 'setup', 'settings'];
 function switchTab(tab) {
+  if (ADMIN_TABS.includes(tab) && !isAdmin()) tab = 'chat';
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === 'tab-' + tab));
   const hash = tab === 'chat' ? '' : '#' + tab;
   if (location.hash !== hash) history.replaceState(null, '', location.pathname + location.search + hash);
   if (tab === 'models') loadModels();
-  if (tab === 'setup') renderSnippets();
+  if (tab === 'setup') { renderSnippets(); if (auth.login && auth.user) loadKeys(); }
   if (tab === 'monitor') { pollStatus(); loadHardware(); }
-  if (tab === 'settings') renderSettingsInfo();
+  if (tab === 'settings') { renderSettingsInfo(); if (!$('users-card').hidden) loadUsers(); }
   if (tab === 'playground' && !state.consoleInit) { state.consoleInit = true; setConsoleEndpoint(0); }
   if (MOBILE.matches) setSidebar(false);
 }
@@ -2250,7 +2648,7 @@ async function loadServerThreads() {
       store.mode = 'auth';
       state.threads = [];
       showFirstThread();
-      toast('Enter the API key to load your chat history');
+      if (!auth.login) toast('Enter the API key to load your chat history');
       return;
     }
     toast('Server chat history unavailable (' + e.message + ') — using browser storage', 'error');
@@ -3887,11 +4285,11 @@ async function pollStatus() {
     const hitPct = totalLookups > 0 ? Math.round((hits / totalLookups) * 100) : 0;
 
     $('sb-accel').textContent = s.backend?.kind || 'local';
-    $('sb-vram').textContent = Math.round((hw.usableVramMb || 0) / 1024) + ' GB usable VRAM';
+    $('sb-vram').textContent = s.limited ? '' : Math.round((hw.usableVramMb || 0) / 1024) + ' GB usable VRAM';
     $('sb-kv-pill').textContent = totalLookups > 0 ? hitPct + '% KV' : '';
     const modelState = tm?.modelState || 'idle';
     setStateChip(modelState);
-    if (state.monitorPaused) return;
+    if (state.monitorPaused || s.limited) return;
 
     // 1. State strip & progress bar
     document.querySelectorAll('#monitor-state-pills .state-pill').forEach((p) => {
@@ -4506,10 +4904,77 @@ $('con-curl').addEventListener('click', () => {
 });
 
 // ═════════════════════════════ Setup snippets ═════════════════════════════
+// The key shown in the examples: a key just created on this page, else a placeholder.
+function exampleKey() {
+  if (state.newApiKey) return state.newApiKey;
+  if (auth.login) return 'cmod_YOUR_KEY';
+  return auth.key ? 'YOUR_API_KEY' : 'local-dev';
+}
 function renderSnippets() {
   const origin = window.location.origin;
   const m = state.activeModel || 'gemma-4-26b-a4b';
-  const key = auth.key ? '$CMOD_API_KEY' : 'local-dev';
+  const ctx = state.maxModelLen || 32768;
+  const out = Math.min(8192, Math.floor(ctx / 4));
+  const realKey = exampleKey();
+  const key = auth.key && !auth.login ? '$CMOD_API_KEY' : realKey;
+  document.querySelectorAll('.snip-model').forEach((e) => { e.textContent = m; });
+  $('snippet-opencode-env').textContent = `export CMOD_API_KEY="${realKey}"`;
+  $('snippet-opencode').textContent = JSON.stringify({
+    $schema: 'https://opencode.ai/config.json',
+    provider: {
+      cmod: {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'cmod',
+        options: { baseURL: origin + '/v1', apiKey: '{env:CMOD_API_KEY}' },
+        models: { [m]: { name: m + ' (cmod)', limit: { context: ctx, output: out } } },
+      },
+    },
+    model: 'cmod/' + m,
+  }, null, 2);
+  $('snippet-claude').textContent = JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: origin,
+      ANTHROPIC_AUTH_TOKEN: realKey,
+      ANTHROPIC_MODEL: m,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: m,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: m,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: m,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    },
+  }, null, 2);
+  $('snippet-claude-shell').textContent =
+`ANTHROPIC_BASE_URL=${origin} \\
+ANTHROPIC_AUTH_TOKEN=${key} \\
+ANTHROPIC_MODEL=${m} \\
+ANTHROPIC_DEFAULT_HAIKU_MODEL=${m} \\
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \\
+claude`;
+  $('snippet-continue').textContent =
+`name: cmod
+version: 1.0.0
+schema: v1
+models:
+  - name: ${m} (cmod)
+    provider: openai
+    model: ${m}
+    apiBase: ${origin}/v1
+    apiKey: ${realKey}
+    defaultCompletionOptions:
+      contextLength: ${ctx}
+      maxTokens: ${out}
+    roles: [chat, edit, apply]`;
+  $('snippet-cline').textContent =
+`API Provider    OpenAI Compatible
+Base URL        ${origin}/v1
+API Key         ${realKey}
+Model ID        ${m}
+Context window  ${ctx}`;
+  $('snippet-aider').textContent =
+`python -m pip install aider-install && aider-install   # once
+
+aider --openai-api-base ${origin}/v1 \\
+      --openai-api-key ${realKey} \\
+      --model openai/${m}`;
   $('ep-openai').textContent = origin + '/v1';
   $('ep-anthropic').textContent = origin;
   $('snippet-zed').textContent = JSON.stringify({
@@ -4529,19 +4994,15 @@ function renderSnippets() {
       },
     },
   }, null, 2);
-  $('snippet-claude').textContent =
-`ANTHROPIC_BASE_URL=${origin} \\
-ANTHROPIC_AUTH_TOKEN=${key} \\
-ANTHROPIC_MODEL=${m} \\
-claude`;
+  const useEnv = !!auth.key || auth.login;
   $('snippet-curl').textContent =
-`curl -N ${origin}/v1/chat/completions \\${auth.key ? '\n  -H "Authorization: Bearer $CMOD_API_KEY" \\' : ''}
+`${auth.login ? 'export CMOD_API_KEY="' + realKey + '"\n\n' : ''}curl -N ${origin}/v1/chat/completions \\${useEnv ? '\n  -H "Authorization: Bearer $CMOD_API_KEY" \\' : ''}
   -H "Content-Type: application/json" \\
   -d '{"model":"${m}","stream":true,"temperature":0.6,"messages":[{"role":"user","content":"Hello!"}]}'`;
   $('snippet-python').textContent =
 `from openai import OpenAI
 
-client = OpenAI(base_url="${origin}/v1", api_key=${auth.key ? 'os.environ["CMOD_API_KEY"]' : '"local-dev"'})
+client = OpenAI(base_url="${origin}/v1", api_key=${useEnv ? 'os.environ["CMOD_API_KEY"]' : '"local-dev"'})
 
 stream = client.chat.completions.create(
     model="${m}",
@@ -4549,11 +5010,11 @@ stream = client.chat.completions.create(
     stream=True,
 )
 for chunk in stream:
-    print(chunk.choices[0].delta.content or "", end="", flush=True)`.replace('from openai', auth.key ? 'import os\nfrom openai' : 'from openai');
+    print(chunk.choices[0].delta.content or "", end="", flush=True)`.replace('from openai', useEnv ? 'import os\nfrom openai' : 'from openai');
   $('snippet-node').textContent =
 `import OpenAI from "openai";
 
-const client = new OpenAI({ baseURL: "${origin}/v1", apiKey: ${auth.key ? 'process.env.CMOD_API_KEY' : '"local-dev"'} });
+const client = new OpenAI({ baseURL: "${origin}/v1", apiKey: ${useEnv ? 'process.env.CMOD_API_KEY' : '"local-dev"'} });
 
 const stream = await client.chat.completions.create({
   model: "${m}",
@@ -4564,9 +5025,9 @@ for await (const chunk of stream) {
   process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
 }`;
   $('snippet-anthropic').textContent =
-`${auth.key ? 'import os\n' : ''}import anthropic
+`${useEnv ? 'import os\n' : ''}import anthropic
 
-client = anthropic.Anthropic(base_url="${origin}", api_key=${auth.key ? 'os.environ["CMOD_API_KEY"]' : '"local-dev"'})
+client = anthropic.Anthropic(base_url="${origin}", api_key=${useEnv ? 'os.environ["CMOD_API_KEY"]' : '"local-dev"'})
 
 with client.messages.stream(
     model="${m}",
@@ -4863,12 +5324,16 @@ renderConsoleSelect();
 applyParamUI();
 setAuthState('unknown');
 updateSendState();
-initStore().then(() => {
+initAuth().then(() => {
+  applyRole();
+  setAuthState(auth.state);
+  pollStatus();
+  return initStore();
+}).then(() => {
   updateSendState();
   loadWebStatus();
   if (TABS.includes(initialTab) && initialTab !== 'chat') switchTab(initialTab);
 });
-pollStatus();
 setInterval(() => {
   if (document.hidden) return;
   state.tick++;
