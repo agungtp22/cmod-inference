@@ -1590,8 +1590,9 @@ __device__ __forceinline__ void attn_gqa8_tc_body(const float* __restrict__ q, c
 // Prompt rows of one sequence, as attn_gqa8_rows_partial: grid (n_head_kv, n_split, rows), block 128.
 extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_rows_partial(const float* q, ulong qs,
         const ushort* k_cache, const ushort* v_cache, float* partial, uint n_heads, uint n_head_kv, uint max_seq,
-        const uint* sel, ulong sel_stride, uint sel_on, uint kp, uint n_top, uint pos0, float scale, const uint* pt,
-        uint page_shift) {
+        const uint* sel, ulong sel_stride, uint sel_on, uint kp, uint n_top, uint pos0_arg, float scale, const uint* pt,
+        uint page_shift, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.z, pos = pos0 + r;
     const bool use_sel = sel_on && kp > 0 && (pos + 1) / kp > n_top;
     const uint n_pos = use_sel ? n_top * kp + (pos + 1) % kp : pos + 1;
@@ -1604,7 +1605,8 @@ extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_rows_partial(cons
 extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_q8_rows_partial(const float* q, ulong qs,
         const i8* k_cache, const ushort* k_scale, const i8* v_cache, const ushort* v_scale, float* partial,
         uint n_heads, uint n_head_kv, uint max_seq, const uint* sel, ulong sel_stride, uint sel_on, uint kp,
-        uint n_top, uint pos0, float scale, const uint* pt, uint page_shift) {
+        uint n_top, uint pos0_arg, float scale, const uint* pt, uint page_shift, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.z, pos = pos0 + r;
     const bool use_sel = sel_on && kp > 0 && (pos + 1) / kp > n_top;
     const uint n_pos = use_sel ? n_top * kp + (pos + 1) % kp : pos + 1;
@@ -1816,7 +1818,8 @@ __device__ __forceinline__ void attn_gqa8_tc_body2(const float* __restrict__ q0,
 // Packed 2-row dense causal kernels: grid (n_head_kv, n_split, pairs), block 128.
 extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_rows2_partial(const float* q, ulong qs,
         const ushort* k_cache, const ushort* v_cache, float* partial, uint n_heads, uint n_head_kv, uint max_seq,
-        uint pos0, float scale, const uint* pt, uint page_shift) {
+        uint pos0_arg, float scale, const uint* pt, uint page_shift, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.z * 2, n_pos0 = pos0 + r + 1, n_pos1 = n_pos0 + 1;
     const uint per_split = max(1u, (n_pos1 + gridDim.y - 1) / gridDim.y);
     const ulong p_stride = (ulong)n_heads * gridDim.y * 258;
@@ -1827,7 +1830,9 @@ extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_rows2_partial(con
 
 extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_q8_rows2_partial(const float* q, ulong qs,
         const i8* k_cache, const ushort* k_scale, const i8* v_cache, const ushort* v_scale, float* partial,
-        uint n_heads, uint n_head_kv, uint max_seq, uint pos0, float scale, const uint* pt, uint page_shift) {
+        uint n_heads, uint n_head_kv, uint max_seq, uint pos0_arg, float scale, const uint* pt, uint page_shift,
+        const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.z * 2, n_pos0 = pos0 + r + 1, n_pos1 = n_pos0 + 1;
     const uint per_split = max(1u, (n_pos1 + gridDim.y - 1) / gridDim.y);
     const ulong p_stride = (ulong)n_heads * gridDim.y * 258;

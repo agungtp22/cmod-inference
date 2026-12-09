@@ -3186,3 +3186,74 @@ fn bench_qwen4_layer_parts() {
     }
     let _ = ShexpFused { w: 0, gate_off: 0, up_off: 0, down_off: 0, mid: 0, down_out: 0 };
 }
+
+/// Device-side `d_pos` cached CUDA graph replay of QSA decode ops (`qsa_split_rows`,
+/// `head_norm_rope_rows`, `kv_store_q8_rows`, `gqa_attention_q8_rows`) matches direct launches
+/// bit-for-bit across advancing positions.
+#[test]
+fn dpos_qsa_graph_matches_direct() {
+    let Some(d) = dev() else { return };
+    let (nh, nkv, hd, max_seq, rows) = (16usize, 2usize, 256usize, 512usize, 2usize);
+    let qd = nh * hd;
+    let kvd = nkv * hd;
+    let qnorm = f32_bytes(&rnd(hd, 301));
+    let knorm = f32_bytes(&rnd(hd, 302));
+    let mut wb = qnorm;
+    let knoff = wb.len() as u64;
+    wb.extend_from_slice(&knorm);
+    let w = d.upload_u8(&wb).unwrap();
+    let k_a = d.alloc_u8(nkv * max_seq * hd).unwrap();
+    let ks_a = d.alloc_u16(nkv * max_seq * (hd / 32)).unwrap();
+    let v_a = d.alloc_u8(nkv * max_seq * hd).unwrap();
+    let vs_a = d.alloc_u16(nkv * max_seq * (hd / 32)).unwrap();
+    let k_b = d.alloc_u8(nkv * max_seq * hd).unwrap();
+    let ks_b = d.alloc_u16(nkv * max_seq * (hd / 32)).unwrap();
+    let v_b = d.alloc_u8(nkv * max_seq * hd).unwrap();
+    let vs_b = d.alloc_u16(nkv * max_seq * (hd / 32)).unwrap();
+    let q_full = d.alloc_f32(rows * 2 * qd).unwrap();
+    let q_a = d.alloc_f32(rows * qd).unwrap();
+    let g_a = d.alloc_f32(rows * qd).unwrap();
+    let kk_a = d.alloc_f32(rows * kvd).unwrap();
+    let vv_a = d.alloc_f32(rows * kvd).unwrap();
+    let out_a = d.alloc_f32(rows * qd).unwrap();
+    let q_b = d.alloc_f32(rows * qd).unwrap();
+    let g_b = d.alloc_f32(rows * qd).unwrap();
+    let kk_b = d.alloc_f32(rows * kvd).unwrap();
+    let vv_b = d.alloc_f32(rows * kvd).unwrap();
+    let out_b = d.alloc_f32(rows * qd).unwrap();
+    let scale = 1.0 / (hd as f32).sqrt();
+    let key = 0x5A5A_0001u64;
+    d.reserve_attn_partial(nh as u32, hd as u32).unwrap();
+    for step in 0..5u32 {
+        let pos0 = step * rows as u32;
+        let qf = rnd(rows * 2 * qd, 400 + step as u64);
+        let kh = rnd(rows * kvd, 500 + step as u64);
+        let vh = rnd(rows * kvd, 600 + step as u64);
+        d.htod_f32(&qf, &q_full).unwrap();
+        d.htod_f32(&kh, &kk_a).unwrap();
+        d.htod_f32(&vh, &vv_a).unwrap();
+        d.htod_f32(&kh, &kk_b).unwrap();
+        d.htod_f32(&vh, &vv_b).unwrap();
+        // A: cached graph with device-side d_pos (captured once at step 0, replayed for steps 1..4)
+        d.write_dpos(pos0).unwrap();
+        if !d.launch_cached_graph(key).unwrap() {
+            d.set_dpos_mode(true, 4, 0);
+            d.capture_begin().unwrap();
+            d.qsa_split_rows(&q_full, (2 * qd) as u64, &w, 0, &q_a, qd as u64, &g_a, qd as u64, nh as u32, hd as u32, pos0, 64, 1e6, 1e-6, rows as u32).unwrap();
+            d.head_norm_rope_rows(&kk_a, kvd as u64, &w, Some(knoff), nkv as u32, hd as u32, pos0, 1e6, 1e-6, true, 64, rows as u32).unwrap();
+            d.kv_store_q8_rows(&kk_a, &vv_a, kvd as u64, &k_a, &ks_a, &v_a, &vs_a, nkv as u32, hd as u32, max_seq as u32, pos0, None, rows as u32).unwrap();
+            assert!(d.gqa_attention_q8_rows(&q_a, qd as u64, &k_a, &ks_a, &v_a, &vs_a, &out_a, qd as u64, nh as u32, nkv as u32, hd as u32, max_seq as u32, None, pos0, rows as u32, scale, None).unwrap());
+            d.set_dpos_mode(false, 0, 0);
+            d.capture_end_launch(key).unwrap();
+        }
+        // B: direct non-graph launch with same n_split=4
+        d.set_dpos_mode(true, 4, 0);
+        d.write_dpos(pos0).unwrap();
+        d.qsa_split_rows(&q_full, (2 * qd) as u64, &w, 0, &q_b, qd as u64, &g_b, qd as u64, nh as u32, hd as u32, pos0, 64, 1e6, 1e-6, rows as u32).unwrap();
+        d.head_norm_rope_rows(&kk_b, kvd as u64, &w, Some(knoff), nkv as u32, hd as u32, pos0, 1e6, 1e-6, true, 64, rows as u32).unwrap();
+        d.kv_store_q8_rows(&kk_b, &vv_b, kvd as u64, &k_b, &ks_b, &v_b, &vs_b, nkv as u32, hd as u32, max_seq as u32, pos0, None, rows as u32).unwrap();
+        assert!(d.gqa_attention_q8_rows(&q_b, qd as u64, &k_b, &ks_b, &v_b, &vs_b, &out_b, qd as u64, nh as u32, nkv as u32, hd as u32, max_seq as u32, None, pos0, rows as u32, scale, None).unwrap());
+        d.set_dpos_mode(false, 0, 0);
+        assert_bits(&format!("dpos qsa out step {step}"), &down(&d, &out_a, rows * qd), &down(&d, &out_b, rows * qd));
+    }
+}

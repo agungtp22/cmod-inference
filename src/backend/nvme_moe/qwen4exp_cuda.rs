@@ -717,16 +717,25 @@ mod imp {
                 let t0 = Instant::now();
                 let data = mm.as_slice();
                 const CHUNK: usize = 16 << 20;
+                const AHEAD: usize = 4 * CHUNK;
+                let advise = |start: usize, len: usize| {
+                    if len == 0 { return; }
+                    unsafe {
+                        let ptr = data.as_ptr().add(start) as *mut libc::c_void;
+                        let aligned = (ptr as usize) & !4095usize;
+                        let alen = len + ((ptr as usize) - aligned);
+                        libc::madvise(aligned as *mut libc::c_void, alen, libc::MADV_WILLNEED);
+                    }
+                };
+                // Prefetch 64 MiB ahead of the PTE-touch cursor so NVMe I/O pipelines cleanly.
+                advise(0, data.len().min(AHEAD));
                 let mut off = 0usize;
                 let mut acc = 0u8;
                 while off < data.len() {
                     let len = (data.len() - off).min(CHUNK);
-                    unsafe {
-                        // Prefetch next chunk asynchronously into page cache before faulting PTEs.
-                        let ptr = data.as_ptr().add(off) as *mut libc::c_void;
-                        let aligned = (ptr as usize) & !4095usize;
-                        let alen = len + ((ptr as usize) - aligned);
-                        libc::madvise(aligned as *mut libc::c_void, alen, libc::MADV_WILLNEED);
+                    let pf = off + AHEAD;
+                    if pf < data.len() {
+                        advise(pf, (data.len() - pf).min(CHUNK));
                     }
                     let mut p = off;
                     let end = off + len;
@@ -990,6 +999,12 @@ mod imp {
         *V.get_or_init(|| std::env::var("CMOD_HC_Q8").map_or(true, |v| v != "0"))
     }
 
+    /// Full-stage zero-capture CUDA graphs using device-side `d_pos` for QSA + MTP (`CMOD_STAGE_DPOS=0` disables).
+    fn stage_dpos_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_STAGE_DPOS").map_or(true, |v| v != "0"))
+    }
+
     fn is_hc_q8_candidate(name: &str, info: &GgufTensorInfo) -> bool {
         hc_q8_on()
             && matches!(info.ggml_type, GgmlType::BF16 | GgmlType::F16)
@@ -1003,6 +1018,8 @@ mod imp {
                 || name.ends_with(".hc_ffn_down.weight")
                 || name.ends_with(".hc_ffn_inject.weight")
                 || name.ends_with(".hc_ffn_up.weight")
+                || name.ends_with(".indexer.q_proj.weight")
+                || name.ends_with(".indexer.k_proj.weight")
                 || name == "output_hc_down.weight"
                 || name == "output_hc_up.weight")
     }
@@ -2777,7 +2794,7 @@ mod imp {
                 t1 += 1;
             }
             let run = (t1 - t0) as u32;
-            if run >= QSA_ROWS_MIN && slots[r.slot].mm.is_none() && qsa_rows_on() {
+            if (run >= QSA_ROWS_MIN || m.dpos_active()) && slots[r.slot].mm.is_none() && qsa_rows_on() {
                 let Some(st) = slots[r.slot].indexer[l].as_ref() else {
                     bail!("layer {l}: slot {} tanpa cache indexer", r.slot);
                 };
@@ -3114,14 +3131,16 @@ mod imp {
                     let run = (t1 - t0) as u32;
                     // Also batch MTP verify runs (run >= 2): packs 2 rows per Tensor Core MMA
                     // (halves KV reads and QSA kernel launches on decode & prefill).
-                    if run >= 2 && slots[r.slot].mm.is_none() && qsa_rows_on() {
+                    if (run >= 2 || m.dpos_active()) && slots[r.slot].mm.is_none() && qsa_rows_on() {
                         let (LayerRuntimeState::Qsa, Some(pool)) = (&slots[r.slot].layers[l], &inner.kv_pool[l]) else {
                             bail!("Mismatch runtime state untuk layer {l}");
                         };
                         let pages = Some(KvPages { table: at(&inner.kv_pt[layer.gpu], r.slot * kv_max_pages(hp)).0, shift: KV_PAGE_SHIFT });
                         let (qd, kvd) = (d.q_dim as u64, d.kv_dim as u64);
                         let sel = match (indexer, hp.indexer.as_ref()) {
-                            (Some(_), Some(ip)) => Some((row(&b.idx_sel, t0, d.max_sel).addr(), d.max_sel as u64, ip.kpool as u32, ip.n_top_pools() as u32)),
+                            (Some(_), Some(ip)) if IndexerState::needs_selection(ip, rows[t1 - 1].pos) => {
+                                Some((row(&b.idx_sel, t0, d.max_sel).addr(), d.max_sel as u64, ip.kpool as u32, ip.n_top_pools() as u32))
+                            }
                             _ => None,
                         };
                         let q = row(&b.qsa_q, t0, d.q_dim);
@@ -3537,17 +3556,24 @@ mod imp {
             let mut sprof_gpu_ms = [0.0f64; 4];
             let mut sprof_hop_ms = 0.0f64;
             let mut t_stage = t_sprof0;
-            // Single-sequence decode/verify steps: contiguous GDN layer runs on one GPU have zero
-            // dependence on token position, so we capture each run once per (l0, l1, slot, cur, r0, nm)
-            // and replay with a single `cuGraphLaunch` (eliminates 30 captures + 30 graph updates/step!).
-            let gdn_replay_slot = (gdn_cached_graph_on()
+            // Single-sequence decode/verify steps:
+            // - With `stage_dpos_on` (default): capture ALL contiguous routed layers on a GPU
+            //   (both GDN and QSA!) into ONE cached CUgraphExec using device-side `d_pos` (4-byte
+            //   async HtoD) + power-of-2 bucketed `n_split`/`idx_nvis` -> 1 `cuGraphLaunch` per GPU!
+            // - Fallback (`CMOD_STAGE_DPOS=0`): cache contiguous GDN layer runs only.
+            let stage_dpos_on = stage_dpos_on();
+            let single_seq_consec = gdn_cached_graph_on()
                 && graphs_ok()
                 && nm <= graph_max_rows()
                 && !mrows.is_empty()
                 && mrows.iter().all(|r| r.slot == mrows[0].slot)
                 && slots[mrows[0].slot].mm.is_none()
-                && ri_slice.iter().enumerate().all(|(i, &v)| v == i))
-            .then_some(mrows[0].slot);
+                && ri_slice.iter().enumerate().all(|(i, &v)| v == i);
+            let consec_pos = single_seq_consec
+                && mrows.windows(2).all(|w| w[1].pos == w[0].pos + 1);
+            let full_stage_slot = (stage_dpos_on && qsa_rows_on() && consec_pos && nm <= 4)
+                .then_some(mrows[0].slot);
+            let gdn_replay_slot = single_seq_consec.then_some(mrows[0].slot);
             let mut l = 0usize;
             while l < n_layer {
                 let layer = &inner.layers[l];
@@ -3564,6 +3590,80 @@ mod imp {
                     } else {
                         hop_rows(inner, cur, layer.gpu, r0, nm)?;
                         cur = layer.gpu;
+                    }
+                }
+                if let Some(slot0) = full_stage_slot {
+                    let g = &inner.gpus[cur];
+                    let is_routed = |idx: usize| -> bool {
+                        let ly = &inner.layers[idx];
+                        ly.gpu == cur && g.routed.as_ref().is_some_and(|r| r.has_layer(ly.layer_idx))
+                    };
+                    if is_routed(l) {
+                        let l0 = l;
+                        let mut l1 = l + 1;
+                        while l1 < n_layer && is_routed(l1) {
+                            l1 += 1;
+                        }
+                        let has_qsa = (l0..l1).any(|idx| matches!(inner.layers[idx].attn, LayerAttnKind::Qsa { .. }));
+                        let st_cur = slots[slot0].cur;
+                        let (sel_flag, attn_split, idx_nvis) = if has_qsa {
+                            let pos0 = mrows[0].pos;
+                            let last = pos0 + nm as u32 - 1;
+                            let (sf, iv, longest) = match hp.indexer.as_ref() {
+                                Some(ip) if IndexerState::needs_selection(ip, last) => {
+                                    let nv = ((last + 1) / ip.kpool as u32).next_power_of_two().max(64);
+                                    (1u64, nv, ((ip.n_top_pools() * ip.kpool + ip.kpool) as u32).max(1))
+                                }
+                                _ => (0u64, 0u32, last + 1),
+                            };
+                            let max_sp = (256u32 / (nm as u32).max(1)).clamp(1, 64);
+                            let sp = if longest <= 512 { 4 } else if longest <= 2048 { 16 } else { 64 }.min(max_sp);
+                            g.dev.write_dpos(pos0)?;
+                            (sf, sp, iv)
+                        } else {
+                            (0u64, 0u32, 0u32)
+                        };
+                        let sp_b = if attn_split > 0 { attn_split.trailing_zeros() as u64 } else { 0 };
+                        let iv_b = if idx_nvis > 0 { idx_nvis.trailing_zeros() as u64 } else { 0 };
+                        let key = (5u64 << 60)
+                            | (((l0 as u64) & 0xff) << 52)
+                            | (((l1 as u64) & 0xff) << 44)
+                            | (((slot0 as u64) & 0xff) << 36)
+                            | (((st_cur as u64) & 0x0f) << 32)
+                            | (((r0 as u64) & 0xfff) << 20)
+                            | (sel_flag << 19)
+                            | ((sp_b & 7) << 16)
+                            | ((iv_b & 15) << 12)
+                            | (nm as u64);
+                        if !g.dev.launch_cached_graph(key)? {
+                            g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
+                            if sel_flag != 0 {
+                                g.dev.reserve_idx_scores()?;
+                            }
+                            if has_qsa {
+                                g.dev.set_dpos_mode(true, attn_split, idx_nvis);
+                            }
+                            g.dev.capture_begin()?;
+                            let mut cap_res = Ok(());
+                            for li in l0..l1 {
+                                if let Err(e) = encode_layer_rows(inner, &inner.layers[li], mrows, ri_slice, r0, slots, host) {
+                                    cap_res = Err(e);
+                                    break;
+                                }
+                            }
+                            if has_qsa {
+                                g.dev.set_dpos_mode(false, 0, 0);
+                            }
+                            match cap_res {
+                                Ok(()) => g.dev.capture_end_launch(key)?,
+                                Err(e) => {
+                                    g.dev.capture_abort();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        l = l1;
+                        continue;
                     }
                 }
                 if let Some(slot0) = gdn_replay_slot {
@@ -3868,23 +3968,101 @@ mod imp {
             if !lsel.is_empty() && n_keep + lsel.len() > STEP_ROWS.min(inner.logit_rows) {
                 bail!("MTP: {} baris draft > kapasitas", n_keep + lsel.len());
             }
-            let use_batched_emb = n >= 4 && CudaMoeDevice::supports_embed_rows(inner.tok_embd_type, hp.n_embd);
+            let capture_mtp = mtp_graph_on()
+                && graphs_ok()
+                && n <= graph_max_rows()
+                && g.routed.as_ref().is_some_and(|r| r.has_layer(mt.layer.layer_idx));
+            let stage_dpos_on = stage_dpos_on();
+            let lb = grp.lt_base;
+            let nl = lsel.len();
+            // Zero-capture cached MTP graph using embed_rows + device-side d_pos (eliminates
+            // cuStreamBeginCapture + cuGraphExecUpdate_v2 on every MTP draft step!).
+            let mtp_hsrc_code = (|| -> Option<u64> {
+                if n > 4 { return None; }
+                let mut code = 0u64;
+                for (i, r) in chunk.iter().enumerate() {
+                    let nibble = match r.src {
+                        HSrc::Zero => 0u64,
+                        HSrc::Trunk(t) if t < 4 => 1 + t as u64,
+                        HSrc::Keep(k) if k < 4 => 5 + k as u64,
+                        _ => return None,
+                    };
+                    code |= nibble << (i * 4);
+                }
+                Some(code)
+            })();
+            let mtp_cached_info = if stage_dpos_on
+                && capture_mtp
+                && gdn_cached_graph_on()
+                && qsa_rows_on()
+                && n_keep == 0
+                && n >= 1
+                && n <= 4
+                && r0 % STEP_ROWS == 0
+                && CudaMoeDevice::supports_embed_rows(inner.tok_embd_type, hp.n_embd)
+                && chunk.iter().all(|r| r.slot == chunk[0].slot)
+                && slots[chunk[0].slot].mm.is_none()
+                && chunk.windows(2).all(|w| w[1].pos == w[0].pos + 1)
+            {
+                mtp_hsrc_code.map(|hc_code| {
+                    let slot0 = chunk[0].slot;
+                    let pos0 = chunk[0].pos;
+                    let last = pos0 + n as u32 - 1;
+                    let (sf, iv, longest) = match hp.indexer.as_ref() {
+                        Some(ip) if IndexerState::needs_selection(ip, last) => {
+                            let nv = ((last + 1) / ip.kpool as u32).next_power_of_two().max(64);
+                            (1u64, nv, ((ip.n_top_pools() * ip.kpool + ip.kpool) as u32).max(1))
+                        }
+                        _ => (0u64, 0u32, last + 1),
+                    };
+                    let max_sp = (256u32 / (n as u32).max(1)).clamp(1, 64);
+                    let sp = if longest <= 512 { 4 } else if longest <= 2048 { 16 } else { 64 }.min(max_sp);
+                    let sp_b = sp.trailing_zeros() as u64;
+                    let iv_b = if iv > 0 { iv.trailing_zeros() as u64 } else { 0 };
+                    let mut lmask = 0u64;
+                    for &j in &lsel { lmask |= 1u64 << j; }
+                    let r0_grp = (r0 / STEP_ROWS) as u64;
+                    let mkey = (6u64 << 60)
+                        | (((slot0 as u64) & 0xff) << 52)
+                        | ((r0_grp & 0x0f) << 48)
+                        | (hc_code << 32)
+                        | ((lmask & 0x0f) << 24)
+                        | (sf << 23)
+                        | ((sp_b & 7) << 20)
+                        | ((iv_b & 15) << 16)
+                        | (n as u64);
+                    (mkey, pos0, sf, sp, iv)
+                })
+            } else {
+                None
+            };
+            let use_batched_emb = (n >= 4 || mtp_cached_info.is_some())
+                && CudaMoeDevice::supports_embed_rows(inner.tok_embd_type, hp.n_embd);
             if use_batched_emb {
                 let ids: Vec<u32> = chunk.iter().map(|r| r.tok).collect();
                 // SAFETY: group region `r0..r0+n` is owned by this group on `worker_loop`.
                 unsafe { g.tok_ids_pin.write_region(r0, &ids) };
                 m.htod_pinned_async(&g.tok_ids_pin, r0, n, &at(&g.tok_ids_dev, r0))?;
             }
-            let capture_mtp = mtp_graph_on()
-                && graphs_ok()
-                && n <= graph_max_rows()
-                && g.routed.as_ref().is_some_and(|r| r.has_layer(mt.layer.layer_idx));
-            if capture_mtp {
+            if let Some((mkey, pos0, sf, sp, iv)) = mtp_cached_info {
+                m.write_dpos(pos0)?;
+                if m.launch_cached_graph(mkey)? {
+                    if !lsel.is_empty() {
+                        m.dtoh_pinned_async(&row(&g.bufs.topk_i, lb, LOGITS_TOPK), &grp.top_i, n_keep * LOGITS_TOPK, nl * LOGITS_TOPK)?;
+                        n_keep += nl;
+                    }
+                    continue;
+                }
+                m.reserve_attn_partial(hp.n_head, hp.head_dim)?;
+                if sf != 0 {
+                    m.reserve_idx_scores()?;
+                }
+                m.set_dpos_mode(true, sp, iv);
+                m.capture_begin()?;
+            } else if capture_mtp {
                 m.reserve_attn_partial(hp.n_head, hp.head_dim)?;
                 m.capture_begin()?;
             }
-            let lb = grp.lt_base;
-            let nl = lsel.len();
             let body: Result<()> = (|| {
                 // Coalesce contiguous HSrc::Trunk / Keep runs into a single dtod_f32 (avoids 512 tiny
                 // memcpy launches per prefill chunk that overflow the GPU stream pushbuffer).
@@ -3960,7 +4138,16 @@ mod imp {
                 }
                 Ok(())
             })();
-            if capture_mtp {
+            if let Some((mkey, _, _, _, _)) = mtp_cached_info {
+                m.set_dpos_mode(false, 0, 0);
+                match body {
+                    Ok(()) => m.capture_end_launch(mkey)?,
+                    Err(e) => {
+                        m.capture_abort();
+                        return Err(e);
+                    }
+                }
+            } else if capture_mtp {
                 match body {
                     Ok(()) => m.capture_end_launch((2u64 << 60) | ((n as u64) << 8) | (nl as u64))?,
                     Err(e) => {

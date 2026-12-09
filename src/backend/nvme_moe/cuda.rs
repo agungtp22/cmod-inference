@@ -613,6 +613,8 @@ const KERNELS: &[&str] = &[
     "matvec_q6_k_multi_dd2_gu_sh",
     "matvec_q6_k_multi_dd_sh",
     "matvec_q6_k_multi_dd2_sh",
+    "matvec_q6_k_multi_dd2_r2",
+    "matvec_q6_k_multi_dd2_sh_r2",
     "matvec_q8_0_multi",
     "matvec_q4_k",
     "matvec_q4_k_seg",
@@ -1028,6 +1030,13 @@ pub struct CudaMoeDevice {
     idx_rows_scores: Mutex<Option<CudaSlice<f32>>>,
     /// Instantiated CUDA graphs by caller key (see `capture_end_launch`).
     graphs: Mutex<HashMap<u64, GraphExec>>,
+    /// Device-side 1-word `pos0` buffer + 16-slot pinned staging ring for zero-capture QSA CUDA graphs.
+    d_pos_dev: CudaSlice<u32>,
+    d_pos_pin: PinnedBuf<u32>,
+    d_pos_ring: std::sync::atomic::AtomicUsize,
+    d_pos_override: std::sync::atomic::AtomicU64,
+    attn_split_override: std::sync::atomic::AtomicU32,
+    idx_nvis_override: std::sync::atomic::AtomicU32,
 }
 
 /// An instantiated CUDA graph, destroyed on drop.
@@ -1163,6 +1172,18 @@ impl CudaMoeDevice {
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
             .unwrap_or(0)
             .max(0) as usize;
+        let d_pos_dev = stream
+            .alloc_zeros::<u32>(1)
+            .map_err(|e| anyhow!("alokasi d_pos_dev gagal: {e:?}"))?;
+        let d_pos_pin = {
+            let bytes = 16 * std::mem::size_of::<u32>();
+            let ptr = unsafe {
+                cudarc::driver::result::malloc_host(bytes, cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE)
+            }
+            .map_err(|e| anyhow!("alokasi d_pos_pin gagal: {e:?}"))? as *mut u32;
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, bytes) };
+            PinnedBuf { ptr, len: 16 }
+        };
         Ok(Self {
             stream,
             name,
@@ -1180,6 +1201,12 @@ impl CudaMoeDevice {
             splitk_part: Mutex::new(None),
             q8_scratch: Mutex::new(None),
             graphs: Mutex::new(HashMap::new()),
+            d_pos_dev,
+            d_pos_pin,
+            d_pos_ring: std::sync::atomic::AtomicUsize::new(0),
+            d_pos_override: std::sync::atomic::AtomicU64::new(0),
+            attn_split_override: std::sync::atomic::AtomicU32::new(0),
+            idx_nvis_override: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -1793,12 +1820,35 @@ impl CudaMoeDevice {
             }),
         }
         let (rows, doff, one, ffs, ya, es) = (embd, d_off as u64, 1u32, ff as u64, r.down.addr(), embd as u64);
+        let dd_r2 = {
+            static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            let en = *V.get_or_init(|| match std::env::var("CMOD_Q6K_DD_R2").ok().as_deref().map(str::trim) {
+                Some("0") | Some("off") => Some(false),
+                Some("1") | Some("on") => Some(true),
+                _ => None,
+            });
+            en.unwrap_or(true)
+                && d2
+                && down.ggml_type == GgmlType::Q6K
+                && ff <= 1024
+                && ha % 16 == 0
+                && ff % 4 == 0
+        };
+        let dn_cfg = if dd_r2 {
+            LaunchConfig {
+                grid_dim: (rows.div_ceil(2 * ROWS_PER_BLOCK), k * n_rows + ys, 1),
+                block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        } else {
+            cfg(rows)
+        };
         match shexp {
-            None => launch_k!(self, &kn(dq, ""), cfg(rows), |b| {
+            None => launch_k!(self, &kn(dq, if dd_r2 { "_r2" } else { "" }), dn_cfg, |b| {
                 b.arg(&r.table).arg(&base).arg(&r.sel_idx).arg(&ha).arg(&ffs).arg(&ya).arg(&es)
                     .arg(&rows).arg(&ff).arg(&doff).arg(&one);
             }),
-            Some(sh) => launch_k!(self, &kn(dq, "_sh"), cfg(rows), |b| {
+            Some(sh) => launch_k!(self, &kn(dq, if dd_r2 { "_sh_r2" } else { "_sh" }), dn_cfg, |b| {
                 b.arg(&r.table).arg(&base).arg(&r.sel_idx).arg(&ha).arg(&ffs).arg(&ya).arg(&es)
                     .arg(&rows).arg(&ff).arg(&doff).arg(&one)
                     .arg(&sh.w).arg(&sh.down_off).arg(&sh.mid).arg(&sh.down_out).arg(&ffs).arg(&es).arg(&n_rows);
@@ -3383,15 +3433,46 @@ impl CudaMoeDevice {
         });
         Ok(())
     }
+    /// Pre-allocates the indexer row-scores buffer before stream capture.
+    pub fn reserve_idx_scores(&self) -> Result<()> {
+        const BUDGET: usize = 1 << 20;
+        let mut guard = self.idx_rows_scores.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(self.alloc_f32(BUDGET)?);
+        }
+        Ok(())
+    }
+
+    /// Asynchronously updates the 1-word device `pos0` buffer used by zero-capture QSA CUDA graphs.
+    pub fn write_dpos(&self, pos0: u32) -> Result<()> {
+        let slot = self.d_pos_ring.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 15;
+        // SAFETY: 16-slot ring ensures disjoint pinned slots for back-to-back async HtoD copies.
+        unsafe { self.d_pos_pin.write_region(slot, &[pos0]) };
+        self.htod_pinned_async(&self.d_pos_pin, slot, 1, &self.d_pos_dev)
+    }
+
+    /// Enables/disables device-side `d_pos` mode for batched QSA/indexer kernels during graph capture.
+    pub fn set_dpos_mode(&self, on: bool, attn_split: u32, idx_nvis: u32) {
+        let addr = if on { self.d_pos_dev.addr() } else { 0 };
+        self.d_pos_override.store(addr, std::sync::atomic::Ordering::Relaxed);
+        self.attn_split_override.store(if on { attn_split } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        self.idx_nvis_override.store(if on { idx_nvis } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn dpos_active(&self) -> bool {
+        self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
     /// `qsa_split_q_gate_norm_rope` for `rows` prompt rows of one text sequence at plain
     /// positions `pos0..` (row strides in floats).
     pub fn qsa_split_rows(&self, q_full: &impl DevAddr, fs: u64, w: &CudaSlice<u8>, w_off: u64, q_out: &impl DevAddr,
                           qs: u64, gate_out: &impl DevAddr, gs: u64, n_heads: u32, head_dim: u32, pos0: u32, n_rot: u32,
                           rope_base: f32, eps: f32, rows: u32) -> Result<()> {
         let (fa, qa, ga) = (q_full.addr(), q_out.addr(), gate_out.addr());
+        let dpos = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         launch_k!(self, "qsa_split_q_gate_norm_rope_rows", cfg2(n_heads, rows, 256), |b| {
             b.arg(&fa).arg(&fs).arg(w).arg(&w_off).arg(&qa).arg(&qs).arg(&ga).arg(&gs).arg(&n_heads).arg(&head_dim)
-                .arg(&pos0).arg(&n_rot).arg(&rope_base).arg(&eps);
+                .arg(&pos0).arg(&n_rot).arg(&rope_base).arg(&eps).arg(&dpos);
         });
         Ok(())
     }
@@ -3403,9 +3484,10 @@ impl CudaMoeDevice {
         let off = w_off.unwrap_or(0);
         let rope = u32::from(apply_rope);
         let va = vec.addr();
+        let dpos = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         launch_k!(self, "head_norm_rope_neox_rows", cfg2(n_heads, rows, 256), |b| {
             b.arg(&va).arg(&vs).arg(w).arg(&off).arg(&has_w).arg(&n_heads).arg(&head_dim).arg(&pos0).arg(&rope_base)
-                .arg(&eps).arg(&rope).arg(&n_rot);
+                .arg(&eps).arg(&rope).arg(&n_rot).arg(&dpos);
         });
         Ok(())
     }
@@ -3416,9 +3498,10 @@ impl CudaMoeDevice {
         let (ka, va) = (k_src.addr(), v_src.addr());
         let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
         let len = n_head_kv * head_dim;
+        let dpos = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         launch_k!(self, "kv_store_f16_rows", cfg2(len.div_ceil(ELEM_BLOCK), rows, ELEM_BLOCK), |b| {
             b.arg(&ka).arg(&va).arg(&ks).arg(k_cache).arg(v_cache).arg(&n_head_kv).arg(&head_dim).arg(&max_seq)
-                .arg(&pos0).arg(&pt).arg(&sh);
+                .arg(&pos0).arg(&pt).arg(&sh).arg(&dpos);
         });
         Ok(())
     }
@@ -3443,6 +3526,8 @@ impl CudaMoeDevice {
         let (sel_a, sel_s, kp, n_top) = sel.unwrap_or((self.iq3s_grid.addr(), 0, 0, 0));
         let sel_on = u32::from(sel.is_some());
         let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
+        let sp_ov = self.attn_split_override.load(std::sync::atomic::Ordering::Relaxed);
+        let dpos_ov = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         let mut r0 = 0u32;
         while r0 < rows {
             // splits per row from the longest row of the chunk; rows × splits within the scratch
@@ -3454,28 +3539,34 @@ impl CudaMoeDevice {
             } else {
                 (512u32, 8u32)
             };
-            let n_split = longest.div_ceil(target_per_split).clamp(1, max_sp).min(budget.max(1));
+            let n_split = if sp_ov > 0 && r0 == 0 {
+                sp_ov.clamp(1, max_sp).min(budget.max(1))
+            } else {
+                longest.div_ceil(target_per_split).clamp(1, max_sp).min(budget.max(1))
+            };
             let rc = (budget / n_split).max(1).min(rem);
             let (qa, oa) = (q.addr() + r0 as u64 * qs * 4, out.addr() + r0 as u64 * os * 4);
             let sa = if sel_on == 1 { sel_a + r0 as u64 * sel_s * 4 } else { sel_a };
             let p0 = pos0 + r0;
+            let dpos = if r0 == 0 { dpos_ov } else { 0u64 };
             // Packed 2-row Tensor Core attention (dense causal, head_dim 256): reads KV once per pair.
             if self.has_mma && attn_tc_on() && sel_on == 0 && rc >= 2 {
                 let pairs = rc / 2;
                 let cfg2p = LaunchConfig { grid_dim: (n_head_kv, n_split, pairs), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                 launch_k!(self, "attn_gqa8_tc_rows2_partial", cfg2p, |b| {
                     b.arg(&qa).arg(&qs).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                        .arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                        .arg(&p0).arg(&scale).arg(&pt).arg(&sh).arg(&dpos);
                 });
                 if rc % 2 == 1 {
                     let rem_r = pairs * 2;
                     let qa_rem = qa + rem_r as u64 * qs * 4;
                     let part_rem = partial.addr() + rem_r as u64 * (n_heads * n_split * (head_dim + 2)) as u64 * 4;
                     let p_rem = p0 + rem_r;
+                    let dpos0 = 0u64;
                     let cfg1p = LaunchConfig { grid_dim: (n_head_kv, n_split, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                     launch_k!(self, "attn_gqa8_tc_rows_partial", cfg1p, |b| {
                         b.arg(&qa_rem).arg(&qs).arg(k_cache).arg(v_cache).arg(&part_rem).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                            .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p_rem).arg(&scale).arg(&pt).arg(&sh);
+                            .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p_rem).arg(&scale).arg(&pt).arg(&sh).arg(&dpos0);
                     });
                 }
             } else {
@@ -3485,7 +3576,7 @@ impl CudaMoeDevice {
                 let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
                 launch_k!(self, kname, cfg, |b| {
                     b.arg(&qa).arg(&qs).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                        .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                        .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh).arg(&dpos);
                 });
             }
             launch_k!(self, "attn_split_combine_rows", cfg2(n_heads, rc, 256), |b| {
@@ -3516,9 +3607,10 @@ impl CudaMoeDevice {
         let (ka, va) = (k_src.addr(), v_src.addr());
         let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
         let blocks = n_head_kv * (head_dim / 32);
+        let dpos = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         launch_k!(self, "kv_store_q8_rows", cfg2(blocks, rows, 32), |b| {
             b.arg(&ka).arg(&va).arg(&ks).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale)
-                .arg(&n_head_kv).arg(&head_dim).arg(&max_seq).arg(&pos0).arg(&pt).arg(&sh);
+                .arg(&n_head_kv).arg(&head_dim).arg(&max_seq).arg(&pos0).arg(&pt).arg(&sh).arg(&dpos);
         });
         Ok(())
     }
@@ -3557,6 +3649,8 @@ impl CudaMoeDevice {
         let (sel_a, sel_s, kp, n_top) = sel.unwrap_or((self.iq3s_grid.addr(), 0, 0, 0));
         let sel_on = u32::from(sel.is_some());
         let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
+        let sp_ov = self.attn_split_override.load(std::sync::atomic::Ordering::Relaxed);
+        let dpos_ov = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         let mut r0 = 0u32;
         while r0 < rows {
             let rem = rows - r0;
@@ -3567,29 +3661,35 @@ impl CudaMoeDevice {
             } else {
                 (512u32, 8u32)
             };
-            let n_split = longest.div_ceil(target_per_split).clamp(1, max_sp).min(budget.max(1));
+            let n_split = if sp_ov > 0 && r0 == 0 {
+                sp_ov.clamp(1, max_sp).min(budget.max(1))
+            } else {
+                longest.div_ceil(target_per_split).clamp(1, max_sp).min(budget.max(1))
+            };
             let rc = (budget / n_split).max(1).min(rem);
             let (qa, oa) = (q.addr() + r0 as u64 * qs * 4, out.addr() + r0 as u64 * os * 4);
             let sa = if sel_on == 1 { sel_a + r0 as u64 * sel_s * 4 } else { sel_a };
             let p0 = pos0 + r0;
+            let dpos = if r0 == 0 { dpos_ov } else { 0u64 };
             if self.has_mma && attn_tc_on() && sel_on == 0 && rc >= 2 {
                 let pairs = rc / 2;
                 let cfg2p = LaunchConfig { grid_dim: (n_head_kv, n_split, pairs), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                 launch_k!(self, "attn_gqa8_tc_q8_rows2_partial", cfg2p, |b| {
                     b.arg(&qa).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(partial)
                         .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                        .arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                        .arg(&p0).arg(&scale).arg(&pt).arg(&sh).arg(&dpos);
                 });
                 if rc % 2 == 1 {
                     let rem_r = pairs * 2;
                     let qa_rem = qa + rem_r as u64 * qs * 4;
                     let part_rem = partial.addr() + rem_r as u64 * (n_heads * n_split * (head_dim + 2)) as u64 * 4;
                     let p_rem = p0 + rem_r;
+                    let dpos0 = 0u64;
                     let cfg1p = LaunchConfig { grid_dim: (n_head_kv, n_split, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                     launch_k!(self, "attn_gqa8_tc_q8_rows_partial", cfg1p, |b| {
                         b.arg(&qa_rem).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(&part_rem)
                             .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                            .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p_rem).arg(&scale).arg(&pt).arg(&sh);
+                            .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p_rem).arg(&scale).arg(&pt).arg(&sh).arg(&dpos0);
                     });
                 }
             } else {
@@ -3599,7 +3699,7 @@ impl CudaMoeDevice {
                 launch_k!(self, kname, cfg, |b| {
                     b.arg(&qa).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(partial)
                         .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                        .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                        .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh).arg(&dpos);
                 });
             }
             launch_k!(self, "attn_split_combine_rows", cfg2(n_heads, rc, 256), |b| {
@@ -3619,12 +3719,13 @@ impl CudaMoeDevice {
             bail!("idx_push_rows: head_dim {hd} > 512 atau kpool 0");
         }
         let (ka, ra, pa) = (k_raw.addr(), ring.addr(), pooled.addr());
+        let dpos = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         launch_k!(self, "idx_pool_rows", cfg1(rows, 128), |b| {
             b.arg(&ka).arg(&ks).arg(&ra).arg(&pa).arg(w).arg(&w_off).arg(&pos0).arg(&kpool).arg(&hd).arg(&n_rot)
-                .arg(&rope_base).arg(&eps);
+                .arg(&rope_base).arg(&eps).arg(&dpos);
         });
         launch_k!(self, "idx_ring_rows", cfg1(rows.min(kpool), 128), |b| {
-            b.arg(&ka).arg(&ks).arg(&ra).arg(&pos0).arg(&rows).arg(&kpool).arg(&hd);
+            b.arg(&ka).arg(&ks).arg(&ra).arg(&pos0).arg(&rows).arg(&kpool).arg(&hd).arg(&dpos);
         });
         Ok(())
     }
@@ -3642,25 +3743,28 @@ impl CudaMoeDevice {
         }
         let scores = guard.as_ref().expect("allocated above");
         let pa = pooled.addr();
+        let iv_ov = self.idx_nvis_override.load(std::sync::atomic::Ordering::Relaxed);
+        let dpos_ov = self.d_pos_override.load(std::sync::atomic::Ordering::Relaxed);
         let mut r0 = 0u32;
         while r0 < rows {
-            let n_vis_max = (pos0 + rows) / kpool;
+            let n_vis_max = if iv_ov > 0 && r0 == 0 { iv_ov } else { (pos0 + rows) / kpool };
             let rc = ((BUDGET as u32) / n_vis_max.max(1)).clamp(1, rows - r0);
             let ss = n_vis_max as u64;
             let (p0, qa, sa) = (pos0 + r0, q.addr() + r0 as u64 * qs * 4, sel.addr() + r0 as u64 * sls * 4);
+            let dpos = if r0 == 0 { dpos_ov } else { 0u64 };
             if idx_tile_on() && n_head <= 4 && n_head * hd <= 512 && hd % 8 == 0 && pa % 16 == 0 {
                 launch_k!(self, "idx_score_rows_t", cfg2(n_vis_max.div_ceil(64), rc.div_ceil(8), 256), |b| {
                     b.arg(&qa).arg(&qs).arg(&pa).arg(scores).arg(&ss).arg(&p0).arg(&rc).arg(&kpool).arg(&n_top)
-                        .arg(&n_head).arg(&hd).arg(&scale);
+                        .arg(&n_head).arg(&hd).arg(&scale).arg(&dpos);
                 });
             } else {
                 launch_k!(self, "idx_score_rows", cfg2(n_vis_max.div_ceil(8), rc, 256), |b| {
                     b.arg(&qa).arg(&qs).arg(&pa).arg(scores).arg(&ss).arg(&p0).arg(&kpool).arg(&n_top).arg(&n_head)
-                        .arg(&hd).arg(&scale);
+                        .arg(&hd).arg(&scale).arg(&dpos);
                 });
             }
             launch_k!(self, "idx_topk_rows", cfg1(rc, 1024), |b| {
-                b.arg(scores).arg(&ss).arg(&sa).arg(&sls).arg(&n_top).arg(&kpool).arg(&p0);
+                b.arg(scores).arg(&ss).arg(&sa).arg(&sls).arg(&n_top).arg(&kpool).arg(&p0).arg(&dpos);
             });
             r0 += rc;
         }

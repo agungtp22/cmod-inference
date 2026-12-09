@@ -1227,8 +1227,9 @@ extern "C" __global__ void qsa_split_q_gate_norm_rope(const float* q_full, const
 }
 // Prompt rows of one text sequence: row r = blockIdx.y at plain position pos0 + r.
 extern "C" __global__ void qsa_split_q_gate_norm_rope_rows(const float* q_full, ulong fs, const uchar* w_raw,
-        ulong w_off, float* q_out, ulong qs, float* gate_out, ulong gs, uint n_heads, uint head_dim, uint pos0,
-        uint n_rot, float rope_base, float eps) {
+        ulong w_off, float* q_out, ulong qs, float* gate_out, ulong gs, uint n_heads, uint head_dim, uint pos0_arg,
+        uint n_rot, float rope_base, float eps, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.y, pos = pos0 + r;
     qsa_split_body(q_full + r * fs, w_raw, w_off, q_out + r * qs, gate_out + r * gs, n_heads, head_dim, pos, pos, pos,
                    0, n_rot, rope_base, eps);
@@ -1257,7 +1258,9 @@ extern "C" __global__ void head_norm_rope_neox(float* vec, const uchar* w_raw, u
     head_norm_rope_body(vec, w_raw, w_off, has_weight, n_heads, head_dim, pos, ph, pw, sect, rope_base, eps, apply_rope, n_rot);
 }
 extern "C" __global__ void head_norm_rope_neox_rows(float* vec, ulong vs, const uchar* w_raw, ulong w_off,
-        uint has_weight, uint n_heads, uint head_dim, uint pos0, float rope_base, float eps, uint apply_rope, uint n_rot) {
+        uint has_weight, uint n_heads, uint head_dim, uint pos0_arg, float rope_base, float eps, uint apply_rope,
+        uint n_rot, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.y, pos = pos0 + r;
     head_norm_rope_body(vec + r * vs, w_raw, w_off, has_weight, n_heads, head_dim, pos, pos, pos, 0, rope_base, eps,
                         apply_rope, n_rot);
@@ -1337,7 +1340,9 @@ extern "C" __global__ void idx_score(const float* q, const ushort* pooled, float
 // Rows r = blockIdx.y at positions pos0 + r (q row stride qs, scores row stride ss): row r scores
 // its (pos+1)/kpool visible blocks. Rows within the indexer budget are skipped (unused).
 extern "C" __global__ void idx_score_rows(const float* q, ulong qs, const ushort* pooled, float* scores, ulong ss,
-                                          uint pos0, uint kpool, uint n_top, uint n_head, uint hd, float scale) {
+                                          uint pos0_arg, uint kpool, uint n_top, uint n_head, uint hd, float scale,
+                                          const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint pos = pos0 + blockIdx.y, n_vis = (pos + 1) / kpool;
     if (n_vis <= n_top || blockIdx.x * 8 >= n_vis) return;
     idx_score_body(q + blockIdx.y * qs, pooled, scores + blockIdx.y * ss, n_vis, n_head, hd, scale);
@@ -1348,9 +1353,10 @@ extern "C" __global__ void idx_score_rows(const float* q, ulong qs, const ushort
 // with 2 rows × n_head heads, 8 dims per step (q reads are warp broadcasts). Same scores up to
 // summation order. grid (ceil(n_vis_max / 64), ceil(rows / 8)), block 256; hd % 8 == 0.
 extern "C" __global__ void __launch_bounds__(256) idx_score_rows_t(const float* __restrict__ q, ulong qs,
-        const ushort* __restrict__ pooled, float* __restrict__ scores, ulong ss, uint pos0, uint rows, uint kpool,
-        uint n_top, uint n_head, uint hd, float scale) {
+        const ushort* __restrict__ pooled, float* __restrict__ scores, ulong ss, uint pos0_arg, uint rows, uint kpool,
+        uint n_top, uint n_head, uint hd, float scale, const uint* d_pos) {
     __shared__ __align__(16) float sq[8 * 512];
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint qd = n_head * hd;
     const uint rb = blockIdx.y * 8;
     const uint last = min(rb + 8, rows) - 1;
@@ -1494,7 +1500,8 @@ extern "C" __global__ void idx_topk(const float* scores, uint* sel, uint n_vis, 
 // Rows r = blockIdx.x at positions pos0 + r (scores stride ss, sel stride sls); rows within the
 // budget are skipped.
 extern "C" __global__ void idx_topk_rows(const float* scores, ulong ss, uint* sel, ulong sls, uint n_top, uint kpool,
-                                         uint pos0) {
+                                         uint pos0_arg, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint pos = pos0 + blockIdx.x, n_vis = (pos + 1) / kpool;
     if (n_vis <= n_top) return;
     idx_topk_body(scores + blockIdx.x * ss, sel + blockIdx.x * sls, n_vis, n_top, kpool, pos);
@@ -1505,9 +1512,11 @@ extern "C" __global__ void idx_topk_rows(const float* scores, ulong ss, uint* se
 // from the ring, the others from k_raw. grid = rows, block = 128. Pass 2 (idx_ring_rows) then
 // stores the last kpool raw keys in the ring; nothing here writes it.
 extern "C" __global__ void idx_pool_rows(const float* k_raw, ulong ks, const ushort* ring, ushort* pooled,
-        const uchar* w_raw, ulong w_off, uint pos0, uint kpool, uint hd, uint n_rot, float rope_base, float eps) {
+        const uchar* w_raw, ulong w_off, uint pos0_arg, uint kpool, uint hd, uint n_rot, float rope_base, float eps,
+        const uint* d_pos) {
     __shared__ float sdata[128];
     __shared__ float sv[512];
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint pos = pos0 + blockIdx.x;
     if ((pos + 1) % kpool != 0) return;
     const float* w = (const float*)(w_raw + w_off);
@@ -1534,8 +1543,9 @@ extern "C" __global__ void idx_pool_rows(const float* k_raw, ulong ks, const ush
     for (uint i = threadIdx.x; i < hd; i += blockDim.x) pooled[blk * hd + i] = f2h(sv[i]);
 }
 // Pass 2: ring slot c % kpool = raw key of cell c for the last min(rows, kpool) rows.
-extern "C" __global__ void idx_ring_rows(const float* k_raw, ulong ks, ushort* ring, uint pos0, uint rows, uint kpool,
-                                         uint hd) {
+extern "C" __global__ void idx_ring_rows(const float* k_raw, ulong ks, ushort* ring, uint pos0_arg, uint rows,
+                                         uint kpool, uint hd, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.x + (rows > kpool ? rows - kpool : 0);
     if (r >= rows) return;
     const uint cell = (pos0 + r) % kpool;
@@ -1563,9 +1573,11 @@ extern "C" __global__ void kv_store_f16(const float* k_src, const float* v_src, 
 
 // kv_store_f16 for rows r = blockIdx.y at cells pos0 + r (k/v row stride ks floats).
 extern "C" __global__ void kv_store_f16_rows(const float* k_src, const float* v_src, ulong ks, ushort* k_cache,
-        ushort* v_cache, uint n_head_kv, uint head_dim, uint max_seq, uint pos0, const uint* pt, uint page_shift) {
+        ushort* v_cache, uint n_head_kv, uint head_dim, uint max_seq, uint pos0_arg, const uint* pt, uint page_shift,
+        const uint* d_pos) {
     uint idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_head_kv * head_dim) return;
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.y;
     uint kh = idx / head_dim, d = idx % head_dim;
     ulong dst = kv_cell(kh, pos0 + r, n_head_kv, max_seq, pt, page_shift) * head_dim + d;
@@ -1599,8 +1611,9 @@ extern "C" __global__ void kv_store_q8(const float* k_src, const float* v_src, i
 }
 
 extern "C" __global__ void kv_store_q8_rows(const float* k_src, const float* v_src, ulong ks, i8* k_cache,
-        ushort* k_scale, i8* v_cache, ushort* v_scale, uint n_head_kv, uint head_dim, uint max_seq, uint pos0,
-        const uint* pt, uint page_shift) {
+        ushort* k_scale, i8* v_cache, ushort* v_scale, uint n_head_kv, uint head_dim, uint max_seq, uint pos0_arg,
+        const uint* pt, uint page_shift, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint nb = head_dim >> 5;
     const uint kh = blockIdx.x / nb, blk = blockIdx.x % nb, r = blockIdx.y;
     const ulong cell = kv_cell(kh, pos0 + r, n_head_kv, max_seq, pt, page_shift);
@@ -1785,8 +1798,9 @@ extern "C" __global__ void __launch_bounds__(256) attn_gqa8_partial(const float*
 // partial + r * n_heads * gridDim.y * 258.
 extern "C" __global__ void __launch_bounds__(256) attn_gqa8_rows_partial(const float* q, ulong qs,
         const ushort* k_cache, const ushort* v_cache, float* partial, uint n_heads, uint n_head_kv, uint max_seq,
-        const uint* sel, ulong sel_stride, uint sel_on, uint kp, uint n_top, uint pos0, float scale, const uint* pt,
-        uint page_shift) {
+        const uint* sel, ulong sel_stride, uint sel_on, uint kp, uint n_top, uint pos0_arg, float scale, const uint* pt,
+        uint page_shift, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.z, pos = pos0 + r;
     const bool use_sel = sel_on && kp > 0 && (pos + 1) / kp > n_top;
     const uint n_pos = use_sel ? n_top * kp + (pos + 1) % kp : pos + 1;
@@ -1904,7 +1918,8 @@ extern "C" __global__ void __launch_bounds__(256) attn_gqa8_q8_partial(const flo
 extern "C" __global__ void __launch_bounds__(256) attn_gqa8_q8_rows_partial(const float* q, ulong qs,
         const i8* k_cache, const ushort* k_scale, const i8* v_cache, const ushort* v_scale, float* partial,
         uint n_heads, uint n_head_kv, uint max_seq, const uint* sel, ulong sel_stride, uint sel_on, uint kp,
-        uint n_top, uint pos0, float scale, const uint* pt, uint page_shift) {
+        uint n_top, uint pos0_arg, float scale, const uint* pt, uint page_shift, const uint* d_pos) {
+    const uint pos0 = d_pos ? *d_pos : pos0_arg;
     const uint r = blockIdx.z, pos = pos0 + r;
     const bool use_sel = sel_on && kp > 0 && (pos + 1) / kp > n_top;
     const uint n_pos = use_sel ? n_top * kp + (pos + 1) % kp : pos + 1;
@@ -3208,11 +3223,128 @@ extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd(MVM_ARGS)
     q6k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group);
 }
 
+// 2-rows-per-warp down projection for few-row MoE (cols=512, nb=2): issues both rows' weight
+// loads back-to-back (2x DRAM MLP) and reads each x vector once for both rows.
+template <int NB>
+__device__ __forceinline__ void q6k_dd_rows_r2(const uchar* __restrict__ w, const float* __restrict__ x,
+        ulong x_stride, uint x_group, float* __restrict__ y, ulong y_stride, uint rows, uint cols, ulong off,
+        uint mask, uint row0, uint lane) {
+    uint js[NB];
+    const float* xs[NB];
+    q6k_dd_picks<NB>(mask, x, x_stride, x_group, js, xs);
+    const uint nb = cols / 256;
+    const ulong row_bytes = (ulong)nb * 210;
+    const bool has1 = (row0 + 1) < rows;
+    const uchar* p0 = w + off + (ulong)row0 * row_bytes;
+    const uchar* p1 = has1 ? (p0 + row_bytes) : p0;
+    const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    float a0[NB], a1[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    #pragma unroll 2
+    for (uint b = lane >> 4; b < nb; b += 2) {
+        const uchar* b0 = p0 + (ulong)b * 210;
+        const uchar* b1 = p1 + (ulong)b * 210;
+        // Issue both rows' weight loads together to double DRAM MLP on short-K (cols=512, nb=2).
+        const uint lo0 = ld32_a2(b0 + n * 64 + l0), hi0 = ld32_a2(b0 + n * 64 + 32 + l0);
+        const uint qh0 = ld32_a2(b0 + 128 + n * 32 + l0);
+        const i8* sc0 = (const i8*)(b0 + 192 + n * 8 + (l0 >> 4));
+        const float d0 = h2f(*(const ushort*)(b0 + 208));
+        const uint lo1 = ld32_a2(b1 + n * 64 + l0), hi1 = ld32_a2(b1 + n * 64 + 32 + l0);
+        const uint qh1 = ld32_a2(b1 + 128 + n * 32 + l0);
+        const i8* sc1 = (const i8*)(b1 + 192 + n * 8 + (l0 >> 4));
+        const float d1 = h2f(*(const ushort*)(b1 + 208));
+
+        const uint q0_1 = (lo0 & 0x0F0F0F0Fu) | ((qh0 << 4) & 0x30303030u);
+        const uint q0_2 = (hi0 & 0x0F0F0F0Fu) | ((qh0 << 2) & 0x30303030u);
+        const uint q0_3 = ((lo0 >> 4) & 0x0F0F0F0Fu) | (qh0 & 0x30303030u);
+        const uint q0_4 = ((hi0 >> 4) & 0x0F0F0F0Fu) | ((qh0 >> 2) & 0x30303030u);
+        const uint q1_1 = (lo1 & 0x0F0F0F0Fu) | ((qh1 << 4) & 0x30303030u);
+        const uint q1_2 = (hi1 & 0x0F0F0F0Fu) | ((qh1 << 2) & 0x30303030u);
+        const uint q1_3 = ((lo1 >> 4) & 0x0F0F0F0Fu) | (qh1 & 0x30303030u);
+        const uint q1_4 = ((hi1 >> 4) & 0x0F0F0F0Fu) | ((qh1 >> 2) & 0x30303030u);
+        const float c0_1 = (float)sc0[0], c0_2 = (float)sc0[2], c0_3 = (float)sc0[4], c0_4 = (float)sc0[6];
+        const float c1_1 = (float)sc1[0], c1_2 = (float)sc1[2], c1_3 = (float)sc1[4], c1_4 = (float)sc1[6];
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float* xn = xs[t] + b * 256 + n * 128 + l0;
+            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+            float s1 = q6_to_f(q0_1, 0) * x0.x + q6_to_f(q0_1, 1) * x0.y + q6_to_f(q0_1, 2) * x0.z + q6_to_f(q0_1, 3) * x0.w;
+            float s2 = q6_to_f(q0_2, 0) * x1.x + q6_to_f(q0_2, 1) * x1.y + q6_to_f(q0_2, 2) * x1.z + q6_to_f(q0_2, 3) * x1.w;
+            float s3 = q6_to_f(q0_3, 0) * x2.x + q6_to_f(q0_3, 1) * x2.y + q6_to_f(q0_3, 2) * x2.z + q6_to_f(q0_3, 3) * x2.w;
+            float s4 = q6_to_f(q0_4, 0) * x3.x + q6_to_f(q0_4, 1) * x3.y + q6_to_f(q0_4, 2) * x3.z + q6_to_f(q0_4, 3) * x3.w;
+            a0[t] += d0 * (c0_1 * s1 + c0_2 * s2 + c0_3 * s3 + c0_4 * s4);
+
+            float t1 = q6_to_f(q1_1, 0) * x0.x + q6_to_f(q1_1, 1) * x0.y + q6_to_f(q1_1, 2) * x0.z + q6_to_f(q1_1, 3) * x0.w;
+            float t2 = q6_to_f(q1_2, 0) * x1.x + q6_to_f(q1_2, 1) * x1.y + q6_to_f(q1_2, 2) * x1.z + q6_to_f(q1_2, 3) * x1.w;
+            float t3 = q6_to_f(q1_3, 0) * x2.x + q6_to_f(q1_3, 1) * x2.y + q6_to_f(q1_3, 2) * x2.z + q6_to_f(q1_3, 3) * x2.w;
+            float t4 = q6_to_f(q1_4, 0) * x3.x + q6_to_f(q1_4, 1) * x3.y + q6_to_f(q1_4, 2) * x3.z + q6_to_f(q1_4, 3) * x3.w;
+            a1[t] += d1 * (c1_1 * t1 + c1_2 * t2 + c1_3 * t3 + c1_4 * t4);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float v0 = warp_sum(a0[t]);
+        const float v1 = warp_sum(a1[t]);
+        if (lane == 0) {
+            y[(ulong)js[t] * y_stride + row0] = v0;
+            if (has1) y[(ulong)js[t] * y_stride + row0 + 1] = v1;
+        }
+    }
+}
+
+template <int MAXU>
+__device__ __forceinline__ void q6k_multi_dd_body_r2(MVM_ARGS, const DdShared* sh = nullptr) {
+    const uint j = blockIdx.y, lane = threadIdx.x & 31;
+    const uint pairs = gridDim.y - (sh ? 1u : 0u);
+    if (sh && j == pairs) {
+        const uint row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+        if (row >= rows) return;
+        const uint m = (1u << sh->n_rows) - 1u;
+        const uchar* sw = (const uchar*)sh->w;
+        const float* sx = (const float*)sh->x;
+        float* sy = (float*)sh->y;
+        if (sh->n_rows == 1) q6k_dd_rows_r2<1>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        else if (MAXU == 2 || sh->n_rows == 2) q6k_dd_rows_r2<2>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        else if (sh->n_rows == 3) q6k_dd_rows_r2<MAXU == 2 ? 2 : 3>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        else q6k_dd_rows_r2<MAXU>(sw, sx, sh->x_stride, 1, sy, sh->y_stride, rows, cols, sh->off, m, row, lane);
+        return;
+    }
+    const uint s = lane < pairs ? sel[lane] : 0xFFFFFFFFu;
+    const uint e = __shfl_sync(0xFFFFFFFFu, s, j);
+    uint mask = __ballot_sync(0xFFFFFFFFu, s == e);
+    if (mask & ((1u << j) - 1u)) return;
+    const uint row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    if (row >= rows) return;
+    const uchar* w = (const uchar*)table[table_base + e];
+    if (w == 0) {
+        if (lane == 0) for (; mask; mask &= mask - 1) {
+            const ulong base_y = (ulong)(__ffs(mask) - 1) * y_stride + row;
+            y[base_y] = 0.0f;
+            if (row + 1 < rows) y[base_y + 1] = 0.0f;
+        }
+        return;
+    }
+    const uint m = __popc(mask);
+    if (m == 1) q6k_dd_rows_r2<1>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+    else if (MAXU == 2 || m == 2) q6k_dd_rows_r2<2>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+    else if (m == 3) q6k_dd_rows_r2<MAXU == 2 ? 2 : 3>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+    else q6k_dd_rows_r2<MAXU>(w, x, x_stride, x_group, y, y_stride, rows, cols, off, mask, row, lane);
+}
+
 // Down projections with the shared expert's as an extra blockIdx.y slice (aligned only).
 #define DD_SH_ARGS ulong sh_w, ulong sh_off, ulong sh_x, ulong sh_y, ulong sh_xs, ulong sh_ys, uint sh_n
 extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd2_sh(MVM_ARGS, DD_SH_ARGS) {
     const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
     q6k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
+}
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd2_sh_r2(MVM_ARGS, DD_SH_ARGS) {
+    const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
+    q6k_multi_dd_body_r2<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
+}
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd2_r2(MVM_ARGS) {
+    q6k_multi_dd_body_r2<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group);
 }
 extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd_sh(MVM_ARGS, DD_SH_ARGS) {
     const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
