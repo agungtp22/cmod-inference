@@ -14,6 +14,7 @@ pub mod db;
 pub mod docs;
 pub mod images;
 pub mod login;
+pub mod mcp;
 #[cfg(feature = "standalone")]
 pub mod proxy;
 pub mod usage;
@@ -169,6 +170,8 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/video/generate", post(video::generate))
         .route("/studio/v1/video/compose", post(video::compose))
         .route("/studio/v1/video/{file}", get(video::serve))
+        .route("/studio/v1/mcp/tools", post(mcp::list_tools))
+        .route("/studio/v1/mcp/call", post(mcp::call_tool))
         .route("/studio/v1/extract", post(docs::extract))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

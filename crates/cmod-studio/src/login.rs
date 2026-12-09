@@ -685,7 +685,7 @@ fn role_name(admin: bool) -> &'static str {
 }
 
 /// Admin routes accept a signed-in admin, or a caller holding an API key directly.
-fn require_admin(s: &Studio, headers: &HeaderMap) -> ApiResult<()> {
+pub(crate) fn require_admin(s: &Studio, headers: &HeaderMap) -> ApiResult<()> {
     let ok = match headers.get(USER_HEADER) {
         Some(_) => headers.get(ROLE_HEADER).is_some_and(|r| r == "admin"),
         None => !s.api_keys.is_empty() && cmod_auth::authorize(headers, &s.api_keys),

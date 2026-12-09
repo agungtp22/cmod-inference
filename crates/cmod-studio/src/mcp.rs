@@ -1,0 +1,533 @@
+//! `/studio/v1/mcp/*`: Model Context Protocol (MCP) client for cmod Studio,
+//! supporting both **Streamable HTTP / SSE** (`transport: "http"`) and local
+//! **stdio** (`transport: "stdio"`, admin-only) MCP servers.
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+use crate::api::{ApiError, ApiResult};
+use crate::Studio;
+
+const MCP_TIMEOUT: Duration = Duration::from_secs(60);
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+#[derive(Deserialize)]
+pub struct McpToolsReq {
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+pub struct McpCallReq {
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+fn is_stdio(transport: Option<&str>, command: Option<&str>, url: Option<&str>) -> bool {
+    match transport.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        Some("stdio") => true,
+        Some("http") | Some("sse") => false,
+        _ => command.is_some_and(|c| !c.trim().is_empty()) && url.map_or(true, |u| u.trim().is_empty()),
+    }
+}
+
+fn validate_mcp_url(raw: &str) -> ApiResult<String> {
+    let url = raw.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(ApiError::bad_request("MCP URL must start with http:// or https://"));
+    }
+    if url.len() > 2048 {
+        return Err(ApiError::bad_request("MCP URL is too long"));
+    }
+    Ok(url.to_string())
+}
+
+fn build_headers(extra: &HashMap<String, String>, session_id: Option<&str>) -> ApiResult<HeaderMap> {
+    let mut map = HeaderMap::new();
+    map.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    map.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    if let Some(sid) = session_id {
+        if let Ok(v) = HeaderValue::from_str(sid) {
+            map.insert(HeaderName::from_static("mcp-session-id"), v);
+        }
+    }
+    for (k, v) in extra {
+        let name = k.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding") {
+            continue;
+        }
+        let hn = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ApiError::bad_request(format!("invalid header name: {name}")))?;
+        let hv = HeaderValue::from_str(v.trim())
+            .map_err(|_| ApiError::bad_request(format!("invalid header value for {name}")))?;
+        map.insert(hn, hv);
+    }
+    Ok(map)
+}
+
+/// Parse a JSON-RPC response that may arrive either as plain `application/json`
+/// or as `text/event-stream` (`data: {...}\n\n`).
+fn parse_mcp_payload(content_type: &str, body: &str, expected_id: Option<u64>) -> ApiResult<Value> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Null);
+    }
+    if content_type.to_ascii_lowercase().contains("text/event-stream")
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("data:")
+    {
+        let mut last_json: Option<Value> = None;
+        let mut data_buf = String::new();
+        for line in trimmed.lines().chain(std::iter::once("")) {
+            if let Some(rest) = line.strip_prefix("data:") {
+                if !data_buf.is_empty() {
+                    data_buf.push('\n');
+                }
+                data_buf.push_str(rest.trim());
+            } else if line.trim().is_empty() && !data_buf.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
+                    if let Some(eid) = expected_id {
+                        if v.get("id").and_then(Value::as_u64) == Some(eid) {
+                            return Ok(v);
+                        }
+                    }
+                    last_json = Some(v);
+                }
+                data_buf.clear();
+            }
+        }
+        return last_json.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "MCP SSE stream contained no JSON-RPC message",
+            )
+        });
+    }
+    serde_json::from_str(trimmed).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("invalid MCP JSON response: {e}"),
+        )
+    })
+}
+
+async fn rpc_post(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body: Value,
+    expected_id: Option<u64>,
+) -> ApiResult<(Value, Option<String>)> {
+    let headers = build_headers(extra_headers, session_id)?;
+    let resp = client
+        .post(url)
+        .headers(headers)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                format!("MCP server unreachable: {e}"),
+            )
+        })?;
+    let status = resp.status();
+    let new_sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let preview: String = text.chars().take(400).collect();
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("MCP HTTP {status}: {preview}"),
+        ));
+    }
+    let val = parse_mcp_payload(&ct, &text, expected_id)?;
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("MCP error: {msg}"),
+        ));
+    }
+    Ok((val, new_sid))
+}
+
+async fn init_http_session(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+) -> ApiResult<(Value, Option<String>)> {
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "cmod-studio", "version": "0.1.1" }
+        }
+    });
+    let (init_val, sid) = rpc_post(client, url, extra_headers, None, init_req, Some(1)).await?;
+    let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let _ = rpc_post(client, url, extra_headers, sid.as_deref(), notif, None).await;
+    Ok((init_val.get("result").cloned().unwrap_or(Value::Null), sid))
+}
+
+async fn stdio_send(stdin: &mut tokio::process::ChildStdin, val: &Value) -> ApiResult<()> {
+    let mut s = serde_json::to_string(val).unwrap_or_default();
+    s.push('\n');
+    stdin.write_all(s.as_bytes()).await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("stdio MCP write error: {e}"),
+        )
+    })?;
+    stdin.flush().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("stdio MCP flush error: {e}"),
+        )
+    })
+}
+
+async fn stdio_read_id(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    target_id: u64,
+) -> ApiResult<Value> {
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("stdio MCP read error: {e}")))?
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", "stdio MCP process closed stdout unexpectedly"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if v.get("id").and_then(Value::as_u64) == Some(target_id) {
+                if let Some(err) = v.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err.to_string());
+                    return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("MCP error: {msg}")));
+                }
+                return Ok(v);
+            }
+        }
+    }
+}
+
+/// Run an MCP stdio request (`initialize` + `notifications/initialized` + `action_req`)
+/// against a local command with a hard timeout and clean teardown.
+async fn run_stdio_session(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    action_req: Value,
+    action_id: u64,
+) -> ApiResult<(Value, Value)> {
+    let cmd_str = command.trim();
+    if cmd_str.is_empty() {
+        return Err(ApiError::bad_request("stdio MCP command must not be empty"));
+    }
+    let mut cmd = Command::new(cmd_str);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in env {
+        let key = k.trim();
+        if !key.is_empty() {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("failed to spawn stdio MCP '{cmd_str}': {e}"),
+        )
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "missing child stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "missing child stdout"))?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "cmod-studio", "version": "0.1.1" }
+        }
+    });
+    let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+
+    let fut = async {
+        stdio_send(&mut stdin, &init_req).await?;
+        let init_val = stdio_read_id(&mut lines, 1).await?;
+        stdio_send(&mut stdin, &notif).await?;
+        stdio_send(&mut stdin, &action_req).await?;
+        let action_val = stdio_read_id(&mut lines, action_id).await?;
+        Ok::<(Value, Value), ApiError>((
+            init_val.get("result").cloned().unwrap_or(Value::Null),
+            action_val.get("result").cloned().unwrap_or(Value::Null),
+        ))
+    };
+
+    let res = tokio::time::timeout(MCP_TIMEOUT, fut).await.map_err(|_| {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout_error",
+            "stdio MCP request timed out",
+        )
+    })?;
+    drop(stdin);
+    let _ = child.kill().await;
+    res
+}
+
+/// `POST /studio/v1/mcp/tools` — connects to an HTTP or stdio MCP server and returns its tool list.
+pub async fn list_tools(
+    State(s): State<Arc<Studio>>,
+    headers: HeaderMap,
+    Json(req): Json<McpToolsReq>,
+) -> ApiResult<Json<Value>> {
+    s.tenant(&headers)?;
+    let list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+
+    if is_stdio(req.transport.as_deref(), req.command.as_deref(), req.url.as_deref()) {
+        crate::login::require_admin(&s, &headers)?;
+        let cmd = req.command.as_deref().unwrap_or("");
+        let (init_result, list_result) = run_stdio_session(cmd, &req.args, &req.env, list_req, 2).await?;
+        let tools = list_result
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        return Ok(Json(json!({
+            "ok": true,
+            "transport": "stdio",
+            "serverInfo": init_result.get("serverInfo").cloned().unwrap_or(Value::Null),
+            "tools": tools,
+        })));
+    }
+
+    let url = validate_mcp_url(req.url.as_deref().unwrap_or(""))?;
+    let client = reqwest::Client::builder()
+        .timeout(MCP_TIMEOUT)
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
+
+    let (init_result, sid) = init_http_session(&client, &url, &req.headers).await?;
+    let (list_val, _) = rpc_post(&client, &url, &req.headers, sid.as_deref(), list_req, Some(2)).await?;
+    let tools = list_val
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    Ok(Json(json!({
+        "ok": true,
+        "transport": "http",
+        "serverInfo": init_result.get("serverInfo").cloned().unwrap_or(Value::Null),
+        "tools": tools,
+    })))
+}
+
+fn format_mcp_result(result: &Value) -> (String, bool) {
+    let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(arr) = result.get("content").and_then(Value::as_array) {
+        let mut parts: Vec<String> = Vec::new();
+        for item in arr {
+            let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+            match ty {
+                "text" => {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    }
+                }
+                "resource" => {
+                    if let Some(t) = item.pointer("/resource/text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    } else if let Some(u) = item.pointer("/resource/uri").and_then(Value::as_str) {
+                        parts.push(format!("[resource: {u}]"));
+                    }
+                }
+                "image" => {
+                    let mime = item.get("mimeType").and_then(Value::as_str).unwrap_or("image");
+                    parts.push(format!("[{mime} attachment]"));
+                }
+                _ => parts.push(item.to_string()),
+            }
+        }
+        if !parts.is_empty() {
+            return (parts.join("\n\n"), is_error);
+        }
+    }
+    if let Some(sc) = result.get("structuredContent") {
+        return (sc.to_string(), is_error);
+    }
+    (result.to_string(), is_error)
+}
+
+/// `POST /studio/v1/mcp/call` — executes a single MCP tool call over HTTP or stdio.
+pub async fn call_tool(
+    State(s): State<Arc<Studio>>,
+    headers: HeaderMap,
+    Json(req): Json<McpCallReq>,
+) -> ApiResult<Json<Value>> {
+    s.tenant(&headers)?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("tool name must not be empty"));
+    }
+    let args = if req.arguments.is_object() {
+        req.arguments
+    } else {
+        json!({})
+    };
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": args,
+        }
+    });
+
+    if is_stdio(req.transport.as_deref(), req.command.as_deref(), req.url.as_deref()) {
+        crate::login::require_admin(&s, &headers)?;
+        let cmd = req.command.as_deref().unwrap_or("");
+        let (_, result) = run_stdio_session(cmd, &req.args, &req.env, call_req, 3).await?;
+        let (content, is_error) = format_mcp_result(&result);
+        return Ok(Json(json!({
+            "content": content,
+            "isError": is_error,
+        })));
+    }
+
+    let url = validate_mcp_url(req.url.as_deref().unwrap_or(""))?;
+    let client = reqwest::Client::builder()
+        .timeout(MCP_TIMEOUT)
+        .build()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
+
+    let (_, sid) = init_http_session(&client, &url, &req.headers).await?;
+    let (call_val, _) = rpc_post(&client, &url, &req.headers, sid.as_deref(), call_req, Some(3)).await?;
+    let result = call_val.get("result").cloned().unwrap_or(Value::Null);
+    let (content, is_error) = format_mcp_result(&result);
+
+    Ok(Json(json!({
+        "content": content,
+        "isError": is_error,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_and_sse_mcp_responses() {
+        let j = parse_mcp_payload("application/json", r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#, Some(2)).ok().unwrap();
+        assert_eq!(j["id"], 2);
+
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n";
+        let s = parse_mcp_payload("text/event-stream", sse, Some(2)).ok().unwrap();
+        assert_eq!(s["result"]["tools"][0]["name"], "ping");
+    }
+
+    #[test]
+    fn formats_mcp_text_content() {
+        let res = json!({
+            "content": [
+                { "type": "text", "text": "hello" },
+                { "type": "text", "text": "world" }
+            ],
+            "isError": false
+        });
+        let (txt, is_err) = format_mcp_result(&res);
+        assert_eq!(txt, "hello\n\nworld");
+        assert!(!is_err);
+    }
+}

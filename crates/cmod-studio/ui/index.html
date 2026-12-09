@@ -901,6 +901,19 @@
     }
     .gen-video-bar a { color: var(--accent); text-decoration: none; display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
     .gen-video-bar a:hover { text-decoration: underline; }
+    /* MCP modal */
+    .mcp-list { display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow: auto; margin-bottom: 12px; }
+    .mcp-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);
+    }
+    .mcp-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+    .mcp-row-top { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; }
+    .mcp-row-sub { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mcp-badge { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); text-transform: uppercase; }
+    .mcp-form { display: grid; grid-template-columns: 1fr 120px; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+    .mcp-form .full { grid-column: 1 / -1; }
+    .mcp-form input, .mcp-form select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px; }
   
     /* ═════════════ Sign-in screen ═════════════ */
     .login-screen {
@@ -1038,6 +1051,7 @@
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-9 9"/></symbol>
   <symbol id="i-volume" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9.5 9.5 0 0 1 0 14"/></symbol>
   <symbol id="i-video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="2.5"/><path d="m16 10 6-3v10l-6-3z"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></symbol>
   <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.8-3.5M4 4v4h4M4 13a8 8 0 0 0 14.8 3.5M20 20v-4h-4"/></symbol>
@@ -1169,6 +1183,7 @@
                 <button id="img-chip" class="chip-btn" title="Image generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-image"/></svg><span>Image</span></button>
                 <button id="audio-chip" class="chip-btn" title="Audio generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-volume"/></svg><span>Audio</span></button>
                 <button id="vid-chip" class="chip-btn" title="Video generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-video"/></svg><span>Video</span></button>
+                <button id="mcp-chip" class="chip-btn" title="Connect MCP servers (HTTP / stdio)"><svg class="i sm"><use href="#i-plug"/></svg><span id="mcp-chip-text">MCP</span></button>
                 <button id="tools-chip" class="chip-btn" title="Tools are enabled for this request — click to edit" hidden><svg class="i sm"><use href="#i-wrench"/></svg><span id="tools-chip-text">Tools</span></button>
                 <button id="json-chip" class="chip-btn active" title="Structured output is on — click to edit" hidden><svg class="i sm"><use href="#i-code"/></svg><span id="json-chip-text">JSON</span></button>
               </div>
@@ -1919,6 +1934,32 @@ Cara mengganti kata sandi akun saya</textarea>
   </div>
 </dialog>
 
+<dialog id="mcp-dialog" class="modal wide" aria-labelledby="mcp-title">
+  <div class="modal-body">
+    <div class="modal-head">
+      <span class="modal-ico"><svg class="i lg"><use href="#i-plug"/></svg></span>
+      <div><h3 id="mcp-title">MCP Servers</h3><p class="muted">Connect HTTP (Streamable HTTP / SSE) or local stdio MCP servers to give the assistant live tools.</p></div>
+      <button type="button" id="mcp-close" class="icon-btn sm" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="mcp-list" class="mcp-list"></div>
+    <form id="mcp-form" class="mcp-form" autocomplete="off">
+      <input id="mcp-name" type="text" placeholder="Server name (e.g. github, jira, local-fs)" required>
+      <select id="mcp-transport">
+        <option value="http" selected>HTTP / SSE</option>
+        <option value="stdio">stdio (admin)</option>
+      </select>
+      <input id="mcp-url" class="full" type="url" placeholder="HTTP URL (e.g. http://127.0.0.1:3000/mcp or https://...)">
+      <input id="mcp-token" class="full" type="password" placeholder="Optional Bearer token or Headers JSON (e.g. {&quot;X-Api-Key&quot;:&quot;...&quot;})">
+      <input id="mcp-cmd" class="full" type="text" placeholder="stdio command (e.g. npx or python3)" hidden>
+      <input id="mcp-args" class="full" type="text" placeholder="stdio args separated by spaces (e.g. -y @modelcontextprotocol/server-filesystem /tmp)" hidden>
+      <input id="mcp-env" class="full" type="text" placeholder="Optional Env JSON (e.g. {&quot;API_KEY&quot;:&quot;...&quot;})" hidden>
+      <div class="full" style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button type="submit" id="mcp-add-btn" class="btn primary sm">Add &amp; Sync</button>
+      </div>
+    </form>
+  </div>
+</dialog>
+
 <dialog id="lightbox" class="lightbox"><img id="lightbox-img" alt=""></dialog>
 
 <div id="viz-tip" class="viz-tip"></div>
@@ -1992,6 +2033,7 @@ const DEFAULT_PREFS = {
   imageGen: true,  // the model can call generate_image when image generation is configured
   audioGen: true,  // the model can call generate_audio when audio generation is configured
   videoGen: true,  // the model can call generate_video when video generation is configured
+  mcpServers: [],  // [{ id, name, transport:'http'|'stdio', url, headers, command, args, env, enabled, tools:[] }]
   toolsJson: '',
   toolChoice: 'auto',
   userPrompts: [],
@@ -2467,6 +2509,159 @@ function webActive() { return !!prefs.webSearch && web.enabled; }
 function imgActive() { return prefs.imageGen !== false && imgGen.enabled; }
 function audioActive() { return prefs.audioGen !== false && audioGen.enabled; }
 function videoActive() { return prefs.videoGen !== false && videoGen.enabled; }
+const mcpRuntime = { toolMap: new Map() }; // safeToolName -> { server, toolName }
+function mcpSlug(s) { return String(s || 'srv').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || 'srv'; }
+function isMcpToolName(name) { return typeof name === 'string' && name.startsWith('mcp__') && mcpRuntime.toolMap.has(name); }
+function isManagedTool(name) { return WEB_TOOL_NAMES.has(name) || isMcpToolName(name); }
+function rebuildMcpToolMap() {
+  mcpRuntime.toolMap.clear();
+  const list = Array.isArray(prefs.mcpServers) ? prefs.mcpServers : [];
+  let total = 0;
+  for (const srv of list) {
+    if (!srv || srv.enabled === false || !Array.isArray(srv.tools)) continue;
+    const slug = mcpSlug(srv.name || srv.id);
+    for (const t of srv.tools) {
+      if (!t?.name) continue;
+      const safe = ('mcp__' + slug + '__' + String(t.name).replace(/[^a-zA-Z0-9_-]/g, '_')).slice(0, 64);
+      mcpRuntime.toolMap.set(safe, { server: srv, toolName: t.name, spec: t });
+      total++;
+    }
+  }
+  const chip = $('mcp-chip');
+  const txt = $('mcp-chip-text');
+  if (chip && txt) {
+    chip.classList.toggle('active', total > 0);
+    txt.textContent = total > 0 ? 'MCP (' + total + ')' : 'MCP';
+  }
+}
+function mcpToolsForRequest() {
+  rebuildMcpToolMap();
+  const out = [];
+  for (const [safe, entry] of mcpRuntime.toolMap.entries()) {
+    const schema = entry.spec?.inputSchema && typeof entry.spec.inputSchema === 'object'
+      ? entry.spec.inputSchema
+      : { type: 'object', properties: {} };
+    out.push({
+      type: 'function',
+      function: {
+        name: safe,
+        description: '[' + (entry.server.name || 'MCP') + '] ' + (entry.spec?.description || entry.toolName),
+        parameters: schema,
+      },
+    });
+  }
+  return out;
+}
+function mcpServerPayload(srv) {
+  return srv.transport === 'stdio'
+    ? { transport: 'stdio', command: srv.command || '', args: Array.isArray(srv.args) ? srv.args : [], env: srv.env || {} }
+    : { transport: 'http', url: srv.url || '', headers: srv.headers || {} };
+}
+async function syncMcpServer(srv, quiet = false) {
+  try {
+    const r = await studioFetch('POST', '/studio/v1/mcp/tools', mcpServerPayload(srv));
+    srv.tools = Array.isArray(r?.tools) ? r.tools : [];
+    srv.lastError = null;
+    savePrefs();
+    rebuildMcpToolMap();
+    renderMcpList();
+    if (!quiet) toast('MCP "' + srv.name + '": ' + srv.tools.length + ' tools synced');
+    return true;
+  } catch (e) {
+    srv.lastError = e.message;
+    rebuildMcpToolMap();
+    renderMcpList();
+    if (!quiet) toast('MCP "' + srv.name + '" error: ' + e.message, 'error');
+    return false;
+  }
+}
+function renderMcpList() {
+  const box = $('mcp-list');
+  if (!box) return;
+  box.replaceChildren();
+  const list = Array.isArray(prefs.mcpServers) ? prefs.mcpServers : [];
+  if (!list.length) {
+    box.append(el('p', 'muted', 'No MCP servers connected yet. Add an HTTP or stdio MCP server below.'));
+    return;
+  }
+  for (const srv of list) {
+    const row = el('div', 'mcp-row');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.checked = srv.enabled !== false;
+    cb.addEventListener('change', () => { srv.enabled = cb.checked; savePrefs(); rebuildMcpToolMap(); scheduleCtxMeter(); });
+    const main = el('div', 'mcp-row-main');
+    const top = el('div', 'mcp-row-top');
+    const nTools = Array.isArray(srv.tools) ? srv.tools.length : 0;
+    top.append(el('span', null, srv.name || 'MCP'), el('span', 'mcp-badge', srv.transport || 'http'), el('span', 'muted', nTools + ' tools'));
+    const sub = el('div', 'mcp-row-sub', srv.lastError ? ('Error: ' + srv.lastError) : (srv.transport === 'stdio' ? [srv.command, ...(srv.args || [])].join(' ') : (srv.url || '')));
+    main.append(top, sub);
+    const syncBtn = el('button', 'btn sm', 'Sync');
+    syncBtn.type = 'button';
+    syncBtn.addEventListener('click', () => syncMcpServer(srv));
+    const delBtn = el('button', 'icon-btn sm');
+    delBtn.type = 'button';
+    delBtn.title = 'Remove';
+    delBtn.append(icon('x', 'i sm'));
+    delBtn.addEventListener('click', () => {
+      prefs.mcpServers = (prefs.mcpServers || []).filter((x) => x.id !== srv.id);
+      savePrefs(); rebuildMcpToolMap(); renderMcpList(); scheduleCtxMeter();
+    });
+    row.append(cb, main, syncBtn, delBtn);
+    box.append(row);
+  }
+}
+function updateMcpFormMode() {
+  const isStdio = $('mcp-transport')?.value === 'stdio';
+  if ($('mcp-url')) $('mcp-url').hidden = isStdio;
+  if ($('mcp-token')) $('mcp-token').hidden = isStdio;
+  if ($('mcp-cmd')) $('mcp-cmd').hidden = !isStdio;
+  if ($('mcp-args')) $('mcp-args').hidden = !isStdio;
+  if ($('mcp-env')) $('mcp-env').hidden = !isStdio;
+}
+$('mcp-chip')?.addEventListener('click', () => { rebuildMcpToolMap(); renderMcpList(); updateMcpFormMode(); $('mcp-dialog').showModal(); });
+$('mcp-close')?.addEventListener('click', () => $('mcp-dialog').close());
+$('mcp-transport')?.addEventListener('change', updateMcpFormMode);
+$('mcp-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = ($('mcp-name').value || '').trim();
+  const transport = $('mcp-transport').value || 'http';
+  if (!name) return;
+  const srv = { id: 'mcp-' + Date.now(), name, transport, enabled: true, tools: [] };
+  if (transport === 'stdio') {
+    srv.command = ($('mcp-cmd').value || '').trim();
+    if (!srv.command) { toast('Command is required for stdio MCP', 'error'); return; }
+    const rawArgs = ($('mcp-args').value || '').trim();
+    srv.args = rawArgs ? rawArgs.split(/\s+/) : [];
+    const rawEnv = ($('mcp-env').value || '').trim();
+    if (rawEnv) {
+      try { srv.env = JSON.parse(rawEnv); } catch (_) { toast('Env must be valid JSON object', 'error'); return; }
+    } else srv.env = {};
+  } else {
+    srv.url = ($('mcp-url').value || '').trim();
+    if (!srv.url) { toast('HTTP URL is required', 'error'); return; }
+    const rawTok = ($('mcp-token').value || '').trim();
+    if (rawTok) {
+      if (rawTok.startsWith('{')) {
+        try { srv.headers = JSON.parse(rawTok); } catch (_) { toast('Headers must be valid JSON object', 'error'); return; }
+      } else {
+        srv.headers = { Authorization: /^bearer\s/i.test(rawTok) ? rawTok : ('Bearer ' + rawTok) };
+      }
+    } else srv.headers = {};
+  }
+  if (!Array.isArray(prefs.mcpServers)) prefs.mcpServers = [];
+  prefs.mcpServers.push(srv);
+  savePrefs();
+  renderMcpList();
+  const btn = $('mcp-add-btn');
+  btn.disabled = true;
+  try {
+    await syncMcpServer(srv);
+    $('mcp-form').reset();
+    updateMcpFormMode();
+    scheduleCtxMeter();
+  } finally { btn.disabled = false; }
+});
 function setWebSearch(on, save = true) {
   prefs.webSearch = on;
   const chip = $('web-chip');
@@ -2556,6 +2751,7 @@ async function loadWebStatus() {
     videoGen.enabled = !!vd?.enabled;
   } catch (_) { videoGen.enabled = false; }
   setVideoGen(prefs.videoGen !== false, false);
+  rebuildMcpToolMap();
 }
 function videoSystemHint() {
   return 'You can generate short videos directly using generate_video (single 2-5s silent clip) OR complete narrated multi-scene videos with voiceover audio using compose_story_video (15-60s MP4 with synchronized VO). '
@@ -2597,6 +2793,15 @@ async function execWebTool(tc) {
       });
       const sec = ((r.elapsed_ms || 0) / 1000).toFixed(1);
       return `Image generated (${r.width}x${r.height}, ${sec}s, seed ${r.seed})\nURL: ${r.url}\nShow this image to the user in markdown: ![generated image](${r.url})`;
+    }
+    if (isMcpToolName(tc.name)) {
+      const entry = mcpRuntime.toolMap.get(tc.name);
+      const r = await studioFetch('POST', '/studio/v1/mcp/call', {
+        ...mcpServerPayload(entry.server),
+        name: entry.toolName,
+        arguments: args,
+      });
+      return (r.isError ? 'Error: ' : '') + String(r.content || '');
     }
     if (tc.name === 'compose_story_video') {
       const r = await studioFetch('POST', '/studio/v1/video/compose', {
@@ -2641,11 +2846,13 @@ async function execWebTool(tc) {
 // After a completion: runs built-in web / FLUX 3 image tool calls and continues the conversation.
 async function runWebTools(thread, msg) {
   const v = cur(msg);
-  if ((!webActive() && !imgActive() && !audioActive() && !videoActive()) || v.error || v.meta === 'Stopped') return;
+  rebuildMcpToolMap();
+  if ((!webActive() && !imgActive() && !audioActive() && !videoActive() && mcpRuntime.toolMap.size === 0) || v.error || v.meta === 'Stopped') return;
   const allowed = (name) => (
     name === 'generate_image' ? imgActive()
     : name === 'generate_audio' ? audioActive()
     : (name === 'generate_video' || name === 'compose_story_video') ? videoActive()
+    : isMcpToolName(name) ? true
     : webActive() && WEB_TOOL_NAMES.has(name)
   );
   const calls = (v.toolCalls || []).filter((tc) => allowed(tc.name) && tc.id && !hasToolResult(thread, tc.id, msg));
@@ -2658,7 +2865,8 @@ async function runWebTools(thread, msg) {
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
   const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
-  $('live-tps-pill').textContent = hasVid ? 'generating video…' : (hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…'));
+  const hasMcp = calls.some((tc) => isMcpToolName(tc.name));
+  $('live-tps-pill').textContent = hasMcp ? 'running MCP tool…' : (hasVid ? 'generating video…' : (hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…')));
   calls.forEach((tc) => web.running.add(tc.id));
   renderMessages();
   let results;
@@ -4754,7 +4962,7 @@ function createUserDom(thread, msg, idx) {
 
 function createToolResultDom(thread, msg, idx) {
   // web tool results are shown inside the assistant's web activity block
-  if (WEB_TOOL_NAMES.has(msg.name)) return { row: el('div', 'msg-row tool web-hidden') };
+  if (isManagedTool(msg.name)) return { row: el('div', 'msg-row tool web-hidden') };
   const row = el('div', 'msg-row tool');
   const d = el('details');
   const s = el('summary');
@@ -4789,9 +4997,10 @@ function webActivityDom(thread, msg, calls, streaming) {
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
   const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
-  sum.append(icon(hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search')), 'i sm'), label, icon('chev', 'i sm chev'));
+  const hasMcp = calls.some((tc) => isMcpToolName(tc.name));
+  sum.append(icon(hasMcp ? 'plug' : (hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search'))), 'i sm'), label, icon('chev', 'i sm chev'));
   const list = el('div', 'web-steps');
-  let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, videos = 0, reading = false, generating = false, speaking = false, filming = false;
+  let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, videos = 0, mcps = 0, reading = false, generating = false, speaking = false, filming = false, callingMcp = false;
   for (const tc of calls) {
     let args = {};
     try { args = JSON.parse(tc.args || '{}'); } catch (_) {}
@@ -4803,9 +5012,17 @@ function webActivityDom(thread, msg, calls, streaming) {
       if (tc.name === 'generate_image') generating = true;
       if (tc.name === 'generate_audio') speaking = true;
       if (tc.name === 'generate_video' || tc.name === 'compose_story_video') filming = true;
+      if (isMcpToolName(tc.name)) callingMcp = true;
     }
     const step = el('div', 'web-step');
-    if (tc.name === 'generate_video' || tc.name === 'compose_story_video') {
+    if (isMcpToolName(tc.name)) {
+      mcps++;
+      const entry = mcpRuntime.toolMap.get(tc.name);
+      const disp = (entry?.server?.name ? entry.server.name + ' · ' : '') + (entry?.toolName || tc.name);
+      step.append(icon('plug', 'i sm'), el('span', null, disp));
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : 'done'));
+      list.append(step);
+    } else if (tc.name === 'generate_video' || tc.name === 'compose_story_video') {
       videos++;
       const rawDesc = tc.name === 'compose_story_video'
         ? ((Array.isArray(args.scenes) ? args.scenes.length + ' scenes' : 'Story video') + (args.narration ? ' + VO' : ''))
@@ -4862,26 +5079,28 @@ function webActivityDom(thread, msg, calls, streaming) {
     }
   }
   const live = pending > 0 && (streaming || calls.some((tc) => web.running.has(tc.id)));
-  if (live) label.textContent = filming ? 'Generating video…' : (speaking ? 'Generating audio…' : (generating ? 'Generating image…' : (reading ? 'Reading sources…' : 'Searching the web…')));
-  else if (pending) label.textContent = hasVid ? 'Video generation not run' : (hasAud ? 'Audio generation not run' : (hasImg ? 'Image generation not run' : 'Web search not run'));
+  if (live) label.textContent = callingMcp ? 'Running MCP tool…' : (filming ? 'Generating video…' : (speaking ? 'Generating audio…' : (generating ? 'Generating image…' : (reading ? 'Reading sources…' : 'Searching the web…'))));
+  else if (pending) label.textContent = hasMcp ? 'MCP tool not run' : (hasVid ? 'Video generation not run' : (hasAud ? 'Audio generation not run' : (hasImg ? 'Image generation not run' : 'Web search not run')));
   else {
     const parts = [];
+    if (mcps) parts.push(mcps + (mcps > 1 ? ' MCP calls' : ' MCP call'));
     if (videos) parts.push(videos + (videos > 1 ? ' videos' : ' video'));
     if (audios) parts.push(audios + (audios > 1 ? ' audio clips' : ' audio clip'));
     if (images) parts.push(images + (images > 1 ? ' images' : ' image'));
     if (queries) parts.push(queries + (queries > 1 ? ' queries' : ' query'));
     if (sources) parts.push(sources + ' sources');
     if (pages) parts.push('read ' + pages + (pages > 1 ? ' pages' : ' page'));
-    const verb = videos && !audios && !images && !queries && !pages ? 'Generated video'
+    const verb = mcps && !videos && !audios && !images && !queries && !pages ? 'Used MCP tools'
+      : (videos && !audios && !images && !queries && !pages ? 'Generated video'
       : (audios && !images && !queries && !pages ? 'Generated audio'
-      : (images && !queries && !pages ? 'Generated image' : (queries ? 'Searched the web' : 'Read the web')));
+      : (images && !queries && !pages ? 'Generated image' : (queries ? 'Searched the web' : 'Read the web'))));
     label.textContent = verb + (parts.length ? ' · ' + parts.join(' · ') : '');
   }
   box.classList.toggle('live', live);
   box.append(sum, list);
-  if (pending && !live && !state.abortCtrl && (webActive() || imgActive() || audioActive() || videoActive())) {
+  if (pending && !live && !state.abortCtrl && (webActive() || imgActive() || audioActive() || videoActive() || mcpRuntime.toolMap.size > 0)) {
     const b = el('button', 'btn sm primary');
-    b.append(icon(hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search')), 'i sm'), 'Run');
+    b.append(icon(hasMcp ? 'plug' : (hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search'))), 'i sm'), 'Run');
     b.addEventListener('click', (e) => { e.preventDefault(); runWebTools(thread, msg); });
     list.append(b);
     box.open = true;
@@ -4945,11 +5164,11 @@ function createAssistantDom(thread, msg, idx) {
     if (key === lastTools) return;
     lastTools = key;
     toolsWrap.replaceChildren();
-    const webCalls = (v.toolCalls || []).filter((tc) => WEB_TOOL_NAMES.has(tc.name));
+    const webCalls = (v.toolCalls || []).filter((tc) => isManagedTool(tc.name));
     if (webCalls.length) toolsWrap.append(webActivityDom(thread, msg, webCalls, streaming));
     row.classList.toggle('web-only', !v.text && webCalls.length > 0 && webCalls.length === (v.toolCalls || []).length);
     for (const tc of v.toolCalls || []) {
-      if (WEB_TOOL_NAMES.has(tc.name)) continue;
+      if (isManagedTool(tc.name)) continue;
       const card = el('div', 'tool-card');
       const head = el('div', 'tool-head');
       head.append(icon('wrench', 'i sm'), 'Tool call ', el('code', null, tc.name || '…'), el('span', 'muted', tc.id || ''));
@@ -5245,6 +5464,7 @@ function buildRequestBody(thread, upto) {
     ...(imgActive() ? [IMAGE_TOOL] : []),
     ...(audioActive() ? [AUDIO_TOOL] : []),
     ...(videoActive() ? [VIDEO_TOOL, COMPOSE_VIDEO_TOOL] : []),
+    ...mcpToolsForRequest(),
   ];
   const builtInNames = new Set(builtIn.map((t) => t.function?.name));
   const allTools = builtIn.length ? [...userTools.filter((t) => !builtInNames.has(t.function?.name)), ...builtIn] : userTools;
