@@ -12,8 +12,9 @@ dulu sebelum dipercaya (lihat G5).
 
 | | Q6_K (yang di-serve) | Q4_K_M | llama.cpp Q4_K_M (pembanding) |
 |---|---|---|---|
-| Decode, 1 user, MTP draft 1 | ~198–207 tok/s | ~200 tok/s | 125–139 tok/s |
+| Decode, 1 user, MTP draft 1 | ~213–232 tok/s | ~200 tok/s | 125–139 tok/s |
 | Prefill, prompt 6.7K | 1.85 s (~3600 tok/s) | belum diukur dengan kernel baru | ~5240 tok/s |
+| Prefill, prompt 9K / 15.7K / 19K | 2.53 / 4.37 / 5.37 s | belum diukur | — |
 | Context | 128K, KV pool dibagi 4 slot | sama | 16K (yang diuji) |
 
 Pembanding llama.cpp memuat seluruh model di VRAM dengan context 16K. cmod menyimpan semua expert di
@@ -38,6 +39,18 @@ VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara
 - **Self-check saat startup**: 3 prompt greedy dengan jawaban pasti sebelum port dibuka. Kalau gagal,
   server keluar dan systemd memulai ulang; setelah 3 kali gagal, server tetap melayani dengan ERROR.
   Tujuannya menangkap bobot yang rusak di RAM saat disalin ke VRAM (`CMOD_SELFCHECK=0` mematikan).
+- **Decode +6% (~214 → ~227 tok/s, rata-rata 3 prompt × 400 token):** matvec segmented untuk 2–4
+  baris (`matvec_*_seg_b*`; `CMOD_SEG_ROWS=0`), sehingga hc down+inject, qkv+gate GDN, beta+alpha,
+  dan router + gate shared expert (kini dipack bersebelahan) masing-masing satu launch. Prep conv GDN
+  untuk semua baris decode dalam satu launch dengan state tiap baris (`gdn_prep_conv_l2_keep`;
+  `CMOD_GDN_PREP_KEEP=0`). Matvec Q6_K dua baris per warp untuk 2–4 token (`matvec_q6_k_r2_b*`;
+  `CMOD_Q6K_R2=0`): di 3090 matvec batch terikat L1 pada x (4 byte per 0.82 byte bobot), x kini
+  dibaca sekali untuk dua baris. Semua bit-identik dengan jalur lama.
+- **Prefill −8–11%:** skor indexer prompt per tile 8 baris × 64 blok (`idx_score_rows_t`;
+  `CMOD_IDX_TILE=0`), 15.7K 4.85 → 4.56 s. Biaya ini kuadratik terhadap panjang prompt, jadi
+  gain-nya makin besar untuk prompt panjang. GEMM F16 blok MTP lewat tata letak tensor core BF16
+  (`mm_f16_tc`, `mm_hc_up_mix_f16`; `CMOD_F16_TC=0`), −4%. Total 9K 2.75 → 2.53 s, 15.7K 4.87 →
+  4.37 s, 19K 6.05 → 5.37 s.
 - **GDN recurrent prompt, beberapa baris state per thread** (`gdn_recurrent_rows128`;
   `CMOD_GDN_ROWS=0` kembali ke satu warp per baris). Kernel lama terikat bandwidth L1: setiap
   baris state memuat ulang k dan q (1 KB per baris per token, 4 MB per token). Kini satu thread
@@ -204,8 +217,8 @@ yang punya tensor core-nya (P6.1).
 
 ### P7 — Decode lebih cepat
 
-Baseline (*diukur*, Q6_K, MTP draft 1): ~198–207 tok/s. Satu langkah decode ~8.6 ms untuk ~1.8
-token. 3090 sibuk ~5.5 ms dan 5080 ~2.35 ms, bergantian. Batas bandwidth Q6_K ~2.6 ms per token.
+Baseline (*diukur*, Q6_K, MTP draft 1): ~213–232 tok/s (2026-12-09 sore). Sebelum itu ~198–207 tok/s
+dengan satu langkah decode ~8.6 ms untuk ~1.8 token. 3090 sibuk ~5.5 ms dan 5080 ~2.35 ms, bergantian. Batas bandwidth Q6_K ~2.6 ms per token.
 Angka profil diambil dengan nsys `--cuda-graph-trace=node`, yang membesar-besarkan overhead kernel
 kecil, jadi ukur ulang tanpa nsys untuk baseline akhir.
 
@@ -221,7 +234,7 @@ kecil, jadi ukur ulang tanpa nsys untuk baseline akhir.
   dari perpindahan antar GPU lewat pinned host memory. Ukur dulu sebelum dikerjakan.
 - **P7.5** `--draft-max` 2–3: ditolak (lihat tabel). Opsi yang masih terbuka: draft adaptif per
   acceptance rate, hanya kalau verify 3 baris bisa dibuat jauh lebih murah.
-- **P7.6** Fusion kernel: ~800 kernel per langkah (3090 ~510, 5080 ~314). Gabungkan rmsnorm→matvec,
+- **P7.6** Fusion kernel (sebagian selesai: matvec segmented 2–4 baris, prep GDN keep): ~800 kernel per langkah (3090 ~510, 5080 ~314). Gabungkan rmsnorm→matvec,
   rantai GDN (prep/conv/l2/recurrent), dan moe_tail + combine. *Perkiraan:* 5–15%.
 - **P7.7** Seimbangkan split layer. 3090 memegang 24/40 layer dan ~1.5× lebih lambat per layer
   (*diukur* saat prefill: sibuk 2.6 s vs 1.0 s di 5080). Pindahkan layer ke 5080 kalau VRAM-nya lepas
@@ -275,7 +288,9 @@ Wajib lulus sebelum satu tipe atau optimasi dianggap selesai.
 ## Urutan yang disarankan
 
 1. **P0.5** (KLD/PPL harness): murah, dan diperlukan sebelum keputusan apa pun soal 4-bit.
-2. Tile GEMM dense int8 lebih besar (sisa P2.1; 343 ms di 3090), lalu GDN chunked (sisa P8.3).
+2. Tile GEMM int8 lebih besar (`mmq_q6_body` 128×64: dense ~0.7 s dan expert ~1.0 s per prompt
+   15.7K di 3090; dense ~13% dari puncak int8, terikat issue karena IMAD skala per 16 dan unpack
+   tile 64×32), lalu GDN chunked (sisa P8.3).
 3. **P8.4b** batas prefill saat ada decode.
 4. **P2.4** KV cache INT8: membebaskan VRAM untuk **P7.7** (seimbangkan layer) dan context lebih
    panjang (**P8.5**).

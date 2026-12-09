@@ -1020,6 +1020,56 @@ fn matvec_segs_match_separate() {
     }
 }
 
+/// The segmented launch for 2-4 token rows gives exactly `launch_matvec_rows` per matrix (Q6_K,
+/// dense wide and tall), with each segment's own y row stride; a gap between the matrices
+/// declines (false) instead.
+#[test]
+fn matvec_segs_rows_match_separate() {
+    use super::cuda::DevAddr;
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    let cases: [(T, usize, &[usize], usize, bool); 7] = [
+        (T::Q6K, 2048, &[8192, 4096], 0, true),
+        (T::Q6K, 1024, &[40, 24, 8], 0, true),
+        (T::BF16, 8192, &[256, 4], 0, true),
+        (T::BF16, 2048, &[32, 32], 0, true),
+        (T::BF16, 256, &[512, 64], 0, true), // tall
+        (T::F32, 2048, &[256, 1], 0, true),
+        (T::Q6K, 1024, &[40, 24], 3, false),
+    ];
+    for (ty, cols, rows, gap, fused) in cases {
+        let (e, bb) = ty.block_geometry().unwrap();
+        let rb = cols / e as usize * bb as usize;
+        let total: usize = rows.iter().sum::<usize>() + gap;
+        let w = d.upload_u8(&rand_weights(ty, total, cols, 9)).unwrap();
+        for n in 2..=4usize {
+            let xs = cols + 8;
+            let x = up(&d, &rnd(n * xs, 31 + n as u64));
+            let strides: Vec<usize> = rows.iter().enumerate().map(|(i, &r)| r + 4 * i).collect();
+            let ys: Vec<_> = rows.iter().zip(&strides).map(|(_, &st)| d.alloc_f32(n * st).unwrap()).collect();
+            let mut segs = Vec::new();
+            let mut row0 = 0usize;
+            for (i, &r) in rows.iter().enumerate() {
+                segs.push((row0 * rb, r as u32, ys[i].addr(), strides[i]));
+                row0 += r + if i == 0 { gap } else { 0 };
+            }
+            let did = d.launch_matvec_segs_rows(&w, ty, cols as u32, &segs, &x, xs, n).unwrap();
+            assert_eq!(did, fused, "{ty:?} cols {cols} n {n}");
+            if !did {
+                continue;
+            }
+            for (i, &(off, r, _, st)) in segs.iter().enumerate() {
+                let yr = d.alloc_f32(n * st).unwrap();
+                d.launch_matvec_rows(&w, off, ty, r, cols as u32, &x, xs, &yr, st, n).unwrap();
+                let (a, b) = (down(&d, &ys[i], n * st), down(&d, &yr, n * st));
+                for t in 0..n {
+                    assert_eq!(&a[t * st..t * st + r as usize], &b[t * st..t * st + r as usize], "{ty:?} cols {cols} n {n} seg {i} t {t}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn logits_topk_matches_host_sort() {
     use crate::backend::nvme_moe::cuda::{logits_topk_cand_len, LOGITS_TOPK};
@@ -1252,44 +1302,47 @@ fn hc_up_mix_matches_separate() {
     }
 }
 
-/// Wide batches: the tensor-core hc_up_mix (BF16, hc 4) stays close to the exact separate kernels.
+/// Wide batches: the tensor-core hc_up_mix (BF16 / F16, hc 4) and dense GEMMs stay close to the
+/// exact separate kernels.
 #[test]
 fn hc_up_mix_mma_close() {
     use crate::backend::nvme_moe::gguf::GgmlType as T;
     let Some(d) = dev() else { return };
     let (embd, hc, lr) = (2048usize, 4usize, 256usize);
-    let w = d.upload_u8(&rand_weights(T::BF16, hc * embd, lr, 21)).unwrap();
-    for rows in [32usize, 45] {
-        let lo0: Vec<f32> = rnd(rows * lr, 30 + rows as u64).iter().map(|v| v * 4.0).collect();
-        let xn = up(&d, &rnd(rows * hc * embd, 31));
-        let (la, lb) = (up(&d, &lo0), up(&d, &lo0));
-        let (oa, ob) = (d.alloc_f32(rows * embd).unwrap(), d.alloc_f32(rows * embd).unwrap());
-        let gate = d.alloc_f32(rows * hc * embd).unwrap();
-        let scale = 1.0 / hc as f32;
-        assert!(d.hc_up_mix_rows(&w, 0, T::BF16, lr as u32, &la, scale, &xn, &oa, embd as u32, hc as u32, rows as u32).unwrap());
-        d.silu_scale_inplace(&lb, (rows * lr) as u32, scale).unwrap();
-        for t in 0..rows {
-            d.launch_matvec_rows(&w, 0, T::BF16, (hc * embd) as u32, lr as u32, &at(&lb, t * lr), lr, &at(&gate, t * hc * embd), hc * embd, 1).unwrap();
-        }
-        d.hc_mix_rows(&xn, &gate, &ob, embd as u32, hc as u32, rows as u32).unwrap();
-        let (ga, gb) = (down(&d, &oa, rows * embd), down(&d, &ob, rows * embd));
-        for t in 0..rows {
-            close_rms(&format!("hc_up_mix mma rows={rows} t={t}"), &ga[t * embd..(t + 1) * embd], &gb[t * embd..(t + 1) * embd], 1e-2);
+    for ty in [T::BF16, T::F16] {
+        let w = d.upload_u8(&rand_weights(ty, hc * embd, lr, 21)).unwrap();
+        for rows in [32usize, 45] {
+            let lo0: Vec<f32> = rnd(rows * lr, 30 + rows as u64).iter().map(|v| v * 4.0).collect();
+            let xn = up(&d, &rnd(rows * hc * embd, 31));
+            let (la, lb) = (up(&d, &lo0), up(&d, &lo0));
+            let (oa, ob) = (d.alloc_f32(rows * embd).unwrap(), d.alloc_f32(rows * embd).unwrap());
+            let gate = d.alloc_f32(rows * hc * embd).unwrap();
+            let scale = 1.0 / hc as f32;
+            assert!(d.hc_up_mix_rows(&w, 0, ty, lr as u32, &la, scale, &xn, &oa, embd as u32, hc as u32, rows as u32).unwrap());
+            d.silu_scale_inplace(&lb, (rows * lr) as u32, scale).unwrap();
+            for t in 0..rows {
+                d.launch_matvec_rows(&w, 0, ty, (hc * embd) as u32, lr as u32, &at(&lb, t * lr), lr, &at(&gate, t * hc * embd), hc * embd, 1).unwrap();
+            }
+            d.hc_mix_rows(&xn, &gate, &ob, embd as u32, hc as u32, rows as u32).unwrap();
+            let (ga, gb) = (down(&d, &oa, rows * embd), down(&d, &ob, rows * embd));
+            for t in 0..rows {
+                close_rms(&format!("hc_up_mix mma {ty:?} rows={rows} t={t}"), &ga[t * embd..(t + 1) * embd], &gb[t * embd..(t + 1) * embd], 1e-2);
+            }
         }
     }
-    // dense BF16 GEMM vs one matvec per row
-    for (rows, cols) in [(4096usize, 2048usize), (600, 256)] {
-        let w = d.upload_u8(&rand_weights(T::BF16, rows, cols, 5)).unwrap();
+    // dense BF16 / F16 GEMM vs one matvec per row
+    for (ty, rows, cols) in [(T::BF16, 4096usize, 2048usize), (T::BF16, 600, 256), (T::F16, 4096, 2048), (T::F16, 600, 4096)] {
+        let w = d.upload_u8(&rand_weights(ty, rows, cols, 5)).unwrap();
         let n = 40usize;
         let x = up(&d, &rnd(n * cols, 8));
         let (yb, yr) = (d.alloc_f32(n * rows).unwrap(), d.alloc_f32(n * rows).unwrap());
-        d.launch_matvec_rows(&w, 0, T::BF16, rows as u32, cols as u32, &x, cols, &yb, rows, n).unwrap();
+        d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &x, cols, &yb, rows, n).unwrap();
         for t in 0..n {
-            d.launch_matvec(&w, 0, T::BF16, rows as u32, cols as u32, &at(&x, t * cols), &at(&yr, t * rows)).unwrap();
+            d.launch_matvec(&w, 0, ty, rows as u32, cols as u32, &at(&x, t * cols), &at(&yr, t * rows)).unwrap();
         }
         let (gb, gr) = (down(&d, &yb, n * rows), down(&d, &yr, n * rows));
         for t in 0..n {
-            close_rms(&format!("bf16 mma {rows}x{cols} t={t}"), &gb[t * rows..(t + 1) * rows], &gr[t * rows..(t + 1) * rows], 1e-2);
+            close_rms(&format!("{ty:?} mma {rows}x{cols} t={t}"), &gb[t * rows..(t + 1) * rows], &gr[t * rows..(t + 1) * rows], 1e-2);
         }
     }
 }
@@ -2072,69 +2125,70 @@ fn down_u16_as_u32(d: &CudaMoeDevice, b: &CudaSlice<u16>, n16: usize) -> Vec<u32
 fn indexer_rows_match_per_row() {
     let Some(d) = dev() else { return };
     let (kp, hd, nh, n_top) = (4u32, 128u32, 4u32, 8u32);
-    let (pos0, run) = (50u32, 70u32);
-    let max_blocks = 64usize;
-    let (n_rot, base, eps) = (64u32, 10000.0f32, 1e-6f32);
-    let mut wv = rnd(hd as usize, 1).iter().map(|v| 1.0 + 0.3 * v).collect::<Vec<f32>>();
-    wv.extend(rnd(hd as usize, 2).iter().map(|v| 1.0 + 0.3 * v));
-    let w = d.upload_u8(&bytes(&wv)).unwrap();
-    let (kn, qn) = (0u64, hd as u64 * 4);
-    let zeros = vec![0u32; (max_blocks + kp as usize) * hd as usize];
-    let mk = || {
-        let ring = d.alloc_u16((kp * hd) as usize).unwrap();
-        let pooled = d.alloc_u16(max_blocks * hd as usize).unwrap();
-        d.htod_u32(&zeros[..(kp * hd / 2) as usize], &super::cuda::At(ring.addr())).unwrap();
-        d.htod_u32(&zeros[..max_blocks * hd as usize / 2], &super::cuda::At(pooled.addr())).unwrap();
-        (ring, pooled)
-    };
-    let ((ring_a, pool_a), (ring_b, pool_b)) = (mk(), mk());
-    let pre = up(&d, &rnd((pos0 * hd) as usize, 3));
-    for p in 0..pos0 {
-        for (ring, pool) in [(&ring_a, &pool_a), (&ring_b, &pool_b)] {
-            d.idx_push(&at(&pre, (p * hd) as usize), ring, pool, &w, kn, p, RopePos::plain((p + 1).saturating_sub(kp)), kp, hd,
+    // the second case spans several 64-block score tiles
+    for (pos0, run, max_blocks) in [(50u32, 70u32, 64usize), (700, 260, 256)] {
+        let (n_rot, base, eps) = (64u32, 10000.0f32, 1e-6f32);
+        let mut wv = rnd(hd as usize, 1).iter().map(|v| 1.0 + 0.3 * v).collect::<Vec<f32>>();
+        wv.extend(rnd(hd as usize, 2).iter().map(|v| 1.0 + 0.3 * v));
+        let w = d.upload_u8(&bytes(&wv)).unwrap();
+        let (kn, qn) = (0u64, hd as u64 * 4);
+        let zeros = vec![0u32; (max_blocks + kp as usize) * hd as usize];
+        let mk = || {
+            let ring = d.alloc_u16((kp * hd) as usize).unwrap();
+            let pooled = d.alloc_u16(max_blocks * hd as usize).unwrap();
+            d.htod_u32(&zeros[..(kp * hd / 2) as usize], &super::cuda::At(ring.addr())).unwrap();
+            d.htod_u32(&zeros[..max_blocks * hd as usize / 2], &super::cuda::At(pooled.addr())).unwrap();
+            (ring, pooled)
+        };
+        let ((ring_a, pool_a), (ring_b, pool_b)) = (mk(), mk());
+        let pre = up(&d, &rnd((pos0 * hd) as usize, 3));
+        for p in 0..pos0 {
+            for (ring, pool) in [(&ring_a, &pool_a), (&ring_b, &pool_b)] {
+                d.idx_push(&at(&pre, (p * hd) as usize), ring, pool, &w, kn, p, RopePos::plain((p + 1).saturating_sub(kp)), kp, hd,
+                           n_rot, base, eps).unwrap();
+            }
+        }
+        let kraw = up(&d, &rnd((run * hd) as usize, 4));
+        let qsrc = rnd((run * nh * hd) as usize, 5);
+        let (qa, qb) = (up(&d, &qsrc), up(&d, &qsrc));
+        let max_sel = (n_top * kp + kp) as usize;
+        let sel_a = d.alloc_u32(run as usize * max_sel).unwrap();
+        let sel_b = d.alloc_u32(run as usize * max_sel).unwrap();
+        let scores = d.alloc_f32(max_blocks).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let needs = |p: u32| (p + 1) / kp > n_top;
+        for t in 0..run {
+            let p = pos0 + t;
+            d.idx_push(&at(&kraw, (t * hd) as usize), &ring_a, &pool_a, &w, kn, p, RopePos::plain((p + 1).saturating_sub(kp)), kp, hd,
                        n_rot, base, eps).unwrap();
+            if needs(p) {
+                let q = at(&qa, (t * nh * hd) as usize);
+                d.head_norm_rope(&q, &w, Some(qn), nh, hd, RopePos::plain(p), base, eps, true, n_rot).unwrap();
+                d.idx_score(&q, &pool_a, &scores, (p + 1) / kp, nh, hd, scale).unwrap();
+                d.idx_topk(&scores, &at(&sel_a, t as usize * max_sel), (p + 1) / kp, n_top, kp, p).unwrap();
+            }
         }
-    }
-    let kraw = up(&d, &rnd((run * hd) as usize, 4));
-    let qsrc = rnd((run * nh * hd) as usize, 5);
-    let (qa, qb) = (up(&d, &qsrc), up(&d, &qsrc));
-    let max_sel = (n_top * kp + kp) as usize;
-    let sel_a = d.alloc_u32(run as usize * max_sel).unwrap();
-    let sel_b = d.alloc_u32(run as usize * max_sel).unwrap();
-    let scores = d.alloc_f32(max_blocks).unwrap();
-    let scale = 1.0 / (hd as f32).sqrt();
-    let needs = |p: u32| (p + 1) / kp > n_top;
-    for t in 0..run {
-        let p = pos0 + t;
-        d.idx_push(&at(&kraw, (t * hd) as usize), &ring_a, &pool_a, &w, kn, p, RopePos::plain((p + 1).saturating_sub(kp)), kp, hd,
-                   n_rot, base, eps).unwrap();
-        if needs(p) {
-            let q = at(&qa, (t * nh * hd) as usize);
-            d.head_norm_rope(&q, &w, Some(qn), nh, hd, RopePos::plain(p), base, eps, true, n_rot).unwrap();
-            d.idx_score(&q, &pool_a, &scores, (p + 1) / kp, nh, hd, scale).unwrap();
-            d.idx_topk(&scores, &at(&sel_a, t as usize * max_sel), (p + 1) / kp, n_top, kp, p).unwrap();
+        d.idx_push_rows(&kraw, hd as u64, &ring_b, &pool_b, &w, kn, pos0, run, kp, hd, n_rot, base, eps).unwrap();
+        d.head_norm_rope_rows(&qb, (nh * hd) as u64, &w, Some(qn), nh, hd, pos0, base, eps, true, n_rot, run).unwrap();
+        d.idx_select_rows(&qb, (nh * hd) as u64, &pool_b, &sel_b, max_sel as u64, pos0, run, kp, n_top, nh, hd, scale).unwrap();
+        let nblk = ((pos0 + run) / kp) as usize;
+        assert_eq!(down_u16_as_u32(&d, &pool_a, nblk * hd as usize), down_u16_as_u32(&d, &pool_b, nblk * hd as usize), "pooled");
+        assert_eq!(down_u16_as_u32(&d, &ring_a, (kp * hd) as usize), down_u16_as_u32(&d, &ring_b, (kp * hd) as usize), "ring");
+        let (ga, gb) = (down(&d, &qa, qsrc.len()), down(&d, &qb, qsrc.len()));
+        let mut sa = vec![0u32; run as usize * max_sel];
+        let mut sb = sa.clone();
+        d.dtoh_u32(&sel_a, &mut sa).unwrap();
+        d.dtoh_u32(&sel_b, &mut sb).unwrap();
+        for t in 0..run as usize {
+            let p = pos0 + t as u32;
+            if !needs(p) {
+                continue;
+            }
+            let row = (t * (nh * hd) as usize)..((t + 1) * (nh * hd) as usize);
+            assert_bits(&format!("q row {t}"), &ga[row.clone()], &gb[row]);
+            let k = (n_top * kp + (p + 1) % kp) as usize;
+            assert_eq!(&sa[t * max_sel..t * max_sel + k], &sb[t * max_sel..t * max_sel + k], "sel row {t}");
         }
-    }
-    d.idx_push_rows(&kraw, hd as u64, &ring_b, &pool_b, &w, kn, pos0, run, kp, hd, n_rot, base, eps).unwrap();
-    d.head_norm_rope_rows(&qb, (nh * hd) as u64, &w, Some(qn), nh, hd, pos0, base, eps, true, n_rot, run).unwrap();
-    d.idx_select_rows(&qb, (nh * hd) as u64, &pool_b, &sel_b, max_sel as u64, pos0, run, kp, n_top, nh, hd, scale).unwrap();
-    let nblk = ((pos0 + run) / kp) as usize;
-    assert_eq!(down_u16_as_u32(&d, &pool_a, nblk * hd as usize), down_u16_as_u32(&d, &pool_b, nblk * hd as usize), "pooled");
-    assert_eq!(down_u16_as_u32(&d, &ring_a, (kp * hd) as usize), down_u16_as_u32(&d, &ring_b, (kp * hd) as usize), "ring");
-    let (ga, gb) = (down(&d, &qa, qsrc.len()), down(&d, &qb, qsrc.len()));
-    let mut sa = vec![0u32; run as usize * max_sel];
-    let mut sb = sa.clone();
-    d.dtoh_u32(&sel_a, &mut sa).unwrap();
-    d.dtoh_u32(&sel_b, &mut sb).unwrap();
-    for t in 0..run as usize {
-        let p = pos0 + t as u32;
-        if !needs(p) {
-            continue;
-        }
-        let row = (t * (nh * hd) as usize)..((t + 1) * (nh * hd) as usize);
-        assert_bits(&format!("q row {t}"), &ga[row.clone()], &gb[row]);
-        let k = (n_top * kp + (p + 1) % kp) as usize;
-        assert_eq!(&sa[t * max_sel..t * max_sel + k], &sb[t * max_sel..t * max_sel + k], "sel row {t}");
     }
 }
 
@@ -2317,6 +2371,108 @@ fn gdn_prep_conv_rows_match_per_row() {
     assert_bits("beta", &down(&d, &ba, ab.len()), &down(&d, &bb, ab.len()));
     assert_bits("alpha", &down(&d, &aa, al.len()), &down(&d, &alb, al.len()));
     assert_bits("state", &down(&d, &states[rows], ch * hist), &down(&d, &sb, ch * hist));
+}
+
+/// GDN conv prep of 2-4 decode rows in one launch = one gdn_prep_conv_l2 per row with the state
+/// chained: outputs, beta/alpha and every row's state copy bit for bit.
+#[test]
+fn gdn_prep_conv_keep_matches_per_row() {
+    use super::cuda::DevAddr;
+    let Some(d) = dev() else { return };
+    let (hd, n_qk, n_heads, kern, dt) = (128u32, 2u32, 6u32, 4u32, 32u32);
+    let ch = (hd * n_heads) as usize;
+    let hist = (kern - 1) as usize;
+    let mut wv = rnd(ch * kern as usize, 31);
+    let conv_off = 0u64;
+    let dt_off = (wv.len() * 4) as u64;
+    wv.extend(rnd(dt as usize, 32));
+    let a_off = (wv.len() * 4) as u64;
+    wv.extend(rnd(dt as usize, 33).iter().map(|v| -v.abs()));
+    let w = d.upload_u8(&bytes(&wv)).unwrap();
+    for rows in 2..=4usize {
+        let x = up(&d, &rnd(rows * ch, 34 + rows as u64));
+        let st0 = rnd(ch * hist, 35);
+        let ab = rnd(rows * dt as usize, 36);
+        let al = rnd(rows * dt as usize, 37);
+        let (ba, bb, aa, alb) = (up(&d, &ab), up(&d, &ab), up(&d, &al), up(&d, &al));
+        let (oa, ob) = (d.alloc_f32(rows * ch).unwrap(), d.alloc_f32(rows * ch).unwrap());
+        let states: Vec<_> = (0..=rows).map(|_| d.alloc_f32(ch * hist).unwrap()).collect();
+        d.htod_f32(&st0, &states[0]).unwrap();
+        for t in 0..rows {
+            assert!(d.gdn_prep_conv_l2(&at(&x, t * ch), &states[t], &states[t + 1], &w, conv_off, &at(&oa, t * ch), ch as u32,
+                kern, hist as u32, n_qk, hd, 1e-6, &at(&ba, t * dt as usize), &at(&aa, t * dt as usize), dt_off, a_off, dt).unwrap());
+        }
+        let sb = up(&d, &st0);
+        let kept: Vec<_> = (0..rows).map(|_| d.alloc_f32(ch * hist).unwrap()).collect();
+        let outs: Vec<u64> = kept.iter().map(|k| k.addr()).collect();
+        assert!(d.gdn_prep_conv_l2_keep(&x, ch as u64, &sb, &outs, &w, conv_off, &ob, ch as u64, ch as u32, kern,
+            hist as u32, n_qk, hd, 1e-6, &bb, &alb, dt as u64, dt_off, a_off, dt).unwrap());
+        assert_bits("out", &down(&d, &oa, rows * ch), &down(&d, &ob, rows * ch));
+        assert_bits("beta", &down(&d, &ba, ab.len()), &down(&d, &bb, ab.len()));
+        assert_bits("alpha", &down(&d, &aa, al.len()), &down(&d, &alb, al.len()));
+        for t in 0..rows {
+            assert_bits(&format!("state {t}"), &down(&d, &states[t + 1], ch * hist), &down(&d, &kept[t], ch * hist));
+        }
+        // a copy that aliases the input state declines
+        let alias = [outs[0], sb.addr()];
+        assert!(!d.gdn_prep_conv_l2_keep(&x, ch as u64, &sb, &alias, &w, conv_off, &ob, ch as u64, ch as u32, kern,
+            hist as u32, n_qk, hd, 1e-6, &bb, &alb, dt as u64, dt_off, a_off, dt).unwrap());
+    }
+}
+
+/// Two Q6_K rows per warp = one row per warp, bit for bit (odd row counts included).
+#[test]
+fn matvec_q6k_r2_matches_r1() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for (rows, cols) in [(2048usize, 4096usize), (37, 512), (1, 256), (300, 2048)] {
+        let w = d.upload_u8(&rand_weights(T::Q6K, rows, cols, 13)).unwrap();
+        for nb in 2..=4usize {
+            let (xs, ys) = (cols + 4, rows + 3);
+            let x = up(&d, &rnd(nb * xs, 17 + nb as u64));
+            let (ya, yb) = (d.alloc_f32(nb * ys).unwrap(), d.alloc_f32(nb * ys).unwrap());
+            d.test_matvec_q6k_batch(&w, 0, rows as u32, cols as u32, &x, xs as u64, &ya, ys as u64, nb, false).unwrap();
+            d.test_matvec_q6k_batch(&w, 0, rows as u32, cols as u32, &x, xs as u64, &yb, ys as u64, nb, true).unwrap();
+            let (a, b) = (down(&d, &ya, nb * ys), down(&d, &yb, nb * ys));
+            for t in 0..nb {
+                assert_bits(&format!("{rows}x{cols} nb {nb} t {t}"), &a[t * ys..t * ys + rows], &b[t * ys..t * ys + rows]);
+            }
+        }
+    }
+}
+
+/// Decode matvec speed per shape (Q6_K, 1-3 token rows), weights rotated over 16 copies so they
+/// come from DRAM, not L2.
+#[test]
+#[ignore]
+fn matvec_rows_bench() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for (rows, cols) in [(2048usize, 4096usize), (4096, 2048), (8192, 2048), (12288, 2048), (2048, 512)] {
+        let copies = 16usize;
+        let one = rand_weights(T::Q6K, rows, cols, 3);
+        let mut all = Vec::with_capacity(one.len() * copies);
+        for _ in 0..copies {
+            all.extend_from_slice(&one);
+        }
+        let w = d.upload_u8(&all).unwrap();
+        for n in 1..=3usize {
+            let x = up(&d, &rnd(n * cols, 5));
+            let y = d.alloc_f32(n * rows).unwrap();
+            let iters = 400usize;
+            for i in 0..32 {
+                d.launch_matvec_rows(&w, (i % copies) * one.len(), T::Q6K, rows as u32, cols as u32, &x, cols, &y, rows, n).unwrap();
+            }
+            d.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for i in 0..iters {
+                d.launch_matvec_rows(&w, (i % copies) * one.len(), T::Q6K, rows as u32, cols as u32, &x, cols, &y, rows, n).unwrap();
+            }
+            d.synchronize().unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!("bench q6k {rows}x{cols} n={n}: {us:.1} us, {:.0} GB/s", one.len() as f64 / us / 1e3);
+        }
+    }
 }
 
 /// Error statistics of the Q6_K prefill GEMM vs the f32 matvec (run with CMOD_MMQ8=0 and =1).

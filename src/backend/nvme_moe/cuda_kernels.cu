@@ -1183,6 +1183,67 @@ extern "C" __global__ void idx_score_rows(const float* q, ulong qs, const ushort
     idx_score_body(q + blockIdx.y * qs, pooled, scores + blockIdx.y * ss, n_vis, n_head, hd, scale);
 }
 
+// idx_score_rows over tiles of 8 rows × 64 blocks: the 8 rows' q (n_head*hd <= 512 floats each)
+// sit in shared memory and thread (key kk = tid & 63, row pair rg = tid >> 6) dots its pooled key
+// with 2 rows × n_head heads, 8 dims per step (q reads are warp broadcasts). Same scores up to
+// summation order. grid (ceil(n_vis_max / 64), ceil(rows / 8)), block 256; hd % 8 == 0.
+extern "C" __global__ void __launch_bounds__(256) idx_score_rows_t(const float* __restrict__ q, ulong qs,
+        const ushort* __restrict__ pooled, float* __restrict__ scores, ulong ss, uint pos0, uint rows, uint kpool,
+        uint n_top, uint n_head, uint hd, float scale) {
+    __shared__ __align__(16) float sq[8 * 512];
+    const uint qd = n_head * hd;
+    const uint rb = blockIdx.y * 8;
+    const uint last = min(rb + 8, rows) - 1;
+    const uint nv_last = (pos0 + last + 1) / kpool;
+    if (nv_last <= n_top || blockIdx.x * 64 >= nv_last) return;
+    for (uint i = threadIdx.x; i < 8 * qd; i += blockDim.x) {
+        const uint r = i / qd, c = i % qd;
+        sq[r * qd + c] = rb + r < rows ? q[(ulong)(rb + r) * qs + c] : 0.0f;
+    }
+    __syncthreads();
+    const uint kk = threadIdx.x & 63, rg = threadIdx.x >> 6;
+    const uint j = blockIdx.x * 64 + kk;
+    if (j >= nv_last) return;
+    const ushort* k = pooled + (ulong)j * hd;
+    const float* q0 = sq + (2 * rg) * qd;
+    const float* q1 = q0 + qd;
+    float dot[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    for (uint d = 0; d < hd; d += 8) {
+        const uint4 kr = *(const uint4*)(k + d);
+        float kv[8];
+        const uint ku[4] = {kr.x, kr.y, kr.z, kr.w};
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            kv[2 * i] = h2f((ushort)(ku[i] & 0xffffu));
+            kv[2 * i + 1] = h2f((ushort)(ku[i] >> 16));
+        }
+        #pragma unroll
+        for (uint h = 0; h < 4; h++) {
+            if (h < n_head) {
+                const float4 a0 = *(const float4*)(q0 + h * hd + d), a1 = *(const float4*)(q0 + h * hd + d + 4);
+                const float4 b0 = *(const float4*)(q1 + h * hd + d), b1 = *(const float4*)(q1 + h * hd + d + 4);
+                dot[0][h] += kv[0] * a0.x + kv[1] * a0.y + kv[2] * a0.z + kv[3] * a0.w
+                           + kv[4] * a1.x + kv[5] * a1.y + kv[6] * a1.z + kv[7] * a1.w;
+                dot[1][h] += kv[0] * b0.x + kv[1] * b0.y + kv[2] * b0.z + kv[3] * b0.w
+                           + kv[4] * b1.x + kv[5] * b1.y + kv[6] * b1.z + kv[7] * b1.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < 2; t++) {
+        const uint r = rb + 2 * rg + t;
+        if (r >= rows) continue;
+        const uint n_vis = (pos0 + r + 1) / kpool;
+        if (n_vis <= n_top || j >= n_vis) continue;
+        float score = 0.0f;
+        #pragma unroll
+        for (uint h = 0; h < 4; h++) {
+            if (h < n_head) score += fmaxf(dot[t][h], 0.0f) * scale;
+        }
+        scores[(ulong)r * ss + j] = score;
+    }
+}
+
 __device__ __forceinline__ uint idx_key(float s) {
     uint u = __float_as_uint(s);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -1871,6 +1932,124 @@ MVS_DENSE(f32, DT_F32, 4)
 MVS_DENSE(f16, DT_F16, 2)
 MVS_DENSE(bf16, DT_BF16, 2)
 
+// Segmented matvec for NB tokens (decode with draft rows): the segments as above, token t's x at
+// x + t*xs and its y at seg_y + t*ys[i] (each segment has its own row stride). Each row runs the
+// batched body (matvec_*_b<NB>), so results are bit-identical to one batched launch per matrix.
+struct MvSegsB { ulong y[4]; uint end[4]; uint ys[4]; };
+__device__ __forceinline__ float* segb_y(const MvSegsB& s, uint row, ulong& ys) {
+    if (row < s.end[0]) { ys = s.ys[0]; return (float*)s.y[0]; }
+    if (row < s.end[1]) { ys = s.ys[1]; return (float*)s.y[1] - s.end[0]; }
+    if (row < s.end[2]) { ys = s.ys[2]; return (float*)s.y[2] - s.end[1]; }
+    ys = s.ys[3];
+    return (float*)s.y[3] - s.end[2];
+}
+#define MVSB_ARGS const uchar* __restrict__ w_raw, const float* __restrict__ x, ulong xs, MvSegsB segs, \
+                  uint rows, uint cols, ulong off
+#define MVSB_DENSE(T, DT, ES, N) \
+extern "C" __global__ void matvec_##T##_wide_seg_b##N(MVSB_ARGS) { \
+    ulong ys; float* y = segb_y(segs, blockIdx.x, ys); \
+    matvec_dense_wide_batch<DT, ES, N>(w_raw, x, xs, y, ys, rows, cols, off); } \
+extern "C" __global__ void matvec_##T##_tall_seg_b##N(MVSB_ARGS) { \
+    ulong ys; float* y = segb_y(segs, blockIdx.x * 8 + (threadIdx.x >> 5), ys); \
+    matvec_dense_tall_batch<DT, ES, N>(w_raw, x, xs, y, ys, rows, cols, off); }
+#define MVSB_ALL(N) \
+extern "C" __global__ void matvec_q6_k_seg_b##N(MVSB_ARGS) { \
+    ulong ys; float* y = segb_y(segs, blockIdx.x * 4 + (threadIdx.x >> 5), ys); \
+    matvec_q6_k_batch_body<N>(w_raw, x, xs, y, ys, rows, cols, off); } \
+MVSB_DENSE(f32, DT_F32, 4, N) \
+MVSB_DENSE(f16, DT_F16, 2, N) \
+MVSB_DENSE(bf16, DT_BF16, 2, N)
+MVSB_ALL(2)
+MVSB_ALL(3)
+MVSB_ALL(4)
+
+// ---- Q6_K matvec for 2-4 tokens, two rows per warp ----
+// Warp p computes rows 2p and 2p+1 and reads each x float4 once for both: x costs 4 bytes per
+// token for every 0.82-byte weight, so its L1 traffic, not DRAM, bounds the one-row kernel on
+// the RTX 3090 from two tokens on. Per row the arithmetic is q6k_dot_v3_batch's, in the same
+// order, so results equal matvec_q6_k_b<NB> bit for bit. Needs the aligned path (w_raw + off
+// even, x 16-byte aligned, xs % 4 == 0): the launcher checks. 8 rows per 128-thread block.
+template <int NB>
+__device__ __forceinline__ void q6k_dot_v3_batch2(const uchar* __restrict__ r0, const uchar* __restrict__ r1,
+        const float* __restrict__ x, ulong xs, uint nb, uint lane, float* acc0, float* acc1) {
+    const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    #pragma unroll 2
+    for (uint b = lane >> 4; b < nb; b += 2) {
+        float w[2][16], dd[2], c[2][4];
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const uchar* blk = (r == 0 ? r0 : r1) + (ulong)b * 210;
+            const uint lo = ld32_a2(blk + n * 64 + l0);
+            const uint hi = ld32_a2(blk + n * 64 + 32 + l0);
+            const uint qh = ld32_a2(blk + 128 + n * 32 + l0);
+            const i8* sc = (const i8*)(blk + 192 + n * 8 + (l0 >> 4));
+            dd[r] = h2f(*(const ushort*)(blk + 208));
+            const uint q1 = (lo & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
+            const uint q2 = (hi & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
+            const uint q3 = ((lo >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+            const uint q4 = ((hi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+            #pragma unroll
+            for (uint i = 0; i < 4; i++) {
+                w[r][i] = q6_to_f(q1, i); w[r][4 + i] = q6_to_f(q2, i);
+                w[r][8 + i] = q6_to_f(q3, i); w[r][12 + i] = q6_to_f(q4, i);
+            }
+            c[r][0] = (float)sc[0]; c[r][1] = (float)sc[2]; c[r][2] = (float)sc[4]; c[r][3] = (float)sc[6];
+        }
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float* xn = x + t * xs + b * 256 + n * 128 + l0;
+            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                const float* wr = w[r];
+                float s1 = wr[0] * x0.x, s2 = wr[4] * x1.x, s3 = wr[8] * x2.x, s4 = wr[12] * x3.x;
+                s1 += wr[1] * x0.y; s2 += wr[5] * x1.y; s3 += wr[9] * x2.y; s4 += wr[13] * x3.y;
+                s1 += wr[2] * x0.z; s2 += wr[6] * x1.z; s3 += wr[10] * x2.z; s4 += wr[14] * x3.z;
+                s1 += wr[3] * x0.w; s2 += wr[7] * x1.w; s3 += wr[11] * x2.w; s4 += wr[15] * x3.w;
+                float* acc = r == 0 ? acc0 : acc1;
+                acc[t] += dd[r] * (c[r][0] * s1 + c[r][1] * s2 + c[r][2] * s3 + c[r][3] * s4);
+            }
+        }
+    }
+}
+// Rows ra and rb (rb == ra when ra is the last row: computed twice, written once).
+template <int NB>
+__device__ __forceinline__ void matvec_q6_k_r2_rows(const uchar* __restrict__ w_raw, const float* __restrict__ x,
+        ulong xs, uint ra, uint rb, uint cols, ulong off, float* ya, ulong ysa, float* yb, ulong ysb, bool write_b) {
+    const uint lane = threadIdx.x & 31;
+    const uint nb = cols / 256;
+    float a0[NB], a1[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    q6k_dot_v3_batch2<NB>(w_raw + off + (ulong)ra * nb * 210, w_raw + off + (ulong)rb * nb * 210, x, xs, nb, lane, a0, a1);
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float va = warp_sum(a0[t]);
+        const float vb = warp_sum(a1[t]);
+        if (lane == 0) {
+            ya[t * ysa + ra] = va;
+            if (write_b) yb[t * ysb + rb] = vb;
+        }
+    }
+}
+#define MVR2_ALL(N) \
+extern "C" __global__ void matvec_q6_k_r2_b##N(MVB_ARGS) { \
+    const uint ra = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2; \
+    if (ra >= rows) return; \
+    const bool has_b = ra + 1 < rows; \
+    matvec_q6_k_r2_rows<N>(w_raw, x, xs, ra, has_b ? ra + 1 : ra, cols, off, y, ys, y, ys, has_b); } \
+extern "C" __global__ void matvec_q6_k_seg_r2_b##N(MVSB_ARGS) { \
+    const uint ra = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2; \
+    if (ra >= rows) return; \
+    const bool has_b = ra + 1 < rows; \
+    const uint rb = has_b ? ra + 1 : ra; \
+    ulong ysa, ysb; float* ya = segb_y(segs, ra, ysa); float* yb = segb_y(segs, rb, ysb); \
+    matvec_q6_k_r2_rows<N>(w_raw, x, xs, ra, rb, cols, off, ya, ysa, yb, ysb, has_b); }
+MVR2_ALL(2)
+MVR2_ALL(3)
+MVR2_ALL(4)
+
 // ---- fused hyper-connection / MoE-tail kernels (decode and small batches) ----
 // Each does the work of 2-3 of the kernels above in one launch, with the same arithmetic in the
 // same order, so results are bit-identical to the separate kernels.
@@ -2079,6 +2258,46 @@ extern "C" __global__ void gdn_prep_conv_l2_rows(const float* x, ulong xs, const
         const uint back = kern - 1 - k;
         const float val = back <= r ? x[(ulong)(r - back) * xs + c] : st[hist_len - (back - r)];
         sum += wc[k] * val;
+    }
+    float v = sum * safe_sigmoid(sum);
+    if (blockIdx.x < 2 * n_qk_heads) {
+        const float tot = block_sum(v * v, sdata);
+        v *= rsqrtf(tot + eps);
+    }
+    out[(ulong)r * os + c] = v;
+}
+// gdn_prep_conv_l2_rows for 2-4 decode / verify rows of one sequence that each keep their own
+// conv state copy: row r also writes, to so.p[r], the state after its input (the hist_len inputs
+// up to and including row r: the old state's tail, then rows 0..=r). Results equal one
+// gdn_prep_conv_l2 per row with the state chained. No copy may alias `state`.
+struct GdnStateOuts { ulong p[4]; };
+extern "C" __global__ void gdn_prep_conv_l2_keep(const float* x, ulong xs, const float* state, GdnStateOuts so,
+        const uchar* w_raw, ulong conv_off, float* out, ulong os, uint kern, uint hist_len, uint n_qk_heads, float eps,
+        float* beta, float* alpha, ulong abs, ulong dt_off, ulong a_off, uint dt_len) {
+    __shared__ float sdata[256];
+    const uint r = blockIdx.y;
+    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockIdx.x == 0 && threadIdx.x < dt_len) {
+        const uint i = threadIdx.x;
+        const float* ssm_dt = (const float*)(w_raw + dt_off);
+        const float* ssm_a = (const float*)(w_raw + a_off);
+        float* br = beta + r * abs;
+        float* ar = alpha + r * abs;
+        br[i] = safe_sigmoid(br[i]);
+        ar[i] = safe_softplus(ar[i] + ssm_dt[i]) * ssm_a[i];
+    }
+    const float* st = state + (ulong)c * hist_len;
+    const float* wc = (const float*)(w_raw + conv_off) + (ulong)c * kern;
+    float sum = 0.0f;
+    for (uint k = 0; k < kern; k++) {
+        const uint back = kern - 1 - k;
+        const float val = back <= r ? x[(ulong)(r - back) * xs + c] : st[hist_len - (back - r)];
+        sum += wc[k] * val;
+    }
+    float* sr = (float*)(r == 0 ? so.p[0] : r == 1 ? so.p[1] : r == 2 ? so.p[2] : so.p[3]) + (ulong)c * hist_len;
+    for (uint j = 0; j < hist_len; j++) {
+        const uint idx = r + 1 + j;
+        sr[j] = idx < hist_len ? st[idx] : x[(ulong)(idx - hist_len) * xs + c];
     }
     float v = sum * safe_sigmoid(sum);
     if (blockIdx.x < 2 * n_qk_heads) {

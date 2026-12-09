@@ -1416,6 +1416,13 @@ mod imp {
                 pk.pair(pick("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight")?, hc_lr, hc)?;
                 pk.one(req_t("hc_ffn_up.weight")?);
                 pk.one(req_t("ffn_gate_inp.weight")?);
+                // The shared expert's gate scalar right after the router: both read the same x, so
+                // they go in one segmented launch.
+                let has_shexp = opt_t("ffn_up_shexp.weight").is_some();
+                let sg_inp_at = pk.len();
+                if has_shexp {
+                    pk.one(req_t("ffn_gate_inp_shexp.weight")?);
+                }
 
                 let has_ple = opt_t("ple_key.weight").is_some();
                 let ple_start = pk.len();
@@ -1456,10 +1463,8 @@ mod imp {
                     pk.one(req_t("indexer.k_norm.weight")?);
                 }
 
-                let has_shexp = opt_t("ffn_up_shexp.weight").is_some();
                 let shexp_start = pk.len();
                 if has_shexp {
-                    pk.one(req_t("ffn_gate_inp_shexp.weight")?);
                     pk.one(req_t("ffn_gate_shexp.weight")?);
                     pk.one(req_t("ffn_up_shexp.weight")?);
                     pk.one(req_t("ffn_down_shexp.weight")?);
@@ -1544,10 +1549,10 @@ mod imp {
                 };
                 let (shexp_gate_inp, shexp_gate, shexp_up, shexp_down) = if has_shexp {
                     (
+                        Some(refs[sg_inp_at]),
                         Some(refs[shexp_start]),
                         Some(refs[shexp_start + 1]),
                         Some(refs[shexp_start + 2]),
-                        Some(refs[shexp_start + 3]),
                     )
                 } else {
                     (None, None, None, None)
@@ -2105,8 +2110,8 @@ mod imp {
     }
 
     /// `mvr` for several matrices that share the input `x` (`xs` floats per row): `outs[i] =
-    /// (W_i, y_i, y_i's row stride)`. One token on matrices of one type stored back to back is a
-    /// single segmented launch (bit-identical); anything else is one `mvr` each.
+    /// (W_i, y_i, y_i's row stride)`. Up to 4 tokens on matrices of one type stored back to back
+    /// is a single segmented launch (bit-identical); anything else is one `mvr` each.
     fn mvr_segs(
         m: &CudaMoeDevice,
         w: &CudaSlice<u8>,
@@ -2119,6 +2124,13 @@ mod imp {
         if n == 1 && outs.iter().all(|o| o.0.ggml_type == t0.ggml_type && o.0.cols == t0.cols) {
             let segs: Vec<(usize, u32, u64)> = outs.iter().map(|o| (o.0.offset as usize, o.0.rows, o.1.addr())).collect();
             return m.launch_matvec_segs(w, t0.ggml_type, t0.cols, &segs, x);
+        }
+        if n > 1 && outs.iter().all(|o| o.0.ggml_type == t0.ggml_type && o.0.cols == t0.cols) {
+            let segs: Vec<(usize, u32, u64, usize)> =
+                outs.iter().map(|o| (o.0.offset as usize, o.0.rows, o.1.addr(), o.2)).collect();
+            if m.launch_matvec_segs_rows(w, t0.ggml_type, t0.cols, &segs, x, xs, n)? {
+                return Ok(());
+            }
         }
         for &(t, y, ys) in outs {
             mvr(m, w, t, x, xs, &At(y.addr()), ys, n)?;
@@ -2505,6 +2517,32 @@ mod imp {
                     }
                     t0 = t1;
                 }
+                // Decode / verify rows of one sequence (2-4): one launch, every row's state copy kept.
+                let mut t0 = 0usize;
+                while t0 < n {
+                    let slot = rows[t0].slot;
+                    let mut t1 = t0 + 1;
+                    while t1 < n && rows[t1].slot == slot && ri[t1] == ri[t1 - 1] + 1 {
+                        t1 += 1;
+                    }
+                    if !done[t0] && (2..=4).contains(&(t1 - t0)) {
+                        let LayerRuntimeState::Gdn { conv_state, .. } = &slots[slot].layers[l] else {
+                            bail!("Mismatch runtime state untuk layer {l}");
+                        };
+                        let cur = slots[slot].cur;
+                        let conv_in = st_io(conv_state, se.conv, t0, cur).0;
+                        let outs: Vec<u64> = (t0..t1).map(|t| st_io(conv_state, se.conv, t, cur).1.addr()).collect();
+                        let ok = m.gdn_prep_conv_l2_keep(&row(&b.gdn_qkv, t0, d.qkv_ch), d.qkv_ch as u64, &conv_in, &outs,
+                            w, ssm_conv1d.offset, &row(&b.gdn_qkv_conv, t0, d.qkv_ch), d.qkv_ch as u64, d.qkv_ch as u32,
+                            hp.ssm_d_conv, hp.ssm_d_conv.saturating_sub(1), hp.ssm_n_group, hp.ssm_d_state, hp.rms_eps,
+                            &row(&b.gdn_beta, t0, d.dt_rank), &row(&b.gdn_alpha, t0, d.dt_rank), d.dt_rank as u64,
+                            ssm_dt.offset, ssm_a.offset, hp.ssm_dt_rank)?;
+                        if ok {
+                            done[t0..t1].iter_mut().for_each(|x| *x = true);
+                        }
+                    }
+                    t0 = t1;
+                }
                 for (t, r) in rows.iter().enumerate() {
                     if done[t] {
                         continue;
@@ -2705,7 +2743,18 @@ mod imp {
         // 4. Router; 5. resident gated shared expert:
         //    moe_out = routed experts + down(swiglu(gate, up)) * sigmoid(gate_inp · x);
         // 6. post-FFN hyper-connection combine.
-        mvr(m, w, &layer.router_weight, &b.hc_mixed, d.embd, &b.router_logits, d.n_expert, n)?;
+        // The shared expert's gate scalar reads x like the router: one launch when stored next to it.
+        let sg_inp = layer.shexp_gate_inp.filter(|_| layer.shexp_gate.is_some() && layer.shexp_up.is_some() && layer.shexp_down.is_some());
+        match &sg_inp {
+            Some(gi) => {
+                let rt = &layer.router_weight;
+                let pair = [(rt, &b.router_logits as &dyn DevAddr, d.n_expert), (gi, &b.sh_scalar as &dyn DevAddr, 1)];
+                let rev = [pair[1], pair[0]];
+                let first_is_router = gi.offset > rt.offset;
+                mvr_segs(m, w, if first_is_router { &pair } else { &rev }, &b.hc_mixed, d.embd, n)?;
+            }
+            None => mvr(m, w, &layer.router_weight, &b.hc_mixed, d.embd, &b.router_logits, d.n_expert, n)?,
+        }
         let routed = g.routed.as_ref().filter(|r| r.has_layer(l));
         // Few-row steps: the shared expert rides in the routed expert launches (same sums).
         let sh_fused = match (routed, layer.shexp_gate, layer.shexp_up, layer.shexp_down) {
@@ -2723,15 +2772,11 @@ mod imp {
             _ => None,
         };
         let shexp = match (layer.shexp_gate_inp, layer.shexp_gate, layer.shexp_up, layer.shexp_down) {
-            (Some(sg_inp), Some(_), Some(_), Some(_)) if sh_fused.is_some() => {
-                mvr(m, w, &sg_inp, &b.hc_mixed, d.embd, &b.sh_scalar, 1, n)?;
-                true
-            }
-            (Some(sg_inp), Some(sg), Some(su), Some(sd)) => {
+            (Some(_), Some(_), Some(_), Some(_)) if sh_fused.is_some() => true,
+            (Some(_), Some(sg), Some(su), Some(sd)) => {
                 mvr_segs(m, w, &[(&sg, &b.sh_gate, d.ff_sh), (&su, &b.sh_up, d.ff_sh)], &b.hc_mixed, d.embd, n)?;
                 m.swiglu_separate(&b.sh_gate, &b.sh_up, &b.sh_mid, (d.ff_sh * n) as u32, 0.0)?;
                 mvr(m, w, &sd, &b.sh_mid, d.ff_sh, &b.sh_down, d.embd, n)?;
-                mvr(m, w, &sg_inp, &b.hc_mixed, d.embd, &b.sh_scalar, 1, n)?;
                 true
             }
             _ => false,
@@ -2847,7 +2892,9 @@ mod imp {
         // PLE n-gram embeddings (host) -> every GPU hosting a PLE layer
         if !inner.ple_gpus.is_empty() {
             let embd = hp.n_embd as usize;
+            let t_ple = Instant::now();
             load_ple_rows(inner, &grp.ple_win, n, grp.ple_pin.as_mut_slice())?;
+            trace_add(5, t_ple);
             for &gi in &inner.ple_gpus {
                 let g = &inner.gpus[gi];
                 g.dev.htod_pinned_async(&grp.ple_pin, 0, n * embd, &at(&g.bufs.ple_emb, rb * embd))?;
@@ -3551,7 +3598,7 @@ mod imp {
         if trace_on() {
             let v: Vec<u64> = TRACE.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
             let ms = |x: u64| format!("{:.1}", x as f64 / 1e6);
-            info!(steps = v[4], enqueue_ms = ms(v[0]), wait_ms = ms(v[1]), mtp_catchup_ms = ms(v[2]),
+            info!(steps = v[4], enqueue_ms = ms(v[0]), ple_ms = ms(v[5]), build_ms = ms(v[6]), wait_ms = ms(v[1]), mtp_catchup_ms = ms(v[2]),
                 mtp_chain_ms = ms(v[3]), "trace fase worker");
         }
         info!(
@@ -3608,8 +3655,9 @@ mod imp {
     }
 
     /// Wall-time counters (ns) of the worker's phases, logged per request with
-    /// `CMOD_QWEN4_MTP_TRACE`: enqueue, step wait, MTP catch-up pass, MTP draft chain, steps.
-    static TRACE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+    /// `CMOD_QWEN4_MTP_TRACE`: enqueue, step wait, MTP catch-up pass, MTP draft chain, steps, PLE
+    /// rows (part of enqueue).
+    static TRACE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
     fn trace_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var_os("CMOD_QWEN4_MTP_TRACE").is_some())
@@ -3889,6 +3937,7 @@ mod imp {
 
             let g = turn;
             turn = (turn + 1) % N_GROUPS;
+            let mut t_built: Option<Instant> = None;
 
             // 2. Finish this group's step in flight: advance its sequences, sample, stream. With
             //    MTP, a decoding sequence's rows are its last token then its draft tokens: each
@@ -3991,6 +4040,7 @@ mod imp {
                     fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
                     continue;
                 }
+                t_built = Some(Instant::now());
                 // Prefix cache: snapshot sequences that just reached their snapshot position
                 // (queued after this step's work and its MTP pass, before the slot's next step).
                 let mut snap_err = None;
@@ -4147,6 +4197,9 @@ mod imp {
             //    there to fill the pipeline.
             let split = !in_flight.iter().enumerate().any(|(o, &f)| o != g && f);
             let t_enq = Instant::now();
+            if let Some(t) = t_built.take() {
+                trace_add(6, t);
+            }
             // Rows running ahead read the state copy the in-flight rows end on.
             let shift: Vec<(usize, usize)> = (0..n_slots).filter(|&si| ahead[si] > 0 && next_pos[si] > ahead[si]).map(|si| (si, slots[si].cur)).collect();
             for &(si, c) in &shift {

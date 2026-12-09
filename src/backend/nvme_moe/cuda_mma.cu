@@ -115,6 +115,7 @@ __device__ __forceinline__ void mm_store_bf16(const MmBf16Raw& r, uint* dst) {
 #define WT_Q6K 0
 #define WT_BF16 1
 #define WT_GEN 2  // any GGML type through deq8<QT> (cuda_quant.cuh); cols % 128 == 0
+#define WT_F16 3  // F16 rows, as BF16 (no conversion)
 
 // acc[r, t] = sum_c W[r, c] * X[t, c]. W: Q6_K rows of `cols` (multiple of 256, 2-byte aligned) or
 // BF16 rows (cols multiple of 128, 16-byte aligned). X row t: x + xrow(t)*xs, xrow = t (idx == 0) or
@@ -158,13 +159,17 @@ __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float
     MmBf16Raw rawb;
     float4 xr4[4];
     if (WT == WT_Q6K) mm_load_raw(raw, wrow, k0, p * 8);
-    else if (WT == WT_BF16) mm_load_bf16(rawb, wrow + (ulong)k0 * 2 + p * 64);
+    else if (WT == WT_BF16 || WT == WT_F16) mm_load_bf16(rawb, wrow + (ulong)k0 * 2 + p * 64);
     #pragma unroll
     for (int i = 0; i < 4; i++) xr4[i] = xv ? *(const float4*)(xrow + k0 + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
 
     for (uint kb = k0; kb < kend; kb += MM_BK) {
         if (WT == WT_Q6K) mm_store_w(raw, &Ws[lr][p * 4]);
         else if (WT == WT_BF16) mm_store_bf16(rawb, &Ws[lr][p * 16]);
+        else if (WT == WT_F16) {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) *(uint4*)(&Ws[lr][p * 16] + 4 * i) = rawb.v[i];
+        }
         else {
             // weights kb + p*32 .. +31 of row lr, as 16 f16x2 words (same layout as BF16)
             #pragma unroll
@@ -208,7 +213,7 @@ __device__ __forceinline__ void mm_body(const uchar* __restrict__ w, const float
         __syncthreads();
         if (kb + MM_BK < kend) {  // prefetch the next chunk while the tensor cores work
             if (WT == WT_Q6K) mm_load_raw(raw, wrow, kb + MM_BK, p * 8);
-            else if (WT == WT_BF16) mm_load_bf16(rawb, wrow + (ulong)(kb + MM_BK) * 2 + p * 64);
+            else if (WT == WT_BF16 || WT == WT_F16) mm_load_bf16(rawb, wrow + (ulong)(kb + MM_BK) * 2 + p * 64);
             #pragma unroll
             for (int i = 0; i < 4; i++)
                 xr4[i] = xv ? *(const float4*)(xrow + kb + MM_BK + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -290,6 +295,13 @@ extern "C" __global__ void __launch_bounds__(256) mm_bf16_tc(const uchar* __rest
     mm_body<WT_BF16, EPI_STORE>(w_raw + off, x, xs, y, ys, rows, cols, ntok, blockIdx.y * MM_BN, 0, 1, 1.0f, 0, 0, 0);
 }
 
+// Dense F16 (the MTP block's Q8_0 widened on upload), layout as mm_bf16_tc.
+extern "C" __global__ void __launch_bounds__(256) mm_f16_tc(const uchar* __restrict__ w_raw,
+        const float* __restrict__ x, ulong xs, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off,
+        uint ntok) {
+    mm_body<WT_F16, EPI_STORE>(w_raw + off, x, xs, y, ys, rows, cols, ntok, blockIdx.y * MM_BN, 0, 1, 1.0f, 0, 0, 0);
+}
+
 // Split-K BF16 for matrices with few rows and long rows (hc_*_down, inject, ssm_beta_alpha):
 // grid (ceil(rows/64), ceil(ntok/32), nsplit); split s covers K [s*kc, (s+1)*kc) and writes its
 // partial to part + s*ntok*rows ([t][r]); mm_splitk_sum adds the splits in order (deterministic).
@@ -318,6 +330,14 @@ extern "C" __global__ void __launch_bounds__(256) mm_hc_up_mix_bf16(const uchar*
         float* __restrict__ out, uint embd, uint ntok) {
     mm_body<WT_BF16, EPI_HCMIX>(w_raw + w_off, lo, cols, out, embd, 4 * embd, cols, ntok, blockIdx.y * MM_BN, 0, 1,
                                 lo_scale, 1, xn, embd);
+}
+
+// mm_hc_up_mix_bf16 with F16 up weights (the MTP block).
+extern "C" __global__ void __launch_bounds__(256) mm_hc_up_mix_f16(const uchar* __restrict__ w_raw, ulong w_off,
+        const float* __restrict__ lo, float lo_scale, uint cols, const float* __restrict__ xn,
+        float* __restrict__ out, uint embd, uint ntok) {
+    mm_body<WT_F16, EPI_HCMIX>(w_raw + w_off, lo, cols, out, embd, 4 * embd, cols, ntok, blockIdx.y * MM_BN, 0, 1,
+                               lo_scale, 1, xn, embd);
 }
 
 // Routed experts grouped by expert. tiles[i] = (expert, start, count) with count <= 32 over
