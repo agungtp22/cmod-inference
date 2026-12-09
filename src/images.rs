@@ -103,7 +103,7 @@ pub async fn generations(
         return err_resp(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable_error",
-            "FLUX 3 image generation is not configured (set CMOD_FLUX3_URL)",
+            "image generation is not configured on the server",
         );
     };
     let prompt = req.prompt.trim();
@@ -149,16 +149,16 @@ pub async fn generations(
                 "seed": seed, "steps": steps, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0
             }},
             "108": { "class_type": "VAEDecode", "inputs": { "samples": ["107", 0], "vae": ["103", 0] } },
-            "109": { "class_type": "SaveImage", "inputs": { "images": ["108", 0], "filename_prefix": "cmod_flux3_api" } }
+            "109": { "class_type": "SaveImage", "inputs": { "images": ["108", 0], "filename_prefix": "cmod_img_api" } }
         });
 
         let submit_res = match client.post(format!("{base}/prompt")).json(&json!({ "prompt": workflow })).send().await {
             Ok(r) => r,
-            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, "upstream_error", format!("FLUX 3 sidecar unreachable: {e}")),
+            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, "upstream_error", format!("image generator unreachable: {e}")),
         };
         if !submit_res.status().is_success() {
             let txt = submit_res.text().await.unwrap_or_default();
-            return err_resp(StatusCode::BAD_GATEWAY, "upstream_error", format!("FLUX 3 submit error: {txt}"));
+            return err_resp(StatusCode::BAD_GATEWAY, "upstream_error", format!("image generator submit error: {txt}"));
         }
         let submit_json: Value = match submit_res.json().await {
             Ok(v) => v,
@@ -171,7 +171,7 @@ pub async fn generations(
         let deadline = Instant::now() + GEN_TIMEOUT;
         let img_meta = loop {
             if Instant::now() > deadline {
-                return err_resp(StatusCode::GATEWAY_TIMEOUT, "timeout_error", "FLUX 3 generation timed out");
+                return err_resp(StatusCode::GATEWAY_TIMEOUT, "timeout_error", "image generation timed out");
             }
             tokio::time::sleep(POLL_INTERVAL).await;
             let hist: Value = match client.get(format!("{base}/history/{prompt_id}")).send().await {
@@ -184,7 +184,7 @@ pub async fn generations(
             let Some(entry) = hist.get(prompt_id) else { continue };
             if entry.pointer("/status/status_str").and_then(Value::as_str) == Some("error") {
                 let msg = entry.pointer("/status/messages").map(|v| v.to_string()).unwrap_or_default();
-                return err_resp(StatusCode::BAD_GATEWAY, "upstream_error", format!("FLUX 3 failed: {msg}"));
+                return err_resp(StatusCode::BAD_GATEWAY, "upstream_error", format!("image generation failed: {msg}"));
             }
             if let Some(img) = entry.pointer("/outputs/109/images/0") {
                 break img.clone();

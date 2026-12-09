@@ -1138,7 +1138,7 @@
                 <button id="attach-btn" class="chip-btn" title="Attach files, documents (PDF, Word, Excel, PowerPoint) or images"><svg class="i sm"><use href="#i-clip"/></svg><span>Attach</span></button>
                 <button id="think-chip" class="chip-btn" title="Toggle model thinking / reasoning" aria-pressed="false"><svg class="i sm"><use href="#i-bulb"/></svg><span>Think</span></button>
                 <button id="web-chip" class="chip-btn" title="Web search" aria-pressed="false"><svg class="i sm"><use href="#i-search"/></svg><span>Web</span></button>
-                <button id="img-chip" class="chip-btn" title="FLUX 3 image generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-image"/></svg><span>Image</span></button>
+                <button id="img-chip" class="chip-btn" title="Image generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-image"/></svg><span>Image</span></button>
                 <button id="tools-chip" class="chip-btn" title="Tools are enabled for this request — click to edit" hidden><svg class="i sm"><use href="#i-wrench"/></svg><span id="tools-chip-text">Tools</span></button>
                 <button id="json-chip" class="chip-btn active" title="Structured output is on — click to edit" hidden><svg class="i sm"><use href="#i-code"/></svg><span id="json-chip-text">JSON</span></button>
               </div>
@@ -2357,11 +2357,11 @@ const IMAGE_TOOL = {
   type: 'function',
   function: {
     name: 'generate_image',
-    description: 'Generate an image using FLUX 3 Image Klein. Expand the user request into ONE detailed English visual scene caption: specify medium/style (e.g. photograph, digital illustration, 3D render), lighting, composition, concrete subjects, colors, textures, background, and quote any text to render verbatim.',
+    description: 'Generate an image from a text prompt. Expand the user request into ONE detailed English visual scene caption: specify medium/style (e.g. photograph, digital illustration, 3D render), lighting, composition, concrete subjects, colors, textures, background, and quote any text to render verbatim.',
     parameters: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Detailed English visual scene caption for FLUX 3 Image Klein' },
+        prompt: { type: 'string', description: 'Detailed English visual scene caption for image generation' },
         size: { type: 'string', description: 'Canvas size: 1024x1024 (square, default), 1344x768 (16:9 landscape), 768x1344 (9:16 portrait), 1152x896 (4:3), or 896x1152 (3:4)' },
         steps: { type: 'integer', description: 'Sampling steps, 4-50 (default 16)' },
         seed: { type: 'integer', description: 'Optional integer seed for reproducible output' },
@@ -2394,8 +2394,8 @@ function setImageGen(on, save = true) {
   chip.classList.toggle('active', imgActive());
   chip.setAttribute('aria-pressed', String(imgActive()));
   chip.title = !imgGen.enabled
-    ? 'Image generation not configured (set CMOD_FLUX3_URL)'
-    : on ? 'FLUX 3 image generation on (' + (imgGen.model || 'flux-3') + ') — click to turn off' : 'FLUX 3 image generation off — click to turn on';
+    ? 'Image generation not configured'
+    : on ? 'Image generation on — click to turn off' : 'Image generation off — click to turn on';
   if (save) savePrefs();
 }
 $('web-chip').addEventListener('click', () => {
@@ -2404,7 +2404,7 @@ $('web-chip').addEventListener('click', () => {
   scheduleCtxMeter();
 });
 $('img-chip').addEventListener('click', () => {
-  if (!imgGen.enabled) { toast('FLUX 3 image generation is not configured on the server (set CMOD_FLUX3_URL)', 'error'); return; }
+  if (!imgGen.enabled) { toast('Image generation is not configured on the server', 'error'); return; }
   setImageGen(!imgActive());
   scheduleCtxMeter();
 });
@@ -2423,7 +2423,7 @@ async function loadWebStatus() {
   setImageGen(prefs.imageGen !== false, false);
 }
 function imageSystemHint() {
-  return 'You can generate images directly using the generate_image tool (powered by FLUX 3 Image Klein). '
+  return 'You can generate images directly using the generate_image tool. '
     + 'Whenever the user asks to generate, draw, create, illustrate, or design an image, ALWAYS call generate_image instead of saying you cannot generate images. '
     + 'Expand the user\'s request into ONE detailed English visual caption (medium/style, lighting, camera/framing, concrete subjects, colors, textures, spatial layout; keep any requested text verbatim in quotes). '
     + 'When generate_image succeeds and returns a URL, display it in your final response using markdown: ![short alt text](URL).';
@@ -2473,7 +2473,7 @@ async function runWebTools(thread, msg) {
   }
   if (rounds > WEB_MAX_ROUNDS) { toast('Built-in tools stopped after ' + WEB_MAX_ROUNDS + ' rounds', 'error'); return; }
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
-  $('live-tps-pill').textContent = hasImg ? 'generating image (FLUX 3)…' : 'searching the web…';
+  $('live-tps-pill').textContent = hasImg ? 'generating image…' : 'searching the web…';
   calls.forEach((tc) => web.running.add(tc.id));
   renderMessages();
   let results;
@@ -4198,10 +4198,10 @@ function genImageCard(url, alt, meta) {
   im.loading = 'lazy';
   im.addEventListener('click', () => openLightbox(url));
   const bar = el('div', 'gen-img-bar');
-  bar.append(el('span', null, meta || 'FLUX 3 Image Klein'));
+  bar.append(el('span', null, meta || 'Generated image'));
   const dl = el('a');
   dl.href = url;
-  dl.download = (url.split('/').pop() || 'flux3-image.png');
+  dl.download = (url.split('/').pop() || 'generated-image.png');
   dl.append(icon('download', 'i sm'), 'Download PNG');
   bar.append(dl);
   card.append(im, bar);
@@ -4582,7 +4582,7 @@ function webActivityDom(thread, msg, calls, streaming) {
       const metaM = res && !failed ? (res.content || '').match(/^Image generated \(([^)]+)\)/) : null;
       if (res) step.append(el('span', 'muted', failed ? 'failed' : (metaM ? metaM[1] : 'done')));
       list.append(step);
-      if (um) list.append(genImageCard(um[1], shortP, 'FLUX 3 · ' + (metaM ? metaM[1] : '')));
+      if (um) list.append(genImageCard(um[1], shortP, metaM ? metaM[1] : 'Generated image'));
     } else if (tc.name === 'web_search') {
       queries++;
       const found = res ? parseSearchResults(res.content) : [];
@@ -4610,7 +4610,7 @@ function webActivityDom(thread, msg, calls, streaming) {
     }
   }
   const live = pending > 0 && (streaming || calls.some((tc) => web.running.has(tc.id)));
-  if (live) label.textContent = generating ? 'Generating image with FLUX 3…' : (reading ? 'Reading sources…' : 'Searching the web…');
+  if (live) label.textContent = generating ? 'Generating image…' : (reading ? 'Reading sources…' : 'Searching the web…');
   else if (pending) label.textContent = hasImg ? 'Image generation not run' : 'Web search not run';
   else {
     const parts = [];
@@ -4618,7 +4618,7 @@ function webActivityDom(thread, msg, calls, streaming) {
     if (queries) parts.push(queries + (queries > 1 ? ' queries' : ' query'));
     if (sources) parts.push(sources + ' sources');
     if (pages) parts.push('read ' + pages + (pages > 1 ? ' pages' : ' page'));
-    const verb = images && !queries && !pages ? 'Generated image (FLUX 3)' : (queries ? 'Searched the web' : 'Read the web');
+    const verb = images && !queries && !pages ? 'Generated image' : (queries ? 'Searched the web' : 'Read the web');
     label.textContent = verb + (parts.length ? ' · ' + parts.join(' · ') : '');
   }
   box.classList.toggle('live', live);

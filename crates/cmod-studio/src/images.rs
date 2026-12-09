@@ -167,7 +167,7 @@ pub fn build_flux3_workflow(cfg: &ImageConfig, prompt: &str, width: u32, height:
         },
         "109": {
             "class_type": "SaveImage",
-            "inputs": { "images": ["108", 0], "filename_prefix": "cmod_flux3" }
+            "inputs": { "images": ["108", 0], "filename_prefix": "cmod_img" }
         }
     })
 }
@@ -176,7 +176,6 @@ pub async fn status(State(s): State<Arc<Studio>>, headers: HeaderMap) -> ApiResu
     s.tenant(&headers)?;
     Ok(Json(json!({
         "enabled": s.images.enabled(),
-        "model": if s.images.enabled() { Some("flux-3-image-klein-int8") } else { None },
     })))
 }
 
@@ -198,7 +197,7 @@ pub async fn generate(
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable_error",
-            "image generation is not configured on the server (set CMOD_FLUX3_URL)",
+            "image generation is not configured on the server",
         ));
     };
     let prompt = req.prompt.trim();
@@ -237,7 +236,6 @@ pub async fn generate(
         "steps": steps,
         "seed": seed,
         "elapsed_ms": elapsed_ms,
-        "model": "flux-3-image-klein-int8",
     })))
 }
 
@@ -260,10 +258,10 @@ async fn run_comfy_flux3(
         .json(&json!({ "prompt": workflow }))
         .send()
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("FLUX 3 sidecar unreachable: {e}")))?;
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("image generator unreachable: {e}")))?;
     if !submit_res.status().is_success() {
         let txt = submit_res.text().await.unwrap_or_default();
-        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("FLUX 3 submit error: {txt}")));
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("image generator submit error: {txt}")));
     }
     let submit_json: Value = submit_res
         .json()
@@ -272,12 +270,12 @@ async fn run_comfy_flux3(
     let prompt_id = submit_json
         .get("prompt_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", "missing prompt_id from FLUX 3"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", "missing prompt_id from image generator"))?;
 
     let deadline = Instant::now() + GEN_TIMEOUT;
     let img_meta = loop {
         if Instant::now() > deadline {
-            return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout_error", "FLUX 3 generation timed out"));
+            return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout_error", "image generation timed out"));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
         let hist: Value = client
@@ -296,7 +294,7 @@ async fn run_comfy_flux3(
                 .pointer("/status/messages")
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "ComfyUI execution error".to_string());
-            return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("FLUX 3 failed: {msg}")));
+            return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("image generation failed: {msg}")));
         }
         if let Some(img) = entry.pointer("/outputs/109/images/0") {
             break img.clone();
