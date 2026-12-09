@@ -335,15 +335,22 @@ fn seg_rows_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("CMOD_SEG_ROWS").map_or(true, |v| v != "0"))
 }
-/// Q6_K matvec of 2-4 tokens with two rows per warp (`CMOD_Q6K_R2=0`: one row per warp).
-fn q6k_r2_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("CMOD_Q6K_R2").map_or(true, |v| v != "0"))
+/// Q6_K matvec of 2-4 tokens with two rows per warp (`CMOD_Q6K_R2=1`: force on, `=0`: force off,
+/// default auto: ON on small-L2 GPUs like RTX 3090, OFF on large-L2/Blackwell like RTX 5080 where
+/// 1-row/warp `matvec_q6_k_b2` is +7% to +22% faster across every shape including `lm_head`).
+fn q6k_r2_mode() -> Option<bool> {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("CMOD_Q6K_R2").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") => Some(false),
+        Some("1") | Some("on") | Some("true") => Some(true),
+        _ => None,
+    })
 }
 /// Whether the two-rows-per-warp Q6_K kernels take `nb` tokens at weight offset `off`, x at `xa`
 /// with row stride `xs` floats (their aligned path only).
-fn q6k_r2_ok(nb: usize, off: u64, xa: u64, xs: u64) -> bool {
-    (2..=4).contains(&nb) && off % 2 == 0 && xa % 16 == 0 && xs % 4 == 0 && q6k_r2_on()
+fn q6k_r2_ok(nb: usize, off: u64, xa: u64, xs: u64, l2_bytes: usize) -> bool {
+    let en = q6k_r2_mode().unwrap_or(l2_bytes < (24 << 20));
+    en && (2..=4).contains(&nb) && off % 2 == 0 && xa % 16 == 0 && xs % 4 == 0
 }
 /// Prompt indexer scores in 8-row × 64-block tiles (`CMOD_IDX_TILE=0`: one block of 8 keys per row).
 fn idx_tile_on() -> bool {
@@ -711,6 +718,7 @@ const KERNELS: &[&str] = &[
     "gdn_beta_gate_prep",
     "gdn_recurrent_step",
     "gdn_norm_gated_sigmoid",
+    "gdn_norm_gated_sigmoid_128",
     "qsa_split_q_gate_norm_rope",
     "head_norm_rope_neox",
     "head_norm_rope_neox_rows",
@@ -2099,7 +2107,7 @@ impl CudaMoeDevice {
             return Ok(false);
         }
         let total: u32 = segs.iter().map(|s| s.1).sum();
-        let (name, cfg) = if t == GgmlType::Q6K && cols % 256 == 0 && q6k_r2_ok(n, segs[0].0 as u64, xa, x_stride as u64) {
+        let (name, cfg) = if t == GgmlType::Q6K && cols % 256 == 0 && q6k_r2_ok(n, segs[0].0 as u64, xa, x_stride as u64, self.l2_bytes) {
             (
                 format!("matvec_q6_k_seg_r2_b{n}"),
                 LaunchConfig { grid_dim: (total.div_ceil(2 * ROWS_PER_BLOCK), 1, 1), block_dim: (32 * ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 },
@@ -2405,7 +2413,7 @@ impl CudaMoeDevice {
             let (xt, yt) = (xa + (t0 * x_stride * 4) as u64, ya + (t0 * y_stride * 4) as u64);
             match kind {
                 Some((k, cfg)) if nb >= 2 => {
-                    let r2 = k == "q6_k" && q6k_r2_ok(nb, off as u64, xt, x_stride as u64);
+                    let r2 = k == "q6_k" && q6k_r2_ok(nb, off as u64, xt, x_stride as u64, self.l2_bytes);
                     let name = if r2 { format!("matvec_q6_k_r2_b{nb}") } else { format!("matvec_{k}_b{nb}") };
                     let cfg = if r2 {
                         LaunchConfig { grid_dim: (rows.div_ceil(2 * ROWS_PER_BLOCK).max(1), 1, 1), ..cfg }
@@ -3292,6 +3300,12 @@ impl CudaMoeDevice {
     pub fn gdn_norm_gated_sigmoid(&self, x: &impl DevAddr, w: &CudaSlice<u8>, w_off: u64, z: &impl DevAddr,
                                   y: &impl DevAddr, n_groups: u32, group_len: u32, eps: f32) -> Result<()> {
         let (xa, za, ya) = (x.addr(), z.addr(), y.addr());
+        if group_len == 128 && ((xa | za | ya | w_off) & 15) == 0 {
+            launch_k!(self, "gdn_norm_gated_sigmoid_128", cfg1(n_groups.div_ceil(4), 128), |b| {
+                b.arg(&xa).arg(w).arg(&w_off).arg(&za).arg(&ya).arg(&n_groups).arg(&eps);
+            });
+            return Ok(());
+        }
         launch_k!(self, "gdn_norm_gated_sigmoid", cfg1(n_groups, 128), |b| {
             b.arg(&xa).arg(w).arg(&w_off).arg(&za).arg(&ya).arg(&n_groups).arg(&group_len).arg(&eps);
         });

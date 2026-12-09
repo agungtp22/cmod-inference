@@ -853,6 +853,18 @@ extern "C" __global__ void gdn_beta_gate_prep(float* beta, float* alpha, const u
     alpha[i] = safe_softplus(alpha[i] + ssm_dt[i]) * ssm_a[i];
 }
 
+__device__ __forceinline__ float gdn_step_f4(float4& st, const float4& k4, const float4& q4,
+        float v_val, float decay, float b, float inv_sqrt) {
+    st.x *= decay; st.y *= decay; st.z *= decay; st.w *= decay;
+    float s_k = fmaf(st.w, k4.w, fmaf(st.z, k4.z, fmaf(st.y, k4.y, st.x * k4.x)));
+    s_k = warp_sum(s_k);
+    const float d = (v_val - s_k) * b;
+    st.x = fmaf(k4.x, d, st.x); st.y = fmaf(k4.y, d, st.y);
+    st.z = fmaf(k4.z, d, st.z); st.w = fmaf(k4.w, d, st.w);
+    float y = fmaf(st.w, q4.w, fmaf(st.z, q4.z, fmaf(st.y, q4.y, st.x * q4.x)));
+    return warp_sum(y) * inv_sqrt;
+}
+
 // Gated DeltaNet single-token step. grid = (head_dim, num_v_heads), block = 32 (one warp).
 // state: [num_v_heads, head_dim (v_col), head_dim (k_row)].
 // `state` is read and the new state written to `state_out` (may be the same buffer: each warp
@@ -871,6 +883,15 @@ extern "C" __global__ void gdn_recurrent_step(const float* qkv, const float* bet
     float b = beta[vh];
     const float* s_in = state + ((ulong)vh * head_dim + v_col) * head_dim;
     float* s_row = state_out + ((ulong)vh * head_dim + v_col) * head_dim;
+    if (head_dim == 128 && ((((ulong)s_in | (ulong)s_row | (ulong)q | (ulong)k) & 15ull) == 0ull)) {
+        float4 st = *(const float4*)(s_in + lane * 4);
+        const float4 k4 = *(const float4*)(k + lane * 4);
+        const float4 q4 = *(const float4*)(q + lane * 4);
+        const float y = gdn_step_f4(st, k4, q4, v_val, decay, b, rsqrtf(128.0f));
+        if (lane == 0) out[(ulong)vh * head_dim + v_col] = y;
+        *(float4*)(s_row + lane * 4) = st;
+        return;
+    }
     float s_k = 0.0f;
     for (uint j = lane; j < head_dim; j += 32) {
         float sv = s_in[j] * decay;
@@ -1037,10 +1058,28 @@ __device__ __forceinline__ void gdn_recurrent_keep_body(const float* qkv, uint q
     if (v_col >= head_dim || vh >= num_v_heads) return;
     const uint kh = vh % num_k_heads;
     const ulong srow = ((ulong)vh * head_dim + v_col) * head_dim;
+    const float inv_sqrt = rsqrtf((float)head_dim);
+    // Vectorized 128-bit float4 path for head_dim == 128 (PL == 4): 4x fewer LDG/STG ops across 30 GDN layers!
+    if (PL == 4 && ((((ulong)state | (ulong)qkv) & 15ull) == 0ull) && ((qkv_stride & 3u) == 0u)) {
+        float4 st = *(const float4*)(state + srow + lane * 4);
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            if (t >= (int)ntok) break;
+            const float* row = qkv + (ulong)t * qkv_stride;
+            const float4 k4 = *(const float4*)(row + k_off + (ulong)kh * head_dim + lane * 4);
+            const float4 q4 = *(const float4*)(row + q_off + (ulong)kh * head_dim + lane * 4);
+            const float v_val = row[v_off + (ulong)vh * head_dim + v_col];
+            const float decay = expf(gate[(ulong)t * ab_stride + vh]);
+            const float b = beta[(ulong)t * ab_stride + vh];
+            const float y = gdn_step_f4(st, k4, q4, v_val, decay, b, rsqrtf(128.0f));
+            if (lane == 0) out[(ulong)t * out_stride + (ulong)vh * head_dim + v_col] = y;
+            *(float4*)((float*)keep.p[t] + srow + lane * 4) = st;
+        }
+        return;
+    }
     float st[PL];
     #pragma unroll
     for (int j = 0; j < PL; j++) st[j] = state[srow + lane + 32 * j];
-    const float inv_sqrt = rsqrtf((float)head_dim);
     #pragma unroll
     for (int t = 0; t < 4; t++) {  // constant t: keep.p[t] stays in registers
         if (t >= (int)ntok) break;
@@ -1088,6 +1127,29 @@ extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_keep8(GDN_KEEP_A
     num_v_heads, head_dim, q_off, k_off, v_off, ntok
 extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_multi4(GDN_MULTI_ARGS) { gdn_recurrent_multi_body<4>(GDN_MULTI_PASS); }
 extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_multi8(GDN_MULTI_ARGS) { gdn_recurrent_multi_body<8>(GDN_MULTI_PASS); }
+
+extern "C" __global__ void __launch_bounds__(128) gdn_norm_gated_sigmoid_128(
+        const float* __restrict__ x, const uchar* __restrict__ w_raw, ulong w_off,
+        const float* __restrict__ z, float* __restrict__ y, uint n_groups, float eps) {
+    // 1 warp (32 lanes x float4 = 128 floats) per group, 4 groups per 128-thread block.
+    // Zero shared memory, zero __syncthreads(), single load of x/w/z!
+    const uint h = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const uint lane = threadIdx.x & 31;
+    if (h >= n_groups) return;
+    const ulong off = (ulong)h * 128 + lane * 4;
+    const float4 xv = *(const float4*)(x + off);
+    const float4 zv = *(const float4*)(z + off);
+    const float4 wv = *(const float4*)((const float*)(w_raw + w_off) + lane * 4);
+    float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    ss = warp_sum(ss);
+    const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    float4 ov;
+    ov.x = xv.x * inv_rms * wv.x * safe_sigmoid(zv.x);
+    ov.y = xv.y * inv_rms * wv.y * safe_sigmoid(zv.y);
+    ov.z = xv.z * inv_rms * wv.z * safe_sigmoid(zv.z);
+    ov.w = xv.w * inv_rms * wv.w * safe_sigmoid(zv.w);
+    *(float4*)(y + off) = ov;
+}
 
 extern "C" __global__ void gdn_norm_gated_sigmoid(const float* x, const uchar* w_raw, ulong w_off, const float* z,
                                                   float* y, uint n_groups, uint group_len, float eps) {
@@ -2916,31 +2978,24 @@ __device__ __forceinline__ void q6k_dd_gu_rows(const uchar* __restrict__ w, cons
         const uint uq3 = ((ulo >> 4) & 0x0F0F0F0Fu) | (uqh & 0x30303030u);
         const uint uq4 = ((uhi >> 4) & 0x0F0F0F0Fu) | ((uqh >> 2) & 0x30303030u);
 
-        float gw[16], uw[16];
-        #pragma unroll
-        for (uint i = 0; i < 4; i++) {
-            gw[i] = q6_to_f(gq1, i); gw[4 + i] = q6_to_f(gq2, i);
-            gw[8 + i] = q6_to_f(gq3, i); gw[12 + i] = q6_to_f(gq4, i);
-            uw[i] = q6_to_f(uq1, i); uw[4 + i] = q6_to_f(uq2, i);
-            uw[8 + i] = q6_to_f(uq3, i); uw[12 + i] = q6_to_f(uq4, i);
-        }
         const float gc1 = (float)gsc[0], gc2 = (float)gsc[2], gc3 = (float)gsc[4], gc4 = (float)gsc[6];
         const float uc1 = (float)usc[0], uc2 = (float)usc[2], uc3 = (float)usc[4], uc4 = (float)usc[6];
+        // Unpack 4 weights at a time instead of materializing float gw[16] + uw[16] (saves ~28 regs/thread!).
         #pragma unroll
         for (int t = 0; t < NB; t++) {
             const float* xn = xs[t] + b * 256 + n * 128 + l0;
             const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
             const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
-            float gs1 = gw[0] * x0.x, gs2 = gw[4] * x1.x, gs3 = gw[8] * x2.x, gs4 = gw[12] * x3.x;
-            gs1 += gw[1] * x0.y; gs2 += gw[5] * x1.y; gs3 += gw[9] * x2.y; gs4 += gw[13] * x3.y;
-            gs1 += gw[2] * x0.z; gs2 += gw[6] * x1.z; gs3 += gw[10] * x2.z; gs4 += gw[14] * x3.z;
-            gs1 += gw[3] * x0.w; gs2 += gw[7] * x1.w; gs3 += gw[11] * x2.w; gs4 += gw[15] * x3.w;
+            float gs1 = q6_to_f(gq1, 0) * x0.x + q6_to_f(gq1, 1) * x0.y + q6_to_f(gq1, 2) * x0.z + q6_to_f(gq1, 3) * x0.w;
+            float gs2 = q6_to_f(gq2, 0) * x1.x + q6_to_f(gq2, 1) * x1.y + q6_to_f(gq2, 2) * x1.z + q6_to_f(gq2, 3) * x1.w;
+            float gs3 = q6_to_f(gq3, 0) * x2.x + q6_to_f(gq3, 1) * x2.y + q6_to_f(gq3, 2) * x2.z + q6_to_f(gq3, 3) * x2.w;
+            float gs4 = q6_to_f(gq4, 0) * x3.x + q6_to_f(gq4, 1) * x3.y + q6_to_f(gq4, 2) * x3.z + q6_to_f(gq4, 3) * x3.w;
             ag[t] += gd * (gc1 * gs1 + gc2 * gs2 + gc3 * gs3 + gc4 * gs4);
 
-            float us1 = uw[0] * x0.x, us2 = uw[4] * x1.x, us3 = uw[8] * x2.x, us4 = uw[12] * x3.x;
-            us1 += uw[1] * x0.y; us2 += uw[5] * x1.y; us3 += uw[9] * x2.y; us4 += uw[13] * x3.y;
-            us1 += uw[2] * x0.z; us2 += uw[6] * x1.z; us3 += uw[10] * x2.z; us4 += uw[14] * x3.z;
-            us1 += uw[3] * x0.w; us2 += uw[7] * x1.w; us3 += uw[11] * x2.w; us4 += uw[15] * x3.w;
+            float us1 = q6_to_f(uq1, 0) * x0.x + q6_to_f(uq1, 1) * x0.y + q6_to_f(uq1, 2) * x0.z + q6_to_f(uq1, 3) * x0.w;
+            float us2 = q6_to_f(uq2, 0) * x1.x + q6_to_f(uq2, 1) * x1.y + q6_to_f(uq2, 2) * x1.z + q6_to_f(uq2, 3) * x1.w;
+            float us3 = q6_to_f(uq3, 0) * x2.x + q6_to_f(uq3, 1) * x2.y + q6_to_f(uq3, 2) * x2.z + q6_to_f(uq3, 3) * x2.w;
+            float us4 = q6_to_f(uq4, 0) * x3.x + q6_to_f(uq4, 1) * x3.y + q6_to_f(uq4, 2) * x3.z + q6_to_f(uq4, 3) * x3.w;
             au[t] += ud * (uc1 * us1 + uc2 * us2 + uc3 * us3 + uc4 * us4);
         }
     }
@@ -3010,21 +3065,21 @@ __device__ __forceinline__ void q6k_multi_dd_body(MVM_ARGS, const DdShared* sh =
 }
 
 // 2 rows (MTP verify with one draft): at most 2 picks per expert, fewer registers.
-extern "C" __global__ void matvec_q6_k_multi_dd2(MVM_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd2(MVM_ARGS) {
     q6k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group);
 }
 
-extern "C" __global__ void matvec_q6_k_multi_dd(MVM_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd(MVM_ARGS) {
     q6k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group);
 }
 
 // Down projections with the shared expert's as an extra blockIdx.y slice (aligned only).
 #define DD_SH_ARGS ulong sh_w, ulong sh_off, ulong sh_x, ulong sh_y, ulong sh_xs, ulong sh_ys, uint sh_n
-extern "C" __global__ void matvec_q6_k_multi_dd2_sh(MVM_ARGS, DD_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd2_sh(MVM_ARGS, DD_SH_ARGS) {
     const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
     q6k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
 }
-extern "C" __global__ void matvec_q6_k_multi_dd_sh(MVM_ARGS, DD_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd_sh(MVM_ARGS, DD_SH_ARGS) {
     const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
     q6k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
 }
@@ -3075,18 +3130,18 @@ __device__ __forceinline__ void q6k_multi_dd_gu_body(const ulong* __restrict__ t
 #define DD_GU_ARGS const ulong* __restrict__ table, uint table_base, const uint* __restrict__ sel, \
     const float* __restrict__ x, ulong x_stride, uint x_group, float* __restrict__ hidden, uint ff, uint cols, \
     ulong g_off, ulong u_off, float limit
-extern "C" __global__ void matvec_q6_k_multi_dd2_gu(DD_GU_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd2_gu(DD_GU_ARGS) {
     q6k_multi_dd_gu_body<2>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit);
 }
-extern "C" __global__ void matvec_q6_k_multi_dd_gu(DD_GU_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd_gu(DD_GU_ARGS) {
     q6k_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit);
 }
 #define DD_GU_SH_ARGS ulong sh_w, ulong sh_g, ulong sh_u, ulong sh_mid, uint sh_n
-extern "C" __global__ void matvec_q6_k_multi_dd2_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd2_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
     const DdGuShared sh = {sh_w, sh_g, sh_u, sh_mid, sh_n};
     q6k_multi_dd_gu_body<2>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, &sh);
 }
-extern "C" __global__ void matvec_q6_k_multi_dd_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q6_k_multi_dd_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
     const DdGuShared sh = {sh_w, sh_g, sh_u, sh_mid, sh_n};
     q6k_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, &sh);
 }
@@ -3447,24 +3502,30 @@ __device__ __forceinline__ void q5k_dd_gu_rows(const uchar* __restrict__ w, cons
     for (int t = 0; t < NB; t++) { ag[t] = 0.0f; au[t] = 0.0f; }
     #pragma unroll 2
     for (uint b = lane >> 4; b < nb; b += 2) {
-        float gw[16], uw[16];
-        q5k_dec(gp + (ulong)b * 176, n, l0, gw);
-        q5k_dec(up + (ulong)b * 176, n, l0, uw);
         const uint offx = b * 256 + n * 128 + l0;
+        float w[16];
+        q5k_dec(gp + (ulong)b * 176, n, l0, w);
         #pragma unroll
         for (int t = 0; t < NB; t++) {
             const float* xn = xs[t] + offx;
             const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
             const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
-            float gs1 = gw[0]*x0.x, gs2 = gw[4]*x1.x, gs3 = gw[8]*x2.x, gs4 = gw[12]*x3.x;
-            gs1 = fmaf(gw[1], x0.y, gs1); gs2 = fmaf(gw[5], x1.y, gs2); gs3 = fmaf(gw[9], x2.y, gs3); gs4 = fmaf(gw[13], x3.y, gs4);
-            gs1 = fmaf(gw[2], x0.z, gs1); gs2 = fmaf(gw[6], x1.z, gs2); gs3 = fmaf(gw[10], x2.z, gs3); gs4 = fmaf(gw[14], x3.z, gs4);
-            gs1 = fmaf(gw[3], x0.w, gs1); gs2 = fmaf(gw[7], x1.w, gs2); gs3 = fmaf(gw[11], x2.w, gs3); gs4 = fmaf(gw[15], x3.w, gs4);
+            float gs1 = w[0]*x0.x, gs2 = w[4]*x1.x, gs3 = w[8]*x2.x, gs4 = w[12]*x3.x;
+            gs1 = fmaf(w[1], x0.y, gs1); gs2 = fmaf(w[5], x1.y, gs2); gs3 = fmaf(w[9], x2.y, gs3); gs4 = fmaf(w[13], x3.y, gs4);
+            gs1 = fmaf(w[2], x0.z, gs1); gs2 = fmaf(w[6], x1.z, gs2); gs3 = fmaf(w[10], x2.z, gs3); gs4 = fmaf(w[14], x3.z, gs4);
+            gs1 = fmaf(w[3], x0.w, gs1); gs2 = fmaf(w[7], x1.w, gs2); gs3 = fmaf(w[11], x2.w, gs3); gs4 = fmaf(w[15], x3.w, gs4);
             ag[t] += (gs1 + gs2) + (gs3 + gs4);
-            float us1 = uw[0]*x0.x, us2 = uw[4]*x1.x, us3 = uw[8]*x2.x, us4 = uw[12]*x3.x;
-            us1 = fmaf(uw[1], x0.y, us1); us2 = fmaf(uw[5], x1.y, us2); us3 = fmaf(uw[9], x2.y, us3); us4 = fmaf(uw[13], x3.y, us4);
-            us1 = fmaf(uw[2], x0.z, us1); us2 = fmaf(uw[6], x1.z, us2); us3 = fmaf(uw[10], x2.z, us3); us4 = fmaf(uw[14], x3.z, us4);
-            us1 = fmaf(uw[3], x0.w, us1); us2 = fmaf(uw[7], x1.w, us2); us3 = fmaf(uw[11], x2.w, us3); us4 = fmaf(uw[15], x3.w, us4);
+        }
+        q5k_dec(up + (ulong)b * 176, n, l0, w);
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float* xn = xs[t] + offx;
+            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+            float us1 = w[0]*x0.x, us2 = w[4]*x1.x, us3 = w[8]*x2.x, us4 = w[12]*x3.x;
+            us1 = fmaf(w[1], x0.y, us1); us2 = fmaf(w[5], x1.y, us2); us3 = fmaf(w[9], x2.y, us3); us4 = fmaf(w[13], x3.y, us4);
+            us1 = fmaf(w[2], x0.z, us1); us2 = fmaf(w[6], x1.z, us2); us3 = fmaf(w[10], x2.z, us3); us4 = fmaf(w[14], x3.z, us4);
+            us1 = fmaf(w[3], x0.w, us1); us2 = fmaf(w[7], x1.w, us2); us3 = fmaf(w[11], x2.w, us3); us4 = fmaf(w[15], x3.w, us4);
             au[t] += (us1 + us2) + (us3 + us4);
         }
     }

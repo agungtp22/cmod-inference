@@ -3336,6 +3336,7 @@ mod imp {
 
         let mut l_base = 0usize;
         let mut cur = inner.first_gpu;
+        let mut mtp_copied_early = false;
         for mb in 0..n_mb {
             let (t0, t1) = (mb * n / n_mb, (mb + 1) * n / n_mb);
             let r0 = rb + t0;
@@ -3558,44 +3559,88 @@ mod imp {
                 hop_rows(inner, cur, inner.last_gpu, r0, nm)?;
                 cur = inner.last_gpu;
             }
-            let t_head = sprof.then(Instant::now);
             let gl = &inner.gpus[inner.last_gpu];
             let (m, b) = (&gl.dev, &gl.bufs);
             let v = b.view(r0);
             let d = b.d;
             let lb = grp.lt_base + l_base;
-            encode_hc_mix_rows(m, hp, &inner.hc_head_buf, &inner.hc_head, &v, nm, false)?;
-            for (j, &t) in lrows.iter().enumerate() {
-                m.dtod_f32(&row(&b.out_x, lb + j, d.embd), &row(&v.hc_mixed, t, d.embd), d.embd)?;
+            // For single-microbatch decode steps, copy `res_hc` for MTP BEFORE `lm_head` (~0.5ms)
+            // so the PCIe transfer finishes while `lm_head` runs on `last_gpu`.
+            let mut mtp_res_copied = false;
+            if n_mb == 1 {
+                if let Some(mt) = &inner.mtp {
+                    let hd = d.hc_dim;
+                    let src = at(&b.res_hc, rb * hd);
+                    if mt.gpu == inner.last_gpu {
+                        m.dtod_f32(&at(&mt.h_in, rb * hd), &src, n * hd)?;
+                    } else {
+                        m.dtoh_pinned_async(&src, &gl.hop_pin, rb * hd, n * hd)?;
+                    }
+                    mtp_res_copied = true;
+                }
             }
-            m.launch_matvec_rows(
-                &inner.output_buf,
-                0,
-                inner.output_type,
-                hp.n_vocab,
-                hp.n_embd,
-                &row(&b.out_x, lb, d.embd),
-                d.embd,
-                &row(&b.logits, lb, d.n_vocab),
-                d.n_vocab,
-                n_l,
-            )?;
-            let cand = logits_topk_cand_len(hp.n_vocab);
-            for j in lb..lb + n_l {
-                m.logits_topk(
-                    &row(&b.logits, j, d.n_vocab),
+            let t_head = sprof.then(Instant::now);
+            let encode_head = || -> Result<()> {
+                encode_hc_mix_rows(m, hp, &inner.hc_head_buf, &inner.hc_head, &v, nm, false)?;
+                for (j, &t) in lrows.iter().enumerate() {
+                    m.dtod_f32(&row(&b.out_x, lb + j, d.embd), &row(&v.hc_mixed, t, d.embd), d.embd)?;
+                }
+                m.launch_matvec_rows(
+                    &inner.output_buf,
+                    0,
+                    inner.output_type,
                     hp.n_vocab,
-                    &row(&b.topk_cand_v, j, cand),
-                    &row(&b.topk_cand_i, j, cand),
-                    &row(&b.topk_v, j, LOGITS_TOPK),
-                    &row(&b.topk_i, j, LOGITS_TOPK),
+                    hp.n_embd,
+                    &row(&b.out_x, lb, d.embd),
+                    d.embd,
+                    &row(&b.logits, lb, d.n_vocab),
+                    d.n_vocab,
+                    n_l,
                 )?;
+                let cand = logits_topk_cand_len(hp.n_vocab);
+                for j in lb..lb + n_l {
+                    m.logits_topk(
+                        &row(&b.logits, j, d.n_vocab),
+                        hp.n_vocab,
+                        &row(&b.topk_cand_v, j, cand),
+                        &row(&b.topk_cand_i, j, cand),
+                        &row(&b.topk_v, j, LOGITS_TOPK),
+                        &row(&b.topk_i, j, LOGITS_TOPK),
+                    )?;
+                }
+                Ok(())
+            };
+            if graphs_ok() && gdn_cached_graph_on() && nm <= graph_max_rows() && nm <= 16 {
+                let mut lmask = 0u64;
+                for &t in &lrows {
+                    lmask |= 1u64 << t;
+                }
+                let hkey = (4u64 << 60)
+                    | ((r0 as u64) << 40)
+                    | ((lb as u64) << 28)
+                    | (lmask << 8)
+                    | (nm as u64);
+                if !m.launch_cached_graph(hkey)? {
+                    m.capture_begin()?;
+                    match encode_head() {
+                        Ok(()) => m.capture_end_launch(hkey)?,
+                        Err(e) => {
+                            m.capture_abort();
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                encode_head()?;
             }
             if let Some(th) = t_head {
                 m.synchronize()?;
                 let head_ms = th.elapsed().as_secs_f64() * 1e3;
                 info!(nm, n_l, stage0_ms = format!("{:.2}", sprof_gpu_ms[0]), stage1_ms = format!("{:.2}", sprof_gpu_ms[1]),
                       hop_ms = format!("{:.2}", sprof_hop_ms), head_ms = format!("{:.2}", head_ms), "stage_prof");
+            }
+            if mtp_res_copied {
+                mtp_copied_early = true;
             }
             l_base += n_l;
         }
@@ -3610,14 +3655,16 @@ mod imp {
         // (the step buffers' rows are rewritten by the MTP pass itself). Across GPUs it goes to
         // pinned memory here and on to the MTP GPU when the pass starts (`mtp_draft`): a wait
         // on this step here would stall the other group's work queued on that GPU.
-        if let Some(mt) = &inner.mtp {
-            let lg = &inner.gpus[inner.last_gpu];
-            let hd = lg.bufs.d.hc_dim;
-            let src = at(&lg.bufs.res_hc, rb * hd);
-            if mt.gpu == inner.last_gpu {
-                lg.dev.dtod_f32(&at(&mt.h_in, rb * hd), &src, n * hd)?;
-            } else {
-                lg.dev.dtoh_pinned_async(&src, &lg.hop_pin, rb * hd, n * hd)?;
+        if !mtp_copied_early {
+            if let Some(mt) = &inner.mtp {
+                let lg = &inner.gpus[inner.last_gpu];
+                let hd = lg.bufs.d.hc_dim;
+                let src = at(&lg.bufs.res_hc, rb * hd);
+                if mt.gpu == inner.last_gpu {
+                    lg.dev.dtod_f32(&at(&mt.h_in, rb * hd), &src, n * hd)?;
+                } else {
+                    lg.dev.dtoh_pinned_async(&src, &lg.hop_pin, rb * hd, n * hd)?;
+                }
             }
         }
         // The last stage's queue ends after every earlier stage's work of this step (each hop
