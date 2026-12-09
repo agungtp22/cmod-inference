@@ -2034,6 +2034,7 @@ const DEFAULT_PREFS = {
   audioGen: true,  // the model can call generate_audio when audio generation is configured
   videoGen: true,  // the model can call generate_video when video generation is configured
   mcpServers: [],  // [{ id, name, transport:'http'|'stdio', url, headers, command, args, env, enabled, tools:[] }]
+  mcpDefaultDisabled: [],  // default server IDs explicitly turned off by this user
   toolsJson: '',
   toolChoice: 'auto',
   userPrompts: [],
@@ -2509,13 +2510,19 @@ function webActive() { return !!prefs.webSearch && web.enabled; }
 function imgActive() { return prefs.imageGen !== false && imgGen.enabled; }
 function audioActive() { return prefs.audioGen !== false && audioGen.enabled; }
 function videoActive() { return prefs.videoGen !== false && videoGen.enabled; }
-const mcpRuntime = { toolMap: new Map() }; // safeToolName -> { server, toolName }
+const mcpRuntime = { toolMap: new Map(), defaults: [] }; // safeToolName -> { server, toolName }
 function mcpSlug(s) { return String(s || 'srv').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || 'srv'; }
 function isMcpToolName(name) { return typeof name === 'string' && name.startsWith('mcp__') && mcpRuntime.toolMap.has(name); }
 function isManagedTool(name) { return WEB_TOOL_NAMES.has(name) || isMcpToolName(name); }
+function allMcpServers() {
+  const disabled = new Set(Array.isArray(prefs.mcpDefaultDisabled) ? prefs.mcpDefaultDisabled : []);
+  const defs = mcpRuntime.defaults.map((d) => ({ ...d, enabled: !disabled.has(d.id) }));
+  const custom = Array.isArray(prefs.mcpServers) ? prefs.mcpServers : [];
+  return [...defs, ...custom];
+}
 function rebuildMcpToolMap() {
   mcpRuntime.toolMap.clear();
-  const list = Array.isArray(prefs.mcpServers) ? prefs.mcpServers : [];
+  const list = allMcpServers();
   let total = 0;
   for (const srv of list) {
     if (!srv || srv.enabled === false || !Array.isArray(srv.tools)) continue;
@@ -2553,6 +2560,7 @@ function mcpToolsForRequest() {
   return out;
 }
 function mcpServerPayload(srv) {
+  if (srv.default) return { default_id: srv.id };
   return srv.transport === 'stdio'
     ? { transport: 'stdio', command: srv.command || '', args: Array.isArray(srv.args) ? srv.args : [], env: srv.env || {} }
     : { transport: 'http', url: srv.url || '', headers: srv.headers || {} };
@@ -2562,24 +2570,43 @@ async function syncMcpServer(srv, quiet = false) {
     const r = await studioFetch('POST', '/studio/v1/mcp/tools', mcpServerPayload(srv));
     srv.tools = Array.isArray(r?.tools) ? r.tools : [];
     srv.lastError = null;
-    savePrefs();
+    if (srv.default) {
+      const target = mcpRuntime.defaults.find((d) => d.id === srv.id);
+      if (target) { target.tools = srv.tools; target.lastError = null; }
+    } else {
+      savePrefs();
+    }
     rebuildMcpToolMap();
     renderMcpList();
     if (!quiet) toast('MCP "' + srv.name + '": ' + srv.tools.length + ' tools synced');
     return true;
   } catch (e) {
     srv.lastError = e.message;
+    if (srv.default) {
+      const target = mcpRuntime.defaults.find((d) => d.id === srv.id);
+      if (target) target.lastError = e.message;
+    }
     rebuildMcpToolMap();
     renderMcpList();
     if (!quiet) toast('MCP "' + srv.name + '" error: ' + e.message, 'error');
     return false;
   }
 }
+async function loadDefaultMcpServers() {
+  try {
+    const r = await studioFetch('GET', '/studio/v1/mcp/defaults');
+    const list = Array.isArray(r?.servers) ? r.servers : [];
+    mcpRuntime.defaults = list.map((d) => ({ ...d, default: true, tools: [] }));
+    const disabled = new Set(Array.isArray(prefs.mcpDefaultDisabled) ? prefs.mcpDefaultDisabled : []);
+    await Promise.all(mcpRuntime.defaults.filter((d) => !disabled.has(d.id)).map((d) => syncMcpServer(d, true)));
+  } catch (_) {}
+  rebuildMcpToolMap();
+}
 function renderMcpList() {
   const box = $('mcp-list');
   if (!box) return;
   box.replaceChildren();
-  const list = Array.isArray(prefs.mcpServers) ? prefs.mcpServers : [];
+  const list = allMcpServers();
   if (!list.length) {
     box.append(el('p', 'muted', 'No MCP servers connected yet. Add an HTTP or stdio MCP server below.'));
     return;
@@ -2589,25 +2616,43 @@ function renderMcpList() {
     const cb = el('input');
     cb.type = 'checkbox';
     cb.checked = srv.enabled !== false;
-    cb.addEventListener('change', () => { srv.enabled = cb.checked; savePrefs(); rebuildMcpToolMap(); scheduleCtxMeter(); });
+    cb.addEventListener('change', () => {
+      if (srv.default) {
+        const set = new Set(Array.isArray(prefs.mcpDefaultDisabled) ? prefs.mcpDefaultDisabled : []);
+        if (cb.checked) set.delete(srv.id); else set.add(srv.id);
+        prefs.mcpDefaultDisabled = [...set];
+        savePrefs();
+        if (cb.checked && !(srv.tools || []).length) syncMcpServer(srv, true);
+      } else {
+        srv.enabled = cb.checked;
+        savePrefs();
+      }
+      rebuildMcpToolMap();
+      scheduleCtxMeter();
+    });
     const main = el('div', 'mcp-row-main');
     const top = el('div', 'mcp-row-top');
     const nTools = Array.isArray(srv.tools) ? srv.tools.length : 0;
-    top.append(el('span', null, srv.name || 'MCP'), el('span', 'mcp-badge', srv.transport || 'http'), el('span', 'muted', nTools + ' tools'));
-    const sub = el('div', 'mcp-row-sub', srv.lastError ? ('Error: ' + srv.lastError) : (srv.transport === 'stdio' ? [srv.command, ...(srv.args || [])].join(' ') : (srv.url || '')));
+    top.append(el('span', null, srv.name || 'MCP'), el('span', 'mcp-badge', srv.transport || 'http'));
+    if (srv.default) top.append(el('span', 'mcp-badge', 'default'));
+    top.append(el('span', 'muted', nTools + ' tools'));
+    const sub = el('div', 'mcp-row-sub', srv.lastError ? ('Error: ' + srv.lastError) : (srv.default ? 'Server default MCP' : (srv.transport === 'stdio' ? [srv.command, ...(srv.args || [])].join(' ') : (srv.url || ''))));
     main.append(top, sub);
     const syncBtn = el('button', 'btn sm', 'Sync');
     syncBtn.type = 'button';
     syncBtn.addEventListener('click', () => syncMcpServer(srv));
-    const delBtn = el('button', 'icon-btn sm');
-    delBtn.type = 'button';
-    delBtn.title = 'Remove';
-    delBtn.append(icon('x', 'i sm'));
-    delBtn.addEventListener('click', () => {
-      prefs.mcpServers = (prefs.mcpServers || []).filter((x) => x.id !== srv.id);
-      savePrefs(); rebuildMcpToolMap(); renderMcpList(); scheduleCtxMeter();
-    });
-    row.append(cb, main, syncBtn, delBtn);
+    row.append(cb, main, syncBtn);
+    if (!srv.default) {
+      const delBtn = el('button', 'icon-btn sm');
+      delBtn.type = 'button';
+      delBtn.title = 'Remove';
+      delBtn.append(icon('x', 'i sm'));
+      delBtn.addEventListener('click', () => {
+        prefs.mcpServers = (prefs.mcpServers || []).filter((x) => x.id !== srv.id);
+        savePrefs(); rebuildMcpToolMap(); renderMcpList(); scheduleCtxMeter();
+      });
+      row.append(delBtn);
+    }
     box.append(row);
   }
 }
@@ -2751,7 +2796,7 @@ async function loadWebStatus() {
     videoGen.enabled = !!vd?.enabled;
   } catch (_) { videoGen.enabled = false; }
   setVideoGen(prefs.videoGen !== false, false);
-  rebuildMcpToolMap();
+  loadDefaultMcpServers();
 }
 function videoSystemHint() {
   return 'You can generate short videos directly using generate_video (single 2-5s silent clip) OR complete narrated multi-scene videos with voiceover audio using compose_story_video (15-60s MP4 with synchronized VO). '

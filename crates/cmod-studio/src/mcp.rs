@@ -21,8 +21,72 @@ use crate::Studio;
 const MCP_TIMEOUT: Duration = Duration::from_secs(60);
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
+#[derive(Clone, Deserialize)]
+pub struct DefaultMcpServer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+fn default_servers_from_env() -> Vec<DefaultMcpServer> {
+    let Ok(raw) = std::env::var("CMOD_DEFAULT_MCP_SERVERS") else {
+        return Vec::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Vec<DefaultMcpServer>>(trimmed) {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(error = %e, "cmod-studio: invalid CMOD_DEFAULT_MCP_SERVERS JSON");
+            Vec::new()
+        }
+    }
+}
+
+fn find_default_server(id: &str) -> Option<DefaultMcpServer> {
+    default_servers_from_env().into_iter().find(|s| s.id == id)
+}
+
+/// `GET /studio/v1/mcp/defaults` — returns server-configured default MCP servers
+/// (without exposing internal command paths, headers, or env secrets).
+pub async fn list_defaults(State(s): State<Arc<Studio>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    s.tenant(&headers)?;
+    let servers: Vec<Value> = default_servers_from_env()
+        .into_iter()
+        .map(|srv| {
+            let tr = if is_stdio(srv.transport.as_deref(), srv.command.as_deref(), srv.url.as_deref()) {
+                "stdio"
+            } else {
+                "http"
+            };
+            json!({
+                "id": srv.id,
+                "name": srv.name,
+                "transport": tr,
+                "default": true,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "servers": servers })))
+}
+
 #[derive(Deserialize)]
 pub struct McpToolsReq {
+    #[serde(default)]
+    pub default_id: Option<String>,
     #[serde(default)]
     pub transport: Option<String>,
     #[serde(default)]
@@ -39,6 +103,8 @@ pub struct McpToolsReq {
 
 #[derive(Deserialize)]
 pub struct McpCallReq {
+    #[serde(default)]
+    pub default_id: Option<String>,
     #[serde(default)]
     pub transport: Option<String>,
     #[serde(default)]
@@ -374,10 +440,22 @@ pub async fn list_tools(
         "params": {}
     });
 
-    if is_stdio(req.transport.as_deref(), req.command.as_deref(), req.url.as_deref()) {
-        crate::login::require_admin(&s, &headers)?;
-        let cmd = req.command.as_deref().unwrap_or("");
-        let (init_result, list_result) = run_stdio_session(cmd, &req.args, &req.env, list_req, 2).await?;
+    let (transport, url, extra_headers, command, args, env, is_default) =
+        if let Some(did) = req.default_id.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            let def = find_default_server(did).ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found_error", format!("unknown default MCP server: {did}"))
+            })?;
+            (def.transport, def.url, def.headers, def.command, def.args, def.env, true)
+        } else {
+            (req.transport, req.url, req.headers, req.command, req.args, req.env, false)
+        };
+
+    if is_stdio(transport.as_deref(), command.as_deref(), url.as_deref()) {
+        if !is_default {
+            crate::login::require_admin(&s, &headers)?;
+        }
+        let cmd = command.as_deref().unwrap_or("");
+        let (init_result, list_result) = run_stdio_session(cmd, &args, &env, list_req, 2).await?;
         let tools = list_result
             .get("tools")
             .and_then(Value::as_array)
@@ -391,14 +469,14 @@ pub async fn list_tools(
         })));
     }
 
-    let url = validate_mcp_url(req.url.as_deref().unwrap_or(""))?;
+    let url = validate_mcp_url(url.as_deref().unwrap_or(""))?;
     let client = reqwest::Client::builder()
         .timeout(MCP_TIMEOUT)
         .build()
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
 
-    let (init_result, sid) = init_http_session(&client, &url, &req.headers).await?;
-    let (list_val, _) = rpc_post(&client, &url, &req.headers, sid.as_deref(), list_req, Some(2)).await?;
+    let (init_result, sid) = init_http_session(&client, &url, &extra_headers).await?;
+    let (list_val, _) = rpc_post(&client, &url, &extra_headers, sid.as_deref(), list_req, Some(2)).await?;
     let tools = list_val
         .pointer("/result/tools")
         .and_then(Value::as_array)
@@ -475,10 +553,22 @@ pub async fn call_tool(
         }
     });
 
-    if is_stdio(req.transport.as_deref(), req.command.as_deref(), req.url.as_deref()) {
-        crate::login::require_admin(&s, &headers)?;
-        let cmd = req.command.as_deref().unwrap_or("");
-        let (_, result) = run_stdio_session(cmd, &req.args, &req.env, call_req, 3).await?;
+    let (transport, url, extra_headers, command, args, env, is_default) =
+        if let Some(did) = req.default_id.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            let def = find_default_server(did).ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found_error", format!("unknown default MCP server: {did}"))
+            })?;
+            (def.transport, def.url, def.headers, def.command, def.args, def.env, true)
+        } else {
+            (req.transport, req.url, req.headers, req.command, req.args, req.env, false)
+        };
+
+    if is_stdio(transport.as_deref(), command.as_deref(), url.as_deref()) {
+        if !is_default {
+            crate::login::require_admin(&s, &headers)?;
+        }
+        let cmd = command.as_deref().unwrap_or("");
+        let (_, result) = run_stdio_session(cmd, &args, &env, call_req, 3).await?;
         let (content, is_error) = format_mcp_result(&result);
         return Ok(Json(json!({
             "content": content,
@@ -486,14 +576,14 @@ pub async fn call_tool(
         })));
     }
 
-    let url = validate_mcp_url(req.url.as_deref().unwrap_or(""))?;
+    let url = validate_mcp_url(url.as_deref().unwrap_or(""))?;
     let client = reqwest::Client::builder()
         .timeout(MCP_TIMEOUT)
         .build()
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
 
-    let (_, sid) = init_http_session(&client, &url, &req.headers).await?;
-    let (call_val, _) = rpc_post(&client, &url, &req.headers, sid.as_deref(), call_req, Some(3)).await?;
+    let (_, sid) = init_http_session(&client, &url, &extra_headers).await?;
+    let (call_val, _) = rpc_post(&client, &url, &extra_headers, sid.as_deref(), call_req, Some(3)).await?;
     let result = call_val.get("result").cloned().unwrap_or(Value::Null);
     let (content, is_error) = format_mcp_result(&result);
 
