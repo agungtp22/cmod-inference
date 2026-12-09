@@ -11,6 +11,7 @@
 pub mod api;
 pub mod db;
 pub mod docs;
+pub mod images;
 pub mod login;
 #[cfg(feature = "standalone")]
 pub mod proxy;
@@ -54,6 +55,7 @@ pub struct Studio {
     db_error: Option<String>,
     api_keys: Vec<String>,
     web: web::WebConfig,
+    images: images::ImageConfig,
     login: Option<login::Login>,
 }
 
@@ -116,7 +118,8 @@ fn build(cfg: StudioConfig) -> Studio {
         }
         (None, _) => None,
     };
-    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), login }
+    let images = images::ImageConfig::from_env(cfg.data_dir.as_deref());
+    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, login }
 }
 
 #[cfg(test)]
@@ -149,6 +152,9 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/web/status", get(web::status))
         .route("/studio/v1/web/search", post(web::search))
         .route("/studio/v1/web/fetch", post(web::fetch))
+        .route("/studio/v1/images/status", get(images::status))
+        .route("/studio/v1/images/generate", post(images::generate))
+        .route("/studio/v1/images/{file}", get(images::serve_image))
         .route("/studio/v1/extract", post(docs::extract))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -182,6 +188,7 @@ mod tests {
             db_error: None,
             api_keys: keys.iter().map(|k| k.to_string()).collect(),
             web: web::WebConfig::default(),
+            images: images::ImageConfig::default(),
             login: None,
         })
     }
@@ -279,6 +286,7 @@ mod tests {
             db_error: None,
             api_keys: vec!["engine-key".into()],
             web: web::WebConfig::default(),
+            images: images::ImageConfig::default(),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -494,6 +502,7 @@ mod tests {
                 // the unreachable second provider is never asked: the first one has results
                 providers: vec![web::Provider::Searxng(format!("http://{addr}")), web::Provider::Searxng("http://127.0.0.1:9".into())],
             },
+            images: images::ImageConfig::default(),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust", "max_results": 1}))).await;
@@ -509,6 +518,7 @@ mod tests {
             web: web::WebConfig {
                 providers: vec![web::Provider::Searxng("http://127.0.0.1:9".into()), web::Provider::Searxng(format!("http://{addr}"))],
             },
+            images: images::ImageConfig::default(),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -518,6 +528,7 @@ mod tests {
             db_error: None,
             api_keys: vec![],
             web: web::WebConfig { providers: vec![web::Provider::Searxng("http://127.0.0.1:9".into())] },
+            images: images::ImageConfig::default(),
             login: None,
         });
         let (s, _) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -535,6 +546,7 @@ mod tests {
             db_error: None,
             api_keys: vec!["engine-key".into()],
             web: Default::default(),
+            images: Default::default(),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -725,6 +737,7 @@ mod tests {
             db_error: None,
             api_keys: vec!["engine-key".into()],
             web: Default::default(),
+            images: Default::default(),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -824,5 +837,65 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(app.clone().oneshot(del_local).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn flux3_images_generate_and_serve_roundtrip() {
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let png_clone = png_bytes.clone();
+        let mock = Router::new()
+            .route("/prompt", post(|| async { axum::Json(json!({ "prompt_id": "job-42" })) }))
+            .route(
+                "/history/{id}",
+                get(|| async {
+                    axum::Json(json!({
+                        "job-42": {
+                            "status": { "status_str": "success" },
+                            "outputs": { "109": { "images": [{ "filename": "out.png", "subfolder": "", "type": "output" }] } }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/view",
+                get(move || {
+                    let b = png_clone.clone();
+                    async move { ([(header::CONTENT_TYPE, "image/png")], b) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let tmp_dir = std::env::temp_dir().join(format!("cmod-studio-img-test-{}", std::process::id()));
+        let app = router_with(Studio {
+            db: None,
+            db_error: None,
+            api_keys: vec![],
+            web: Default::default(),
+            images: images::ImageConfig {
+                comfy_url: Some(format!("http://{addr}")),
+                images_dir: tmp_dir.clone(),
+                ..Default::default()
+            },
+            login: None,
+        });
+        let (st, info) = call(&app, "GET", "/studio/v1/images/status", None, None).await;
+        assert_eq!((st, info["enabled"].as_bool()), (StatusCode::OK, Some(true)));
+        let (st, gen) = call(
+            &app,
+            "POST",
+            "/studio/v1/images/generate",
+            None,
+            Some(json!({ "prompt": "a red fox in snow", "size": "16:9", "steps": 16, "seed": 7 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{gen}");
+        assert_eq!((&gen["width"], &gen["height"], &gen["seed"]), (&json!(1344), &json!(768), &json!(7)));
+        let url = gen["url"].as_str().unwrap();
+        let res = app.clone().oneshot(Request::builder().uri(url).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let got = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(got.as_ref(), png_bytes.as_slice());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

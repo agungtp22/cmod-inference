@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod control;
 pub mod hardware;
+pub mod images;
 pub mod ir;
 pub mod models;
 pub mod presets;
@@ -75,6 +76,7 @@ pub fn build_router(state: AppState) -> Router {
         // OpenAI-compatible API
         .route("/v1/chat/completions", post(protocol::openai::chat_completions))
         .route("/v1/embeddings", post(protocol::openai::embeddings))
+        .route("/v1/images/generations", post(images::generations))
         .route("/v1/models", get(protocol::openai::list_models))
         .route("/v1/models/{id}", get(protocol::openai::get_model))
         // Anthropic Messages API
