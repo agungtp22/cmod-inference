@@ -914,7 +914,7 @@ fn matvec_rows_bf16_splitk_close_to_per_row() {
             }
             let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
             for t in 0..n {
-                close_rms(&format!("bf16 {rows}x{cols} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 1e-2);
+                close_rms(&format!("bf16 {rows}x{cols} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 2e-2);
             }
         }
     }
@@ -2541,4 +2541,54 @@ fn gdn_recurrent_bench() {
     d.synchronize().unwrap();
     let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
     eprintln!("  one cached row: {us:.0} us ({:.2} us/tok)", us / ntok as f64);
+}
+
+/// Q8_0 KV cache (kv_store_q8 / kv_store_q8_rows + attn_gqa8_q8_partial + attn_gqa8_tc_q8_rows_partial)
+/// stays close to the FP16 KV cache on both decode and batched tensor-core prompt attention.
+#[test]
+fn kv_q8_attention_close_to_f16() {
+    let Some(d) = dev() else { return };
+    let (nh, nkv, hd, max_seq, rows) = (16usize, 2usize, 256usize, 512usize, 80usize);
+    let qd = nh * hd;
+    let kvd = nkv * hd;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let q = up(&d, &rnd(rows * qd, 601));
+    let k = up(&d, &rnd(rows * kvd, 602));
+    let v = up(&d, &rnd(rows * kvd, 603));
+    let kf16 = d.alloc_u16(nkv * max_seq * hd).unwrap();
+    let vf16 = d.alloc_u16(nkv * max_seq * hd).unwrap();
+    let kq8 = d.alloc_u8(nkv * max_seq * hd).unwrap();
+    let kqs = d.alloc_u16(nkv * max_seq * (hd / 32)).unwrap();
+    let vq8 = d.alloc_u8(nkv * max_seq * hd).unwrap();
+    let vqs = d.alloc_u16(nkv * max_seq * (hd / 32)).unwrap();
+
+    d.kv_store_f16_rows(&k, &v, kvd as u64, &kf16, &vf16, nkv as u32, hd as u32, max_seq as u32, 0, None, rows as u32).unwrap();
+    d.kv_store_q8_rows(&k, &v, kvd as u64, &kq8, &kqs, &vq8, &vqs, nkv as u32, hd as u32, max_seq as u32, 0, None, rows as u32).unwrap();
+
+    // 1. Batched prompt attention (tensor cores)
+    let out_f16 = d.alloc_f32(rows * qd).unwrap();
+    let out_q8 = d.alloc_f32(rows * qd).unwrap();
+    assert!(d.gqa_attention_rows(&q, qd as u64, &kf16, &vf16, &out_f16, qd as u64, nh as u32, nkv as u32, hd as u32, max_seq as u32, None, 0, rows as u32, scale, None).unwrap());
+    assert!(d.gqa_attention_q8_rows(&q, qd as u64, &kq8, &kqs, &vq8, &vqs, &out_q8, qd as u64, nh as u32, nkv as u32, hd as u32, max_seq as u32, None, 0, rows as u32, scale, None).unwrap());
+    let (a, b) = (down(&d, &out_f16, rows * qd), down(&d, &out_q8, rows * qd));
+    close_rms("kv_q8_rows_tc", &b, &a, 4e-2);
+
+    // 2. Single-row decode attention (append one more token via kv_store_q8)
+    let q1 = up(&d, &rnd(qd, 604));
+    let k1 = up(&d, &rnd(kvd, 605));
+    let v1 = up(&d, &rnd(kvd, 606));
+    d.kv_store_f16(&k1, &v1, &kf16, &vf16, nkv as u32, hd as u32, max_seq as u32, rows as u32, None).unwrap();
+    d.kv_store_q8(&k1, &v1, &kq8, &kqs, &vq8, &vqs, nkv as u32, hd as u32, max_seq as u32, rows as u32, None).unwrap();
+    let d_f16 = d.alloc_f32(qd).unwrap();
+    let d_q8 = d.alloc_f32(qd).unwrap();
+    d.gqa_attention_f16(&q1, &kf16, &vf16, &d_f16, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, (rows + 1) as u32, scale, None).unwrap();
+    d.gqa_attention_q8(&q1, &kq8, &kqs, &vq8, &vqs, &d_q8, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, (rows + 1) as u32, scale, None).unwrap();
+    let (da, db) = (down(&d, &d_f16, qd), down(&d, &d_q8, qd));
+    close_rms("kv_q8_decode", &db, &da, 4e-2);
+
+    // 3. Last prompt row from TC q8 must match single-row decode q8 closely (same quantized KV)
+    let d_q8_last = d.alloc_f32(qd).unwrap();
+    d.gqa_attention_q8(&at(&q, (rows - 1) * qd), &kq8, &kqs, &vq8, &vqs, &d_q8_last, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, rows as u32, scale, None).unwrap();
+    let dl = down(&d, &d_q8_last, qd);
+    close_rms("kv_q8_tc_vs_decode", &b[(rows - 1) * qd..rows * qd], &dl, 2e-3);
 }

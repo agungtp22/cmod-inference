@@ -646,6 +646,38 @@ extern "C" __global__ void embed_q6_k(const uchar* embd_raw, float* out, uint to
     out[i] = d * (float)sc[(l >> 4) + 2 * q] * (float)v * scale;
 }
 
+// Batched embed_q8_0 / embed_q6_k for `gridDim.y` rows: row r reads tok_ids[r] -> out[r * cols ..].
+extern "C" __global__ void embed_q8_0_rows(const uchar* embd_raw, float* out, const uint* tok_ids, uint cols, float scale) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    uint tok_id = tok_ids[blockIdx.y];
+    uint nb = cols / 32;
+    ulong row_bytes = (ulong)nb * 34;
+    uint b = i / 32, j = i % 32;
+    const uchar* blk = embd_raw + (ulong)tok_id * row_bytes + (ulong)b * 34;
+    float d = h2f(ld_u16(blk));
+    out[(ulong)blockIdx.y * cols + i] = d * (float)(i8)blk[2 + j] * scale;
+}
+
+extern "C" __global__ void embed_q6_k_rows(const uchar* embd_raw, float* out, const uint* tok_ids, uint cols, float scale) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    uint tok_id = tok_ids[blockIdx.y];
+    ulong row_bytes = (ulong)(cols / 256) * 210;
+    const uchar* blk = embd_raw + (ulong)tok_id * row_bytes + (ulong)(i / 256) * 210;
+    uint idx = i % 256;
+    uint n = idx / 128, r = idx % 128, q = r / 32, l = r % 32;
+    const uchar* ql = blk + n * 64;
+    const uchar* qh = blk + 128 + n * 32;
+    const i8* sc = (const i8*)(blk + 192 + n * 8);
+    float d = h2f(ld_u16(blk + 208));
+    uint lo = (q & 1) ? ql[l + 32] : ql[l];
+    lo = (q & 2) ? (lo >> 4) : (lo & 0x0fu);
+    uint hi = (qh[l] >> (2 * q)) & 3u;
+    int v = (int)(lo | (hi << 4)) - 32;
+    out[(ulong)blockIdx.y * cols + i] = d * (float)sc[(l >> 4) + 2 * q] * (float)v * scale;
+}
+
 // Batch row = blockIdx.y (src embd, dst hc*embd).
 extern "C" __global__ void hc_init_repeat(const float* src, float* dst, uint embd, uint hc) {
     uint idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1413,6 +1445,42 @@ extern "C" __global__ void kv_store_f16_rows(const float* k_src, const float* v_
     v_cache[dst] = f2h(v_src[r * ks + idx]);
 }
 
+// Q8_0 KV cache (per 32-element block: 32 i8 values + 1 f16 scale d = amax / 127).
+// One warp (32 threads) per (kv_head, 32-elem block): grid = (n_head_kv * (head_dim / 32), rows), block = 32.
+__device__ __forceinline__ void kv_store_q8_warp(const float* src, i8* dst_q, ushort* dst_s) {
+    const uint lane = threadIdx.x & 31;
+    const float v = src[lane];
+    float am = fabsf(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float d = am * (1.0f / 127.0f);
+    const float inv = am > 0.0f ? (127.0f / am) : 0.0f;
+    dst_q[lane] = (i8)__float2int_rn(v * inv);
+    if (lane == 0) *dst_s = f2h(d);
+}
+
+extern "C" __global__ void kv_store_q8(const float* k_src, const float* v_src, i8* k_cache, ushort* k_scale,
+        i8* v_cache, ushort* v_scale, uint n_head_kv, uint head_dim, uint max_seq, uint slot_pos,
+        const uint* pt, uint page_shift) {
+    const uint nb = head_dim >> 5;
+    const uint kh = blockIdx.x / nb, blk = blockIdx.x % nb;
+    const ulong cell = kv_cell(kh, slot_pos, n_head_kv, max_seq, pt, page_shift);
+    const uint off_src = kh * head_dim + blk * 32;
+    kv_store_q8_warp(k_src + off_src, k_cache + cell * head_dim + blk * 32, k_scale + cell * nb + blk);
+    kv_store_q8_warp(v_src + off_src, v_cache + cell * head_dim + blk * 32, v_scale + cell * nb + blk);
+}
+
+extern "C" __global__ void kv_store_q8_rows(const float* k_src, const float* v_src, ulong ks, i8* k_cache,
+        ushort* k_scale, i8* v_cache, ushort* v_scale, uint n_head_kv, uint head_dim, uint max_seq, uint pos0,
+        const uint* pt, uint page_shift) {
+    const uint nb = head_dim >> 5;
+    const uint kh = blockIdx.x / nb, blk = blockIdx.x % nb, r = blockIdx.y;
+    const ulong cell = kv_cell(kh, pos0 + r, n_head_kv, max_seq, pt, page_shift);
+    const ulong off_src = (ulong)r * ks + kh * head_dim + blk * 32;
+    kv_store_q8_warp(k_src + off_src, k_cache + cell * head_dim + blk * 32, k_scale + cell * nb + blk);
+    kv_store_q8_warp(v_src + off_src, v_cache + cell * head_dim + blk * 32, v_scale + cell * nb + blk);
+}
+
 // Split-sequence (flash-decoding) GQA attention over an f16 KV cache, pass 1.
 // grid = (n_heads, n_split), block = 128 (4 warps). Split `s` covers attended entries
 // [s*per_split, min((s+1)*per_split, n_pos)); entry i is cell sel[i] when use_sel, else
@@ -1597,6 +1665,191 @@ extern "C" __global__ void __launch_bounds__(256) attn_gqa8_rows_partial(const f
     const uint per_split = max(1u, (n_pos + gridDim.y - 1) / gridDim.y);
     attn_gqa8_body(q + r * qs, k_cache, v_cache, partial + (ulong)r * n_heads * gridDim.y * 258, n_head_kv, max_seq,
                    use_sel ? sel + r * sel_stride : sel, use_sel ? 1u : 0u, 0, n_pos, per_split, scale, pt, page_shift);
+}
+
+// Q8_0 KV cache versions of attn_gqa8_partial / attn_gqa8_rows_partial (head_dim 256, 8 blocks of 32).
+__device__ __forceinline__ void q8x8_to_f(uint2 u, float d, float* f) {
+    const uint w0 = u.x, w1 = u.y;
+    f[0] = (float)(i8)(w0 & 0xffu) * d;
+    f[1] = (float)(i8)((w0 >> 8) & 0xffu) * d;
+    f[2] = (float)(i8)((w0 >> 16) & 0xffu) * d;
+    f[3] = (float)(i8)((w0 >> 24) & 0xffu) * d;
+    f[4] = (float)(i8)(w1 & 0xffu) * d;
+    f[5] = (float)(i8)((w1 >> 8) & 0xffu) * d;
+    f[6] = (float)(i8)((w1 >> 16) & 0xffu) * d;
+    f[7] = (float)(i8)((w1 >> 24) & 0xffu) * d;
+}
+
+__device__ __forceinline__ void attn_gqa8_q8_body(const float* q, const i8* k_cache, const ushort* k_scale,
+        const i8* v_cache, const ushort* v_scale, float* partial, uint n_head_kv, uint max_seq,
+        const uint* sel, uint use_sel, uint start_pos, uint n_pos, uint per_split, float scale, const uint* pt,
+        uint page_shift) {
+    __shared__ float s_m[8][8], s_l[8][8];
+    __shared__ float s_acc[8][256];
+    const uint kvh = blockIdx.x, split = blockIdx.y;
+    const uint warp = threadIdx.x >> 5, lane = threadIdx.x & 31, blk = lane >> 2;
+    float qr[8][8], acc[8][8], m_run[8], l_run[8];
+    #pragma unroll
+    for (int h = 0; h < 8; h++) {
+        const float4* qp = (const float4*)(q + (ulong)(kvh * 8 + h) * 256 + lane * 8);
+        const float4 a = qp[0], b = qp[1];
+        qr[h][0] = a.x * scale; qr[h][1] = a.y * scale; qr[h][2] = a.z * scale; qr[h][3] = a.w * scale;
+        qr[h][4] = b.x * scale; qr[h][5] = b.y * scale; qr[h][6] = b.z * scale; qr[h][7] = b.w * scale;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[h][j] = 0.0f;
+        m_run[h] = NEG_INF_F; l_run[h] = 0.0f;
+    }
+    const uint i0 = split * per_split;
+    const uint i1 = min(i0 + per_split, n_pos);
+    for (uint i = i0 + warp; i < i1; i += 8) {
+        const ulong cell = kv_cell(kvh, use_sel ? sel[i] : start_pos + i, n_head_kv, max_seq, pt, page_shift);
+        const ulong off = cell * 256 + lane * 8;
+        const float kd = h2f(k_scale[cell * 8 + blk]);
+        const float vd = h2f(v_scale[cell * 8 + blk]);
+        float kf[8], vf[8];
+        q8x8_to_f(*(const uint2*)(k_cache + off), kd, kf);
+        q8x8_to_f(*(const uint2*)(v_cache + off), vd, vf);
+        float sc[8];
+        #pragma unroll
+        for (int h = 0; h < 8; h++) {
+            float d = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) d += qr[h][j] * kf[j];
+            sc[h] = d;
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            #pragma unroll
+            for (int h = 0; h < 8; h++) sc[h] += __shfl_xor_sync(0xffffffffu, sc[h], o);
+        }
+        #pragma unroll
+        for (int h = 0; h < 8; h++) {
+            const float m_new = fmaxf(m_run[h], sc[h]);
+            const float alpha = expf(m_run[h] - m_new);
+            const float beta = expf(sc[h] - m_new);
+            l_run[h] = l_run[h] * alpha + beta;
+            m_run[h] = m_new;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) acc[h][j] = acc[h][j] * alpha + beta * vf[j];
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int h = 0; h < 8; h++) { s_m[warp][h] = m_run[h]; s_l[warp][h] = l_run[h]; }
+    }
+    #pragma unroll
+    for (int h = 0; h < 8; h++) {
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 8; j++) s_acc[warp][lane * 8 + j] = acc[h][j];
+        __syncthreads();
+        float m = NEG_INF_F;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) m = fmaxf(m, s_m[w][h]);
+        float wt[8];
+        #pragma unroll
+        for (int w = 0; w < 8; w++) wt[w] = (s_m[w][h] == NEG_INF_F) ? 0.0f : expf(s_m[w][h] - m);
+        float* out = partial + ((ulong)(kvh * 8 + h) * gridDim.y + split) * (256 + 2);
+        const uint d = threadIdx.x;
+        float a = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) a += wt[w] * s_acc[w][d];
+        out[2 + d] = a;
+        if (threadIdx.x == 0) {
+            float l = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; w++) l += wt[w] * s_l[w][h];
+            out[0] = m;
+            out[1] = l;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) attn_gqa8_q8_partial(const float* q, const i8* k_cache,
+        const ushort* k_scale, const i8* v_cache, const ushort* v_scale, float* partial, uint n_heads,
+        uint n_head_kv, uint head_dim, uint max_seq, const uint* sel, uint use_sel, uint start_pos, uint n_pos,
+        uint per_split, float scale, const uint* pt, uint page_shift) {
+    attn_gqa8_q8_body(q, k_cache, k_scale, v_cache, v_scale, partial, n_head_kv, max_seq, sel, use_sel,
+                      start_pos, n_pos, per_split, scale, pt, page_shift);
+}
+
+extern "C" __global__ void __launch_bounds__(256) attn_gqa8_q8_rows_partial(const float* q, ulong qs,
+        const i8* k_cache, const ushort* k_scale, const i8* v_cache, const ushort* v_scale, float* partial,
+        uint n_heads, uint n_head_kv, uint max_seq, const uint* sel, ulong sel_stride, uint sel_on, uint kp,
+        uint n_top, uint pos0, float scale, const uint* pt, uint page_shift) {
+    const uint r = blockIdx.z, pos = pos0 + r;
+    const bool use_sel = sel_on && kp > 0 && (pos + 1) / kp > n_top;
+    const uint n_pos = use_sel ? n_top * kp + (pos + 1) % kp : pos + 1;
+    const uint per_split = max(1u, (n_pos + gridDim.y - 1) / gridDim.y);
+    attn_gqa8_q8_body(q + r * qs, k_cache, k_scale, v_cache, v_scale,
+                      partial + (ulong)r * n_heads * gridDim.y * 258, n_head_kv, max_seq,
+                      use_sel ? sel + r * sel_stride : sel, use_sel ? 1u : 0u, 0, n_pos, per_split, scale, pt,
+                      page_shift);
+}
+
+extern "C" __global__ void attn_split_q8_partial(const float* q, const i8* k_cache, const ushort* k_scale,
+        const i8* v_cache, const ushort* v_scale, float* partial, uint n_heads, uint n_head_kv, uint head_dim,
+        uint max_seq, const uint* sel, uint use_sel, uint start_pos, uint n_pos, uint per_split, float scale,
+        const uint* pt, uint page_shift) {
+    __shared__ float s_m[4], s_l[4];
+    __shared__ float s_acc[4][512];
+    const uint head = blockIdx.x, split = blockIdx.y;
+    const uint warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint kv_head = head / (n_heads / n_head_kv);
+    const float* qh = q + (ulong)head * head_dim;
+    const uint per_lane = (head_dim + 31) / 32;
+    const uint nb = head_dim >> 5;
+    float qr[ATT_MAX_PER_LANE], acc[ATT_MAX_PER_LANE];
+    #pragma unroll
+    for (uint j = 0; j < ATT_MAX_PER_LANE; j++) {
+        uint d = lane + 32 * j;
+        qr[j] = (j < per_lane && d < head_dim) ? qh[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+    float m_run = NEG_INF_F, l_run = 0.0f;
+    const uint i0 = split * per_split;
+    const uint i1 = min(i0 + per_split, n_pos);
+    for (uint i = i0 + warp; i < i1; i += 4) {
+        const ulong cell = kv_cell(kv_head, use_sel ? sel[i] : start_pos + i, n_head_kv, max_seq, pt, page_shift);
+        const ulong off = cell * head_dim;
+        const ulong soff = cell * nb;
+        float dot = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < ATT_MAX_PER_LANE; j++) {
+            uint d = lane + 32 * j;
+            if (j < per_lane && d < head_dim) dot += qr[j] * ((float)k_cache[off + d] * h2f(k_scale[soff + j]));
+        }
+        const float score = warp_sum(dot) * scale;
+        const float m_new = fmaxf(m_run, score);
+        const float alpha = expf(m_run - m_new);
+        const float beta = expf(score - m_new);
+        l_run = l_run * alpha + beta;
+        m_run = m_new;
+        #pragma unroll
+        for (uint j = 0; j < ATT_MAX_PER_LANE; j++) {
+            uint d = lane + 32 * j;
+            if (j < per_lane && d < head_dim) acc[j] = acc[j] * alpha + beta * ((float)v_cache[off + d] * h2f(v_scale[soff + j]));
+        }
+    }
+    if (lane == 0) { s_m[warp] = m_run; s_l[warp] = l_run; }
+    #pragma unroll
+    for (uint j = 0; j < ATT_MAX_PER_LANE; j++) {
+        uint d = lane + 32 * j;
+        if (j < per_lane && d < head_dim) s_acc[warp][d] = acc[j];
+    }
+    __syncthreads();
+    float* out = partial + ((ulong)head * gridDim.y + split) * (head_dim + 2);
+    float m = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+    float w[4];
+    #pragma unroll
+    for (uint k = 0; k < 4; k++) w[k] = (s_m[k] == NEG_INF_F) ? 0.0f : expf(s_m[k] - m);
+    for (uint d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        out[2 + d] = w[0] * s_acc[0][d] + w[1] * s_acc[1][d] + w[2] * s_acc[2][d] + w[3] * s_acc[3][d];
+    }
+    if (threadIdx.x == 0) {
+        out[0] = m;
+        out[1] = w[0] * s_l[0] + w[1] * s_l[1] + w[2] * s_l[2] + w[3] * s_l[3];
+    }
 }
 
 // Pass 2: merges the n_split partials of each head. grid = n_heads, block = 256.

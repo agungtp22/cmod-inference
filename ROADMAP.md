@@ -8,20 +8,28 @@ Angka bertanda *diukur* berasal dari benchmark di mesin dev. Angka bertanda *per
 Mesin dev punya RAM host yang rusak (bit flip, segfault acak). Satu hasil yang janggal harus diulang
 dulu sebelum dipercaya (lihat G5).
 
-## Posisi sekarang (2026-12-08, commit 7f2c0f8)
+## Posisi sekarang (2026-12-09)
 
 | | Q6_K (yang di-serve) | Q4_K_M | llama.cpp Q4_K_M (pembanding) |
 |---|---|---|---|
-| Decode, 1 user, MTP draft 1 | ~213–232 tok/s | ~200 tok/s | 125–139 tok/s |
-| Prefill, prompt 6.7K | 1.85 s (~3600 tok/s) | belum diukur dengan kernel baru | ~5240 tok/s |
-| Prefill, prompt 9K / 15.7K / 19K | 2.53 / 4.37 / 5.37 s | belum diukur | — |
-| Context | 128K, KV pool dibagi 4 slot | sama | 16K (yang diuji) |
+| Decode, 1 user, MTP draft 1 | **~235–247 tok/s** (avg 242.4) | ~200 tok/s | 125–139 tok/s |
+| Prefill, prompt 6.2K | **1.35 s (~4,590 tok/s)** | belum diukur dengan kernel baru | ~5240 tok/s |
+| Prefill, prompt 13.7K | **2.93 s (~4,693 tok/s)** | belum diukur | — |
+| Context | 128K, KV pool dibagi 4 slot (hybrid Q8_0/F16) | sama | 16K (yang diuji) |
 
 Pembanding llama.cpp memuat seluruh model di VRAM dengan context 16K. cmod menyimpan semua expert di
 VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara.
 
 ### Sudah selesai
 
+- **Prefill +24–26% (`3,644 → 4,590 tok/s` di 6.2K, `3,794 → 4,693 tok/s` di 13.7K) & Decode +14% (`212.6 → 242.4 tok/s`, puncak `247.5 tok/s`):**
+  - **NVRTC per arsitektur GPU** (`compile_ptx_for_device`, `CMOD_NVRTC_ARCH`): compile native `compute_86` (RTX 3090) dan `compute_120` (RTX 5080) dengan fallback ke `compute_80`.
+  - **Native BF16 Tensor Core MMA** (`mma.sync ... f32.bf16.bf16.f32`) untuk `mm_bf16_tc`, `mm_bf16_tc_splitk`, dan `mm_hc_up_mix_bf16` (menghapus konversi BF16→F16 dan dynamic scale `Xsc`).
+  - **Tile MMQ8 Q6_K lebih besar** (`mmq8_q6_k_128x64` dense, `mmgq8_q6_k_128x32` routed experts; `CMOD_MMQ8_BIG=0` mematikan).
+  - **Batched `embed_rows` + coalesced `dtod_f32` di `enqueue_step` & `mtp_pass`:** memangkas ~1,024 launch/copy per chunk prefill menjadi 3 launch sehingga stream pushbuffer tidak macet (`mtp_catchup_ms` saat prefill turun `2,202 → 33–44 ms`).
+  - **KV Cache Q8_0 (P2.4) + Rebalance Layer Otomatis `24/16 → 21/19` (P7.7):** mode default `CMOD_KV_Q8=auto` memakai Q8_0 (termasuk prompt attention tensor core `attn_gqa8_tc_q8_rows_partial`) di GPU <=20 GB (5080) dan F16 di 3090/MTP agar acceptance MTP tetap ~84% sementara 5080 muat 19 layer (`CMOD_KV_Q8=all` untuk 100% Q8_0 / `1,498 MB` pool, `0` untuk F16). Speed balance (`CMOD_BALANCE_SPEED=0` mematikan, `CMOD_GPU_RESERVE_MB` default `160`).
+  - **MTP draft vocab default 65,536** (`CMOD_QWEN4_MTP_VOCAB`, `0` = full vocab): memangkas baca bobot head MTP ~3.8× (`mtp_catchup_ms` decode `202 → 124 ms`) tanpa menurunkan acceptance rate.
+  - **Stabilitas serving:** perbaiki bug `run_ahead` yang tidak menghentikan prefill saat klien disconnect (`!s.tx.is_closed()`) dan perbaiki pelaporan `reusedTokens` di telemetry/TUI.
 - **Prefill Q6_K 8.41 → 2.52 s** untuk prompt 6.7K token. Prompt 12.3K: 6.41 → 4.84 s. Prompt 15.2K:
   8.03 → 6.05 s. Tiap langkah bisa dimatikan lewat env.
   - GEMM tensor-core untuk BF16 di semua jumlah baris dan untuk F16 (blok MTP).
@@ -84,6 +92,7 @@ Ini dicatat supaya tidak diulang tanpa alasan baru.
 | MTP `--draft-max 2` | 160–162 tok/s vs ~180 dengan draft 1. Verify 3 baris mahal, draft kedua hanya ~58% diterima. |
 | `--draft-max 3` | 5080 kekurangan 5 slot expert, sehingga routing di GPU hilang. |
 | Rows-per-warp 2–4 untuk kernel expert dd/gu dan `matvec_q6_k_b2` | Di microbench 5080 tampak cepat karena bobot muat di L2 64 MB. Di produksi lebih lambat di kedua GPU. |
+| Whole-stage CUDA Graph (`CMOD_STAGE_GRAPH=1`, 2 graph/step vs 40 per-layer) | `enqueue_ms` tetap ~215 ms karena `cuGraphExecUpdate_v2` tetap O(jumlah kernel ~800), dan justru sedikit memperlambat `wait_ms` karena GPU 1 menunggu capture 21 layer selesai sebelum mulai. Disimpan di balik flag `CMOD_STAGE_GRAPH=1` (default off). |
 | Matikan micro-batch pipeline saja (`CMOD_QWEN4_NO_PIPELINE=1`) | Prefill 3351 vs 3285 ms, tidak ada untung. Run-ahead (di atas) yang menggabungkan keduanya. |
 
 ## Status tipe GGUF

@@ -167,7 +167,8 @@ fn force_generic(t: GgmlType) -> Option<&'static GenQuant> {
 const MMA_KERNELS: &[&str] = &["mm_q6_k_tc", "mmg_q6_k_tc", "moe_group_pairs", "mm_bf16_tc", "mm_hc_up_mix_bf16",
     "mm_f16_tc", "mm_hc_up_mix_f16",
     "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "mmq8_q6_k", "mmgq8_q6_k",
-    "attn_gqa8_tc_rows_partial"];
+    "mmq8_q6_k_128x64", "mmgq8_q6_k_128x32",
+    "attn_gqa8_tc_rows_partial", "attn_gqa8_tc_q8_rows_partial"];
 /// BF16 matrices with fewer rows (e.g. the MoE router) keep the exact f32 matvec.
 /// (Prefill batches only, >= MMA_MIN_TOK tokens.) `CMOD_MMA_MIN_BF16_ROWS` overrides it; the
 /// Qwen4 router is F32 and stays exact anyway. Default 1: the small BF16 matrices (hc_*_down /
@@ -215,6 +216,63 @@ pub(crate) fn load_ptx(ctx: &Arc<CudaContext>, ptx: cudarc::nvrtc::Ptx, what: &s
         Err(e) => bail!("gagal memuat modul {what} CUDA: {e:?}"),
     }
 }
+/// Larger-tile int8 MMQ for Q6_K (`128x64` dense, `128x32` grouped; `CMOD_MMQ8_BIG=0`: `64x32`).
+fn mmq8_big_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMOD_MMQ8_BIG").map_or(true, |v| v != "0"))
+}
+
+/// Compiles NVRTC PTX for `ctx`'s compute capability (e.g. `compute_86` on RTX 3090, `compute_120`
+/// on RTX 5080), falling back down the arch ladder if NVRTC is older. `CMOD_NVRTC_ARCH` overrides
+/// (`default` keeps NVRTC's built-in default; `compute_80` matches the legacy target).
+pub(crate) fn compile_ptx_for_device(
+    ctx: &Arc<CudaContext>,
+    src: &str,
+    min_sm: Option<i32>,
+) -> Result<(cudarc::nvrtc::Ptx, &'static str)> {
+    use cudarc::driver::sys::CUdevice_attribute as A;
+    if let Ok(ov) = std::env::var("CMOD_NVRTC_ARCH") {
+        let ov = ov.trim();
+        if ov.eq_ignore_ascii_case("default") && min_sm.is_none() {
+            let ptx = compile_ptx(src).map_err(|e| anyhow!("{e}"))?;
+            return Ok((ptx, "default"));
+        }
+        if !ov.is_empty() {
+            let arch_static: &'static str = Box::leak(ov.to_string().into_boxed_str());
+            let opts = cudarc::nvrtc::CompileOptions { arch: Some(arch_static), ..Default::default() };
+            let ptx = cudarc::nvrtc::compile_ptx_with_opts(src, opts).map_err(|e| anyhow!("{e}"))?;
+            return Ok((ptx, arch_static));
+        }
+    }
+    let maj = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).unwrap_or(8);
+    let min = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR).unwrap_or(0);
+    let sm = maj * 10 + min;
+    const LADDER: &[(i32, &str)] = &[
+        (120, "compute_120"),
+        (90, "compute_90"),
+        (89, "compute_89"),
+        (86, "compute_86"),
+        (80, "compute_80"),
+    ];
+    let floor = min_sm.unwrap_or(0);
+    let mut last_err = None;
+    for &(cap, arch) in LADDER {
+        if cap > sm || cap < floor {
+            continue;
+        }
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some(arch), ..Default::default() };
+        match cudarc::nvrtc::compile_ptx_with_opts(src, opts) {
+            Ok(ptx) => return Ok((ptx, arch)),
+            Err(e) => last_err = Some(anyhow!("{e}")),
+        }
+    }
+    if min_sm.is_none() {
+        let ptx = compile_ptx(src).map_err(|e| anyhow!("{e}"))?;
+        return Ok((ptx, "default"));
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("GPU sm_{sm} tidak memenuhi minimum sm_{floor}")))
+}
+
 /// Prompt GDN recurrence with several state rows per thread (`CMOD_GDN_ROWS=0`: one warp per
 /// row, bit-identical to the per-token step).
 fn gdn_rows_on() -> bool {
@@ -543,6 +601,8 @@ const KERNELS: &[&str] = &[
     // engine kernels
     "embed_q8_0",
     "embed_q6_k",
+    "embed_q8_0_rows",
+    "embed_q6_k_rows",
     "hc_init_repeat",
     "rmsnorm_grouped",
     "silu_scale_inplace",
@@ -559,6 +619,8 @@ const KERNELS: &[&str] = &[
     "qsa_split_q_gate_norm_rope_rows",
     "kv_store_f16",
     "kv_store_f16_rows",
+    "kv_store_q8",
+    "kv_store_q8_rows",
     "idx_score_rows",
     "idx_score_rows_t",
     "gdn_prep_conv_l2_rows",
@@ -567,12 +629,15 @@ const KERNELS: &[&str] = &[
     "idx_pool_rows",
     "idx_ring_rows",
     "attn_gqa8_rows_partial",
+    "attn_gqa8_q8_rows_partial",
     "attn_split_combine_rows",
     "idx_push",
     "idx_score",
     "idx_topk",
     "attn_split_partial",
+    "attn_split_q8_partial",
     "attn_gqa8_partial",
+    "attn_gqa8_q8_partial",
     "gdn_recurrent_multi4",
     "gdn_recurrent_keep4",
     "gdn_recurrent_keep8",
@@ -788,6 +853,14 @@ impl<T> PinnedBuf<T> {
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
+    /// Writes `src` into `[off..off+src.len()]`; caller must ensure that region has no pending copy.
+    pub unsafe fn write_region(&self, off: usize, src: &[T])
+    where
+        T: Copy,
+    {
+        debug_assert!(off + src.len() <= self.len);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(off), src.len());
+    }
 }
 
 impl<T> Drop for PinnedBuf<T> {
@@ -875,7 +948,8 @@ impl CudaMoeDevice {
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(|e| anyhow!("gagal membuat CUDA stream: {e:?}"))?;
 
-        let ptx = compile_ptx(CUDA_SOURCE).map_err(|e| anyhow!("NVRTC gagal compile kernel: {e}"))?;
+        let (ptx, k_arch) = compile_ptx_for_device(&ctx, CUDA_SOURCE, None)
+            .map_err(|e| anyhow!("NVRTC gagal compile kernel: {e}"))?;
         let module = load_ptx(&ctx, ptx, "kernel")?;
         let mut funcs = HashMap::new();
         for &k in KERNELS.iter().chain(BATCH_KERNELS) {
@@ -884,7 +958,8 @@ impl CudaMoeDevice {
                 .map_err(|e| anyhow!("kernel '{k}' tidak ditemukan: {e:?}"))?;
             funcs.insert(k, f);
         }
-        let qptx = compile_ptx(CUDA_QUANT_SOURCE).map_err(|e| anyhow!("NVRTC gagal compile kernel kuantisasi: {e}"))?;
+        let (qptx, _q_arch) = compile_ptx_for_device(&ctx, CUDA_QUANT_SOURCE, None)
+            .map_err(|e| anyhow!("NVRTC gagal compile kernel kuantisasi: {e}"))?;
         let qmodule = load_ptx(&ctx, qptx, "kuantisasi")?;
         for g in GEN_QUANT {
             for k in [g.mv, g.multi, g.embed, g.deq] {
@@ -896,12 +971,13 @@ impl CudaMoeDevice {
         }
         let mma_off = std::env::var("CMOD_MMA").is_ok_and(|v| v == "0");
         let has_mma = !mma_off && {
-            let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
             // a GPU without tensor cores fails to compile / load: run without them; a corrupted
             // JIT cache entry must not (load_ptx re-runs the server or fails)
-            match cudarc::nvrtc::compile_ptx_with_opts(CUDA_MMA_SOURCE, opts)
-                .map_err(|e| anyhow!("{e}"))
-                .and_then(|ptx| load_ptx(&ctx, ptx, "tensor-core"))
+            match compile_ptx_for_device(&ctx, CUDA_MMA_SOURCE, Some(80))
+                .and_then(|(ptx, m_arch)| {
+                    tracing::info!(gpu = ordinal, name = %name, arch = k_arch, mma_arch = m_arch, "NVRTC modul CUDA dimuat");
+                    load_ptx(&ctx, ptx, "tensor-core")
+                })
             {
                 Ok(m) => {
                     let mut ok = true;
@@ -1223,13 +1299,16 @@ impl CudaMoeDevice {
             // one x row per x_group pairs
             let nx = (n_rows * r.k).div_ceil(x_group);
             let (qa, da) = self.quant_q8_rows(x.addr(), x_stride, nx, cols)?;
+            let big = mmq8_big_on() && rows >= 128;
+            let bm = if big { 128 } else { 64 };
+            let kname = if big { "mmgq8_q6_k_128x32" } else { "mmgq8_q6_k" };
             let cfg = LaunchConfig {
-                grid_dim: (rows.div_ceil(64), r.max_tiles, 1),
+                grid_dim: (rows.div_ceil(bm), r.max_tiles, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
             let (offu, ya) = (off as u64, y.addr());
-            launch_k!(self, "mmgq8_q6_k", cfg, |b| {
+            launch_k!(self, kname, cfg, |b| {
                 b.arg(&r.table).arg(&table_base).arg(&r.tiles).arg(&r.perm).arg(&qa).arg(&da).arg(&x_group)
                     .arg(&ya).arg(&y_stride).arg(&rows).arg(&cols).arg(&offu);
             });
@@ -1828,12 +1907,18 @@ impl CudaMoeDevice {
             let nt = n as u32;
             let (qa, da) = self.quant_q8_rows(xa, x_stride as u64, nt, cols)?;
             let (ys, offu) = (y_stride as u64, off as u64);
+            let big = mmq8_big_on() && rows >= 128 && nt >= 48;
+            let (kname, bm, bn) = if big {
+                ("mmq8_q6_k_128x64", 128u32, 64u32)
+            } else {
+                ("mmq8_q6_k", 64u32, MMA_TILE_TOK as u32)
+            };
             let cfg = LaunchConfig {
-                grid_dim: (rows.div_ceil(64), nt.div_ceil(MMA_TILE_TOK as u32), 1),
+                grid_dim: (rows.div_ceil(bm), nt.div_ceil(bn), 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            launch_k!(self, "mmq8_q6_k", cfg, |b| {
+            launch_k!(self, kname, cfg, |b| {
                 b.arg(w).arg(&qa).arg(&da).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
             });
             return Ok(());
@@ -2172,6 +2257,9 @@ impl CudaMoeDevice {
     pub fn alloc_f32(&self, n: usize) -> Result<CudaSlice<f32>> {
         self.stream.alloc_zeros::<f32>(n.max(1)).map_err(|e| anyhow!("alokasi f32[{n}] gagal: {e:?}"))
     }
+    pub fn alloc_u8(&self, n: usize) -> Result<CudaSlice<u8>> {
+        self.stream.alloc_zeros::<u8>(n.max(1)).map_err(|e| anyhow!("alokasi u8[{n}] gagal: {e:?}"))
+    }
     pub fn alloc_u16(&self, n: usize) -> Result<CudaSlice<u16>> {
         self.stream.alloc_zeros::<u16>(n.max(1)).map_err(|e| anyhow!("alokasi u16[{n}] gagal: {e:?}"))
     }
@@ -2320,6 +2408,30 @@ impl CudaMoeDevice {
                 Ok(())
             }
         }
+    }
+
+    /// Batched `embed_row` for `rows` tokens whose ids live in `tok_ids`: 1 launch instead of `rows`.
+    /// Returns `false` if `ty` has no batched kernel (caller falls back to per-row `embed_row`).
+    pub fn embed_rows(
+        &self,
+        ty: GgmlType,
+        embd: &CudaSlice<u8>,
+        out: &impl DevAddr,
+        tok_ids: &impl DevAddr,
+        cols: u32,
+        scale: f32,
+        rows: u32,
+    ) -> Result<bool> {
+        let kname = match ty {
+            GgmlType::Q8_0 => "embed_q8_0_rows",
+            GgmlType::Q6K => "embed_q6_k_rows",
+            _ => return Ok(false),
+        };
+        let (oa, ta) = (out.addr(), tok_ids.addr());
+        launch_k!(self, kname, cfg2(cols.div_ceil(ELEM_BLOCK), rows, ELEM_BLOCK), |b| {
+            b.arg(embd).arg(&oa).arg(&ta).arg(&cols).arg(&scale);
+        });
+        Ok(true)
     }
 
     /// True if `embed_row` handles this type for rows of `cols` values.
@@ -2763,6 +2875,92 @@ impl CudaMoeDevice {
         }
         Ok(true)
     }
+    /// Q8_0 KV cache store of `rows` rows (k/v stride `ks` floats) into cells `pos0..`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_q8_rows(
+        &self,
+        k_src: &impl DevAddr,
+        v_src: &impl DevAddr,
+        ks: u64,
+        k_cache: &CudaSlice<u8>,
+        k_scale: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u8>,
+        v_scale: &CudaSlice<u16>,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        pos0: u32,
+        pages: Option<KvPages>,
+        rows: u32,
+    ) -> Result<()> {
+        let (ka, va) = (k_src.addr(), v_src.addr());
+        let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
+        let blocks = n_head_kv * (head_dim / 32);
+        launch_k!(self, "kv_store_q8_rows", cfg2(blocks, rows, 32), |b| {
+            b.arg(&ka).arg(&va).arg(&ks).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale)
+                .arg(&n_head_kv).arg(&head_dim).arg(&max_seq).arg(&pos0).arg(&pt).arg(&sh);
+        });
+        Ok(())
+    }
+    /// Prompt attention over a Q8_0 KV cache (GQA-8, head_dim 256).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attention_q8_rows(
+        &self,
+        q: &impl DevAddr,
+        qs: u64,
+        k_cache: &CudaSlice<u8>,
+        k_scale: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u8>,
+        v_scale: &CudaSlice<u16>,
+        out: &impl DevAddr,
+        os: u64,
+        n_heads: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        sel: Option<(u64, u64, u32, u32)>,
+        pos0: u32,
+        rows: u32,
+        scale: f32,
+        pages: Option<KvPages>,
+    ) -> Result<bool> {
+        if self.attn_per_head || head_dim != 256 || n_head_kv == 0 || n_heads != 8 * n_head_kv || q.addr() % 16 != 0 || qs % 4 != 0 {
+            return Ok(false);
+        }
+        let per_row = (n_heads * (head_dim + 2)) as usize;
+        let mut guard = self.attn_partial.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|b| b.len() < per_row * ATTN_PARTIAL_SPLITS as usize) {
+            *guard = Some(self.alloc_f32(per_row * ATTN_PARTIAL_SPLITS as usize)?);
+        }
+        let partial = guard.as_ref().expect("allocated above");
+        let budget = (partial.len() / per_row) as u32;
+        let (sel_a, sel_s, kp, n_top) = sel.unwrap_or((self.iq3s_grid.addr(), 0, 0, 0));
+        let sel_on = u32::from(sel.is_some());
+        let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
+        let mut r0 = 0u32;
+        while r0 < rows {
+            let last = pos0 + rows - 1;
+            let longest = if sel_on == 1 && kp > 0 && (last + 1) / kp > n_top { (n_top * kp + kp).max(1) } else { last + 1 };
+            let n_split = longest.div_ceil(512).clamp(1, 8).min(budget.max(1));
+            let rc = (budget / n_split).max(1).min(rows - r0);
+            let (qa, oa) = (q.addr() + r0 as u64 * qs * 4, out.addr() + r0 as u64 * os * 4);
+            let sa = if sel_on == 1 { sel_a + r0 as u64 * sel_s * 4 } else { sel_a };
+            let p0 = pos0 + r0;
+            let (kname, threads) =
+                if self.has_mma && attn_tc_on() { ("attn_gqa8_tc_q8_rows_partial", 128) } else { ("attn_gqa8_q8_rows_partial", 256) };
+            let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+            launch_k!(self, kname, cfg, |b| {
+                b.arg(&qa).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(partial)
+                    .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
+                    .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+            });
+            launch_k!(self, "attn_split_combine_rows", cfg2(n_heads, rc, 256), |b| {
+                b.arg(partial).arg(&oa).arg(&os).arg(&head_dim).arg(&n_split);
+            });
+            r0 += rc;
+        }
+        Ok(true)
+    }
     /// `idx_push` of `rows` prompt rows of one text sequence at positions `pos0..` (raw keys row
     /// stride `ks` floats): pools every block they complete, then leaves the last raw keys in the
     /// ring. Same values as one `idx_push` per row.
@@ -2926,6 +3124,127 @@ impl CudaMoeDevice {
         };
         launch_k!(self, kname, cfg, |b| {
             b.arg(&qa).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&head_dim)
+                .arg(&max_seq).arg(&sel_a).arg(&use_sel).arg(&start_pos).arg(&n_pos).arg(&per_split).arg(&scale)
+                .arg(&pt).arg(&sh);
+        });
+        launch_k!(self, "attn_split_combine", cfg1(n_heads, 256), |b| {
+            b.arg(partial).arg(&oa).arg(&head_dim).arg(&n_split);
+        });
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_q8(
+        &self,
+        k_src: &impl DevAddr,
+        v_src: &impl DevAddr,
+        k_cache: &CudaSlice<u8>,
+        k_scale: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u8>,
+        v_scale: &CudaSlice<u16>,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        slot_pos: u32,
+        pages: Option<KvPages>,
+    ) -> Result<()> {
+        let (ka, va) = (k_src.addr(), v_src.addr());
+        let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
+        let blocks = n_head_kv * (head_dim / 32);
+        launch_k!(self, "kv_store_q8", cfg1(blocks, 32), |b| {
+            b.arg(&ka).arg(&va).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale)
+                .arg(&n_head_kv).arg(&head_dim).arg(&max_seq).arg(&slot_pos).arg(&pt).arg(&sh);
+        });
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attention_q8(
+        &self,
+        q: &impl DevAddr,
+        k_cache: &CudaSlice<u8>,
+        k_scale: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u8>,
+        v_scale: &CudaSlice<u16>,
+        out: &impl DevAddr,
+        n_heads: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        start_pos: u32,
+        seq_len: u32,
+        scale: f32,
+        pages: Option<KvPages>,
+    ) -> Result<()> {
+        let n_pos = seq_len.saturating_sub(start_pos);
+        self.attn_split_q8(q, k_cache, k_scale, v_cache, v_scale, out, n_heads, n_head_kv, head_dim, max_seq, None, start_pos, n_pos, scale, pages)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attention_q8_sel(
+        &self,
+        q: &impl DevAddr,
+        k_cache: &CudaSlice<u8>,
+        k_scale: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u8>,
+        v_scale: &CudaSlice<u16>,
+        out: &impl DevAddr,
+        n_heads: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        sel: &impl DevAddr,
+        n_sel: u32,
+        scale: f32,
+        pages: Option<KvPages>,
+    ) -> Result<()> {
+        self.attn_split_q8(q, k_cache, k_scale, v_cache, v_scale, out, n_heads, n_head_kv, head_dim, max_seq, Some(sel.addr()), 0, n_sel, scale, pages)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attn_split_q8(
+        &self,
+        q: &impl DevAddr,
+        k_cache: &CudaSlice<u8>,
+        k_scale: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u8>,
+        v_scale: &CudaSlice<u16>,
+        out: &impl DevAddr,
+        n_heads: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        sel: Option<u64>,
+        start_pos: u32,
+        n_pos: u32,
+        scale: f32,
+        pages: Option<KvPages>,
+    ) -> Result<()> {
+        if head_dim > 512 || head_dim % 32 != 0 {
+            bail!("gqa attention q8 butuh head_dim <= 512 kelipatan 32 (dapat {head_dim})");
+        }
+        if n_head_kv == 0 || n_heads % n_head_kv != 0 {
+            bail!("gqa attention: n_heads {n_heads} bukan kelipatan n_head_kv {n_head_kv}");
+        }
+        const MIN_PER_SPLIT: u32 = 64;
+        const MAX_SPLIT: u32 = 64;
+        let n_split = n_pos.div_ceil(MIN_PER_SPLIT).clamp(1, MAX_SPLIT);
+        let per_split = n_pos.div_ceil(n_split).max(1);
+        let need = (n_heads * n_split * (head_dim + 2)) as usize;
+        let mut guard = self.attn_partial.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|b| b.len() < need) {
+            *guard = Some(self.alloc_f32((n_heads * ATTN_PARTIAL_SPLITS.max(MAX_SPLIT) * (head_dim + 2)) as usize)?);
+        }
+        let partial = guard.as_ref().expect("allocated above");
+        let use_sel: u32 = sel.is_some() as u32;
+        let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
+        let sel_a = sel.unwrap_or_else(|| self.iq3s_grid.addr());
+        let (qa, oa) = (q.addr(), out.addr());
+        let grouped = !self.attn_per_head && head_dim == 256 && n_heads == 8 * n_head_kv && qa % 16 == 0;
+        let (kname, cfg) = if grouped {
+            ("attn_gqa8_q8_partial", LaunchConfig { grid_dim: (n_head_kv, n_split, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        } else {
+            ("attn_split_q8_partial", LaunchConfig { grid_dim: (n_heads.max(1), n_split, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        };
+        launch_k!(self, kname, cfg, |b| {
+            b.arg(&qa).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(partial)
+                .arg(&n_heads).arg(&n_head_kv).arg(&head_dim)
                 .arg(&max_seq).arg(&sel_a).arg(&use_sel).arg(&start_pos).arg(&n_pos).arg(&per_split).arg(&scale)
                 .arg(&pt).arg(&sh);
         });
