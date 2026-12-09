@@ -1637,7 +1637,7 @@ Cara mengganti kata sandi akun saya</textarea>
     <!-- ───── SETTINGS ───── -->
     <section id="tab-settings" class="view">
       <div class="scroll-view">
-        <div class="container" style="max-width:820px">
+        <div class="container" style="max-width:1040px">
           <div class="page-head">
             <div>
               <h2>Settings</h2>
@@ -1698,11 +1698,40 @@ Cara mengganti kata sandi akun saya</textarea>
           </div>
 
           <div class="card" id="users-card" hidden>
-            <div class="card-h" style="display:flex;align-items:center;gap:8px">Users<span class="muted" style="font-weight:400;font-size:12px">people who have signed in · admins can open Monitor and Models</span>
-              <span style="flex:1"></span><button id="users-refresh" class="btn sm">Refresh</button></div>
+            <div class="card-h" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              Users<span class="muted" style="font-weight:400;font-size:12px">AD/LDAP &amp; local accounts · admins can open Monitor and Models</span>
+              <span style="flex:1"></span>
+              <span id="users-usage-summary" class="mono muted" style="font-weight:400;font-size:11.5px"></span>
+              <div class="seg" id="users-range">
+                <button data-r="24h">24h</button>
+                <button data-r="7d">7d</button>
+                <button data-r="30d">30d</button>
+                <button data-r="all" class="active">All</button>
+              </div>
+              <button id="users-add-toggle" class="btn sm primary"><svg class="i sm"><use href="#i-plus"/></svg>Add local user</button>
+              <button id="users-refresh" class="btn sm">Refresh</button>
+            </div>
+            <form id="user-new-form" class="key-new" hidden style="padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border)">
+              <input id="user-new-name" type="text" maxlength="64" placeholder="Username (e.g. guest.dev)" autocomplete="off" required style="min-width:140px">
+              <input id="user-new-display" type="text" maxlength="80" placeholder="Display name (optional)" autocomplete="off" style="min-width:160px">
+              <input id="user-new-pass" type="text" minlength="6" maxlength="128" placeholder="Password (min 6 chars)" autocomplete="new-password" required style="min-width:160px">
+              <select id="user-new-role" style="height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
+                <option value="user">user</option>
+                <option value="admin">admin</option>
+              </select>
+              <button id="user-gen-pass" type="button" class="btn sm" title="Generate random password">Random</button>
+              <button type="submit" class="btn primary sm">Create</button>
+              <button id="user-new-cancel" type="button" class="btn sm">Cancel</button>
+            </form>
             <div style="overflow-x:auto">
               <table class="data" id="users-table">
-                <thead><tr><th>User</th><th>Name</th><th>Role</th><th>Blocked</th><th>Last sign-in</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>User</th><th>Name</th><th>Type</th><th>Role</th><th>Blocked</th>
+                    <th class="num">Reqs</th><th class="num">Input</th><th class="num">Cache</th>
+                    <th class="num">Output</th><th class="num">Total</th><th>Last sign-in</th><th></th>
+                  </tr>
+                </thead>
                 <tbody></tbody>
               </table>
             </div>
@@ -2615,14 +2644,27 @@ function applyRole() {
   $('users-card').hidden = !(auth.login && auth.user && auth.user.role === 'admin');
   if (!admin && ADMIN_TABS.some((t) => $('tab-' + t).classList.contains('active'))) switchTab('chat');
 }
+let usersRange = 'all';
 async function loadUsers() {
   const tb = $('users-table').querySelector('tbody');
   let data;
-  try { data = await studioFetch('GET', '/studio/v1/users'); } catch (e) { tb.replaceChildren(); toast('Users: ' + e.message, 'error'); return; }
+  try { data = await studioFetch('GET', '/studio/v1/users?range=' + encodeURIComponent(usersRange)); } catch (e) { tb.replaceChildren(); toast('Users: ' + e.message, 'error'); return; }
   const fixed = new Set(data.configured_admins || []);
+  const tot = data.totals || {};
+  $('users-usage-summary').textContent = tot.total_tokens > 0
+    ? `total ${fmtTok(tot.total_tokens)} tok · ${fmtInt(tot.requests)} reqs`
+    : '0 tok recorded';
   tb.replaceChildren(...(data.users || []).map((u) => {
     const tr = document.createElement('tr');
-    const td = (x) => { const c = document.createElement('td'); if (typeof x === 'string') c.textContent = x; else c.append(x); return c; };
+    const td = (x, cls = '', tip = '', col = '') => {
+      const c = document.createElement('td');
+      if (cls) c.className = cls;
+      if (tip) c.title = tip;
+      if (col) c.style.color = col;
+      if (typeof x === 'string') c.textContent = x;
+      else c.append(x);
+      return c;
+    };
     const self = auth.user && u.username === auth.user.user;
     const role = document.createElement('select');
     for (const r of ['user', 'admin']) { const o = document.createElement('option'); o.value = r; o.textContent = r; role.append(o); }
@@ -2635,7 +2677,56 @@ async function loadUsers() {
     blocked.checked = !!u.blocked;
     blocked.disabled = self || fixed.has(u.username);
     blocked.addEventListener('change', () => patchUser(u.username, { blocked: blocked.checked }));
-    tr.append(td(u.username), td(u.display), td(role), td(blocked), td(u.last_login ? new Date(u.last_login * 1000).toLocaleString() : '—'));
+    const isFixed = fixed.has(u.username);
+    const isLocal = u.auth_source === 'local' && !isFixed;
+    const typePill = el('span', 'u-pill ' + (isFixed ? 'brand' : isLocal ? 'ok' : 'muted'), isFixed ? 'Server' : isLocal ? 'Local' : 'LDAP');
+    const reqs = u.requests || 0;
+    const inp = u.input_tokens || 0;
+    const cac = u.cached_tokens || 0;
+    const outp = u.output_tokens || 0;
+    const totTok = u.total_tokens || (inp + outp);
+    const hitPct = inp > 0 ? Math.round((cac / inp) * 100) : 0;
+    const totEl = el('strong', null, totTok > 0 ? fmtTok(totTok) : '—');
+    const actions = el('span');
+    actions.style.cssText = 'display:inline-flex;gap:4px;white-space:nowrap';
+    if (isLocal) {
+      const pwBtn = el('button', 'btn sm');
+      pwBtn.title = 'Reset password';
+      pwBtn.append(icon('key', 'i sm'));
+      pwBtn.addEventListener('click', async () => {
+        const pw = prompt('New password for "' + u.username + '" (min 6 characters):');
+        if (pw == null) return;
+        if (pw.length < 6) { toast('Password must be at least 6 characters', 'error'); return; }
+        await patchUser(u.username, { password: pw });
+      });
+      actions.append(pwBtn);
+      if (!self) {
+        const delBtn = el('button', 'btn sm danger');
+        delBtn.title = 'Delete local user';
+        delBtn.append(icon('trash', 'i sm'));
+        delBtn.addEventListener('click', async () => {
+          if (!confirm('Delete local user "' + u.username + '"? Their sessions and API keys will be revoked.')) return;
+          try { await studioFetch('DELETE', '/studio/v1/users/' + encodeURIComponent(u.username)); toast('Deleted ' + u.username); }
+          catch (e) { toast(e.message, 'error'); }
+          loadUsers();
+        });
+        actions.append(delBtn);
+      }
+    }
+    tr.append(
+      td(u.username, 'mono'),
+      td(u.display),
+      td(typePill),
+      td(role),
+      td(blocked),
+      td(reqs > 0 ? fmtInt(reqs) : '—', 'num', reqs > 0 ? `${fmtInt(reqs)} requests` : ''),
+      td(inp > 0 ? fmtTok(inp) : '—', 'num', inp > 0 ? `${fmtInt(inp)} input tokens (${fmtInt(Math.max(0, inp - cac))} uncached)` : ''),
+      td(cac > 0 ? fmtTok(cac) : '—', 'num', cac > 0 ? `${fmtInt(cac)} cached tokens (${hitPct}% cache hit)` : '', cac > 0 ? 'var(--ok)' : 'var(--muted)'),
+      td(outp > 0 ? fmtTok(outp) : '—', 'num', outp > 0 ? `${fmtInt(outp)} output tokens` : ''),
+      td(totEl, 'num', totTok > 0 ? `${fmtInt(totTok)} total tokens` : ''),
+      td(u.last_login ? new Date(u.last_login * 1000).toLocaleString() : 'never', 'muted'),
+      td(actions),
+    );
     return tr;
   }));
 }
@@ -2645,6 +2736,45 @@ async function patchUser(name, change) {
   loadUsers();
 }
 $('users-refresh').addEventListener('click', loadUsers);
+segBind('users-range', 'r', (r) => {
+  usersRange = r;
+  segSet('users-range', r, 'r');
+  loadUsers();
+});
+$('users-add-toggle').addEventListener('click', () => {
+  const f = $('user-new-form');
+  f.hidden = !f.hidden;
+  if (!f.hidden) $('user-new-name').focus();
+});
+$('user-new-cancel').addEventListener('click', () => {
+  $('user-new-form').hidden = true;
+  $('user-new-form').reset();
+});
+$('user-gen-pass').addEventListener('click', () => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%';
+  const arr = new Uint8Array(14);
+  crypto.getRandomValues(arr);
+  $('user-new-pass').value = [...arr].map((b) => chars[b % chars.length]).join('');
+  $('user-new-pass').select();
+});
+$('user-new-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = $('user-new-name').value.trim();
+  const display = $('user-new-display').value.trim();
+  const password = $('user-new-pass').value;
+  const role = $('user-new-role').value;
+  if (!username) { toast('Username is required', 'error'); return; }
+  if (password.length < 6) { toast('Password must be at least 6 characters', 'error'); return; }
+  try {
+    await studioFetch('POST', '/studio/v1/users', { username, display, password, role });
+    toast('Created local user ' + username);
+    $('user-new-form').reset();
+    $('user-new-form').hidden = true;
+    loadUsers();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
 async function loadKeys() {
   $('keys-card').hidden = false;
   let data;

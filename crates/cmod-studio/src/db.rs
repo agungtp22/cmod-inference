@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 /// Upper bound on the text indexed per thread, so one huge paste can't bloat the FTS index.
 const MAX_INDEXED_CHARS: usize = 200_000;
 /// Markers around matched terms in search snippets; the UI turns them into <mark>.
@@ -34,8 +34,14 @@ pub struct UserRow {
     pub display: String,
     pub role: String,
     pub blocked: bool,
+    pub auth_source: String,
     pub created: i64,
     pub last_login: i64,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -270,6 +276,16 @@ impl Db {
                  COMMIT;",
             )?;
         }
+        if version < 6 {
+            // Local (non-LDAP) accounts managed by Studio admins.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'ldap';
+                 ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';
+                 PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -295,22 +311,115 @@ impl Db {
         })?)
     }
 
-    pub fn users(&self) -> Result<Vec<UserRow>> {
+    pub fn users(&self, since_ts: i64) -> Result<Vec<UserRow>> {
         let conn = self.conn();
         let mut st = conn.prepare_cached(
-            "SELECT username, display, role, blocked, created, last_login FROM users ORDER BY last_login DESC",
+            "SELECT
+                u.username, u.display, u.role, u.blocked, u.auth_source, u.created, u.last_login,
+                COALESCE(e.reqs, 0), COALESCE(e.inp, 0), COALESCE(e.cac, 0), COALESCE(e.outp, 0)
+             FROM users u
+             LEFT JOIN (
+                SELECT username,
+                       COUNT(*) AS reqs,
+                       COALESCE(SUM(input_tokens), 0) AS inp,
+                       COALESCE(SUM(cached_tokens), 0) AS cac,
+                       COALESCE(SUM(output_tokens), 0) AS outp
+                FROM usage_events
+                WHERE username != '' AND ts >= ?1
+                GROUP BY username
+             ) e ON e.username = u.username
+             ORDER BY u.last_login DESC, u.created DESC",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([since_ts], |r| {
+            let inp: i64 = r.get(8)?;
+            let outp: i64 = r.get(10)?;
             Ok(UserRow {
                 username: r.get(0)?,
                 display: r.get(1)?,
                 role: r.get(2)?,
                 blocked: r.get::<_, i64>(3)? != 0,
-                created: r.get(4)?,
-                last_login: r.get(5)?,
+                auth_source: r.get(4)?,
+                created: r.get(5)?,
+                last_login: r.get(6)?,
+                requests: r.get(7)?,
+                input_tokens: inp,
+                cached_tokens: r.get(9)?,
+                output_tokens: outp,
+                total_tokens: inp + outp,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Create a local (non-LDAP) account with a PBKDF2 password hash.
+    /// Returns Ok(false) if `username` already exists.
+    pub fn user_create_local(
+        &self,
+        username: &str,
+        display: &str,
+        role: &str,
+        password_hash: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let conn = self.conn();
+        let exists: Option<i64> = conn
+            .query_row("SELECT 1 FROM users WHERE username = ?1", [username], |r| r.get(0))
+            .optional()?;
+        if exists.is_some() {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO users(username, display, role, blocked, auth_source, password_hash, created, last_login)
+             VALUES (?1, ?2, ?3, 0, 'local', ?4, ?5, 0)",
+            params![username, display, role, password_hash, now],
+        )?;
+        Ok(true)
+    }
+
+    /// Look up a local (non-LDAP) account's credentials: `(display, role, password_hash, blocked)`.
+    pub fn user_local_auth(&self, username: &str) -> Result<Option<(String, String, String, bool)>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT display, role, password_hash, blocked FROM users
+                 WHERE username = ?1 AND auth_source = 'local' AND password_hash != ''",
+                [username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+            )
+            .optional()?)
+    }
+
+    /// Reset password for a local (non-LDAP) user and revoke existing sessions.
+    /// Returns Ok(false) if user does not exist or is not a local user.
+    pub fn user_set_password(&self, username: &str, password_hash: &str) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE users SET password_hash = ?2 WHERE username = ?1 AND auth_source = 'local'",
+            params![username, password_hash],
+        )?;
+        if n > 0 {
+            tx.execute("DELETE FROM sessions WHERE username = ?1", [username])?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Delete a local (non-LDAP) user along with their sessions and personal API keys.
+    /// Returns Ok(false) if user does not exist or is not a local user.
+    pub fn user_delete_local(&self, username: &str) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM users WHERE username = ?1 AND auth_source = 'local'",
+            [username],
+        )?;
+        if n > 0 {
+            tx.execute("DELETE FROM sessions WHERE username = ?1", [username])?;
+            tx.execute("DELETE FROM api_keys WHERE username = ?1", [username])?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     /// Change role and/or blocked; blocking also ends the user's sessions. False if no such user.

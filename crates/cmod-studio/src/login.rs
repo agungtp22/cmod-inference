@@ -112,6 +112,99 @@ fn hash_token(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let d = Sha256::digest(key);
+        k[..32].copy_from_slice(&d);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(salt.len() + 4);
+    msg.extend_from_slice(salt);
+    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &msg);
+    let mut dk = u;
+    for _ in 1..iters {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            dk[i] ^= u[i];
+        }
+    }
+    dk
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        out.push(u8::from_str_radix(&s[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+const PBKDF2_ITERS: u32 = 100_000;
+
+/// Hash a local user password with PBKDF2-HMAC-SHA256 and a random 16-byte salt.
+pub(crate) fn hash_password(password: &str) -> String {
+    let mut salt = [0u8; 16];
+    getrandom::getrandom(&mut salt).expect("OS random number generator");
+    let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ITERS);
+    format!("pbkdf2${PBKDF2_ITERS}${}${}", hex_encode(&salt), hex_encode(&dk))
+}
+
+/// Constant-time verification of a local user password against its stored PBKDF2 hash.
+pub(crate) fn verify_password(password: &str, stored: &str) -> bool {
+    let mut parts = stored.split('$');
+    let (Some("pbkdf2"), Some(it_s), Some(salt_hex), Some(dk_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(iters) = it_s.parse::<u32>() else { return false };
+    if !(1_000..=1_000_000).contains(&iters) {
+        return false;
+    }
+    let (Some(salt), Some(expected)) = (hex_decode(salt_hex), hex_decode(dk_hex)) else {
+        return false;
+    };
+    if expected.len() != 32 {
+        return false;
+    }
+    let got = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= got[i] ^ expected[i];
+    }
+    diff == 0
+}
+
 fn new_token() -> String {
     let mut b = [0u8; 32];
     getrandom::getrandom(&mut b).expect("OS random number generator");
@@ -498,7 +591,34 @@ pub async fn login(State(s): State<Arc<Studio>>, headers: HeaderMap, Json(body):
             Ok(User { name: a.name.clone(), display: "Administrator".into(), admin: true })
         }
         Some(_) => Err(AuthError::Denied("wrong user name or password")),
-        None => ldap_authenticate(&l.ldap, &user, &body.password).await,
+        None => {
+            // Check local (non-LDAP) DB accounts first; if present, verify locally and never fall through to LDAP.
+            let local_db_user = match &s.db {
+                Some(db) => db
+                    .user_local_auth(&user)
+                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?,
+                None => None,
+            };
+            if let Some((display, role, stored_hash, blocked)) = local_db_user {
+                let pw = body.password.clone();
+                let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &stored_hash))
+                    .await
+                    .unwrap_or(false);
+                if !ok {
+                    Err(AuthError::Denied("wrong user name or password"))
+                } else if blocked {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "permission_error",
+                        "this account is blocked in studio",
+                    ));
+                } else {
+                    Ok(User { name: user.clone(), display, admin: role == "admin" })
+                }
+            } else {
+                ldap_authenticate(&l.ldap, &user, &body.password).await
+            }
+        }
     };
     match outcome {
         Ok(mut u) => {
@@ -583,22 +703,111 @@ fn users_db(s: &Studio) -> ApiResult<Arc<Db>> {
     })
 }
 
-/// GET /studio/v1/users (admin)
-pub async fn list_users(State(s): State<Arc<Studio>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+#[derive(Deserialize, Default)]
+pub struct UsersQuery {
+    range: Option<String>,
+}
+
+/// GET /studio/v1/users?range=24h|7d|30d|all (admin)
+pub async fn list_users(
+    State(s): State<Arc<Studio>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<UsersQuery>,
+) -> ApiResult<Json<Value>> {
     require_admin(&s, &headers)?;
     let db = users_db(&s)?;
-    let users = db.users().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?;
+    let now = now_secs();
+    let range = q.range.as_deref().unwrap_or("all").to_ascii_lowercase();
+    let (since_ts, norm_range) = match range.as_str() {
+        "24h" | "1d" => (now - 86_400, "24h"),
+        "7d" => (now - 7 * 86_400, "7d"),
+        "30d" => (now - 30 * 86_400, "30d"),
+        _ => (0, "all"),
+    };
+    let users = db
+        .users(since_ts)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?;
+    let mut sum_reqs = 0i64;
+    let mut sum_in = 0i64;
+    let mut sum_cac = 0i64;
+    let mut sum_out = 0i64;
+    for u in &users {
+        sum_reqs += u.requests;
+        sum_in += u.input_tokens;
+        sum_cac += u.cached_tokens;
+        sum_out += u.output_tokens;
+    }
     let fixed: Vec<&String> = s.login.iter().filter_map(|l| l.local_admin.as_ref()).map(|a| &a.name).collect();
-    Ok(Json(json!({ "users": users, "configured_admins": fixed })))
+    Ok(Json(json!({
+        "range": norm_range,
+        "users": users,
+        "configured_admins": fixed,
+        "totals": {
+            "requests": sum_reqs,
+            "input_tokens": sum_in,
+            "cached_tokens": sum_cac,
+            "output_tokens": sum_out,
+            "total_tokens": sum_in + sum_out,
+        }
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct NewLocalUser {
+    username: String,
+    #[serde(default)]
+    display: String,
+    password: String,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+/// POST /studio/v1/users {username, display?, password, role?} (admin)
+/// Create a non-LDAP local account stored in studio.db.
+pub async fn create_user(
+    State(s): State<Arc<Studio>>,
+    headers: HeaderMap,
+    Json(body): Json<NewLocalUser>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&s, &headers)?;
+    let db = users_db(&s)?;
+    let username = normalize_username(&body.username)
+        .ok_or_else(|| ApiError::bad_request("username must be 1-64 characters of a-z, 0-9, '.', '_' or '-'"))?;
+    if s.login.iter().filter_map(|l| l.local_admin.as_ref()).any(|a| a.name == username) {
+        return Err(ApiError::bad_request("that username is reserved for the server admin account"));
+    }
+    if body.password.len() < 6 || body.password.len() > 512 {
+        return Err(ApiError::bad_request("password must be between 6 and 512 characters"));
+    }
+    let role = body.role.as_deref().unwrap_or("user");
+    if role != "user" && role != "admin" {
+        return Err(ApiError::bad_request("role must be admin or user"));
+    }
+    let display: String = body.display.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+    let display = if display.is_empty() { username.clone() } else { display };
+    let pw = body.password.clone();
+    let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e}")))?;
+    let created = db
+        .user_create_local(&username, &display, role, &pw_hash, now_secs())
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?;
+    if !created {
+        return Err(ApiError::new(StatusCode::CONFLICT, "conflict_error", "a user with that username already exists"));
+    }
+    let by = headers.get(USER_HEADER).and_then(|v| v.to_str().ok());
+    tracing::info!(user = %username, role, by = ?by, "studio: local user created");
+    Ok(Json(json!({ "ok": true, "username": username, "display": display, "role": role, "auth_source": "local" })))
 }
 
 #[derive(Deserialize)]
 pub struct UserPatch {
     role: Option<String>,
     blocked: Option<bool>,
+    password: Option<String>,
 }
 
-/// PATCH /studio/v1/users/{name} {role?: "admin"|"user", blocked?: bool} (admin)
+/// PATCH /studio/v1/users/{name} {role?: "admin"|"user", blocked?: bool, password?: string} (admin)
 pub async fn patch_user(
     State(s): State<Arc<Studio>>,
     headers: HeaderMap,
@@ -618,17 +827,61 @@ pub async fn patch_user(
     if demote && me == Some(name.as_str()) {
         return Err(ApiError::bad_request("you can't remove your own admin role or block yourself"));
     }
-    if demote && s.login.iter().filter_map(|l| l.local_admin.as_ref()).any(|a| a.name == name) {
+    if (demote || body.password.is_some())
+        && s.login.iter().filter_map(|l| l.local_admin.as_ref()).any(|a| a.name == name)
+    {
         return Err(ApiError::bad_request("the server's own admin account can't be changed here"));
     }
-    let found = db
-        .user_update(&name, body.role.as_deref(), body.blocked)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?;
-    if !found {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found_error", "no such user (users appear after their first sign-in)"));
+    if let Some(pw) = body.password.clone() {
+        if pw.len() < 6 || pw.len() > 512 {
+            return Err(ApiError::bad_request("password must be between 6 and 512 characters"));
+        }
+        let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e}")))?;
+        let updated = db
+            .user_set_password(&name, &pw_hash)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?;
+        if !updated {
+            return Err(ApiError::bad_request("password can only be reset for local (non-LDAP) accounts"));
+        }
     }
-    tracing::info!(user = %name, role = ?body.role, blocked = ?body.blocked, by = ?me, "studio: user changed");
+    if body.role.is_some() || body.blocked.is_some() || body.password.is_none() {
+        let found = db
+            .user_update(&name, body.role.as_deref(), body.blocked)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?;
+        if !found {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found_error", "no such user (users appear after their first sign-in)"));
+        }
+    }
+    tracing::info!(user = %name, role = ?body.role, blocked = ?body.blocked, pw_reset = body.password.is_some(), by = ?me, "studio: user changed");
     Ok(Json(json!({ "ok": true })))
+}
+
+/// DELETE /studio/v1/users/{name} (admin) — deletes a local (non-LDAP) user.
+pub async fn delete_user(
+    State(s): State<Arc<Studio>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&s, &headers)?;
+    let db = users_db(&s)?;
+    let name = normalize_username(&name).ok_or_else(|| ApiError::bad_request("invalid user name"))?;
+    let me = headers.get(USER_HEADER).and_then(|v| v.to_str().ok());
+    if me == Some(name.as_str()) {
+        return Err(ApiError::bad_request("you can't delete your own account"));
+    }
+    if s.login.iter().filter_map(|l| l.local_admin.as_ref()).any(|a| a.name == name) {
+        return Err(ApiError::bad_request("the server's own admin account can't be deleted"));
+    }
+    let deleted = db
+        .user_delete_local(&name)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")))?;
+    if !deleted {
+        return Err(ApiError::bad_request("only local (non-LDAP) accounts can be deleted here"));
+    }
+    tracing::info!(user = %name, by = ?me, "studio: local user deleted");
+    Ok(Json(json!({ "deleted": true })))
 }
 
 /// The signed-in user of a browser session (not a personal key: keys can't mint keys).

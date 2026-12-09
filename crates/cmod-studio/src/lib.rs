@@ -133,8 +133,8 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/me", get(login::me))
         .route("/studio/v1/keys", get(login::list_keys).post(login::create_key))
         .route("/studio/v1/keys/{id}", axum::routing::delete(login::delete_key))
-        .route("/studio/v1/users", get(login::list_users))
-        .route("/studio/v1/users/{name}", axum::routing::patch(login::patch_user))
+        .route("/studio/v1/users", get(login::list_users).post(login::create_user))
+        .route("/studio/v1/users/{name}", axum::routing::patch(login::patch_user).delete(login::delete_user))
         .route(
             "/studio/v1/threads",
             get(api::list_threads).post(api::import_threads).delete(api::delete_all),
@@ -692,5 +692,137 @@ mod tests {
         assert_eq!(bob_usage["totals"]["input_tokens"], 500);
         assert_eq!(bob_usage["totals"]["cached_tokens"], 350);
         assert_eq!(bob_usage["totals"]["output_tokens"], 40);
+
+        // Verify admin GET /studio/v1/users includes per-user token totals
+        let req = Request::builder()
+            .method("GET")
+            .uri("/studio/v1/users?range=24h")
+            .header("host", "gpu:8797")
+            .header("authorization", "Bearer engine-key")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let users_resp: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(users_resp["totals"]["requests"], 3);
+        assert_eq!(users_resp["totals"]["input_tokens"], 2100);
+        assert_eq!(users_resp["totals"]["cached_tokens"], 1650);
+        assert_eq!(users_resp["totals"]["output_tokens"], 80);
+        let users_arr = users_resp["users"].as_array().unwrap();
+        let u_alice = users_arr.iter().find(|u| u["username"] == "alice").unwrap();
+        assert_eq!((u_alice["requests"].as_i64(), u_alice["input_tokens"].as_i64(), u_alice["cached_tokens"].as_i64(), u_alice["output_tokens"].as_i64()), (Some(2), Some(1600), Some(1300), Some(40)));
+        let u_bob = users_arr.iter().find(|u| u["username"] == "bob").unwrap();
+        assert_eq!((u_bob["requests"].as_i64(), u_bob["total_tokens"].as_i64()), (Some(1), Some(540)));
+    }
+
+    #[tokio::test]
+    async fn local_non_ldap_user_lifecycle_and_login() {
+        let db = Arc::new(db::Db::open_in_memory().unwrap());
+        db.user_login("ldap.user", "LDAP User", false, 1).unwrap();
+        let sessions = login::Sessions::new(Some(db.clone()));
+        let studio = Arc::new(Studio {
+            db: Some(db.clone()),
+            db_error: None,
+            api_keys: vec!["engine-key".into()],
+            web: Default::default(),
+            login: Some(login::Login {
+                ldap: login::LdapConfig::new(vec![], "DC=x".into()),
+                engine_key: "engine-key".into(),
+                sessions,
+                local_admin: login::LocalAdmin::new("admin", "adminpass"),
+            }),
+        });
+        let app = routes(studio.clone()).layer(axum::middleware::from_fn_with_state(studio.clone(), login::inject));
+
+        // 1. Admin creates a local (non-LDAP) user
+        let req = Request::builder()
+            .method("POST")
+            .uri("/studio/v1/users")
+            .header("host", "gpu:8797")
+            .header("authorization", "Bearer engine-key")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"username":"guest.dev","display":"Guest Dev","password":"secret123","role":"user"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Duplicate username rejected with 409
+        let req = Request::builder()
+            .method("POST")
+            .uri("/studio/v1/users")
+            .header("host", "gpu:8797")
+            .header("authorization", "Bearer engine-key")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"username":"guest.dev","password":"secret123"}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::CONFLICT);
+
+        // 2. Local user signs in without any LDAP server
+        let do_login = |u: &str, p: &str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/studio/v1/login")
+                .header("host", "gpu:8797")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"username": u, "password": p}).to_string()))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        assert_eq!(do_login("guest.dev", "wrongpass").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let res = do_login("guest.dev", "secret123").await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cookie = res.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+
+        let me_req = Request::builder()
+            .method("GET")
+            .uri("/studio/v1/me")
+            .header("host", "gpu:8797")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let me_res = app.clone().oneshot(me_req).await.unwrap();
+        assert_eq!(me_res.status(), StatusCode::OK);
+        let me_v: Value = serde_json::from_slice(&to_bytes(me_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!((me_v["user"].as_str(), me_v["display"].as_str()), (Some("guest.dev"), Some("Guest Dev")));
+
+        // 3. Admin resets password -> old session revoked, new password works
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/studio/v1/users/guest.dev")
+            .header("host", "gpu:8797")
+            .header("authorization", "Bearer engine-key")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"password":"newsecret456"}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+
+        let me_req2 = Request::builder()
+            .method("GET")
+            .uri("/studio/v1/me")
+            .header("host", "gpu:8797")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(me_req2).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(do_login("guest.dev", "newsecret456").await.unwrap().status(), StatusCode::OK);
+
+        // 4. Cannot delete LDAP user, CAN delete local user
+        let del_ldap = Request::builder()
+            .method("DELETE")
+            .uri("/studio/v1/users/ldap.user")
+            .header("host", "gpu:8797")
+            .header("authorization", "Bearer engine-key")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(del_ldap).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        let del_local = Request::builder()
+            .method("DELETE")
+            .uri("/studio/v1/users/guest.dev")
+            .header("host", "gpu:8797")
+            .header("authorization", "Bearer engine-key")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(del_local).await.unwrap().status(), StatusCode::OK);
     }
 }
