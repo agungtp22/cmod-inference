@@ -13,7 +13,7 @@ dulu sebelum dipercaya (lihat G5).
 | | Q6_K (yang di-serve) | Q4_K_M | llama.cpp Q4_K_M (pembanding) |
 |---|---|---|---|
 | Decode, 1 user, MTP draft 1 | ~198–207 tok/s | ~200 tok/s | 125–139 tok/s |
-| Prefill, prompt 6.7K | 1.97 s (~3380 tok/s) | belum diukur dengan kernel baru | ~5240 tok/s |
+| Prefill, prompt 6.7K | 1.85 s (~3600 tok/s) | belum diukur dengan kernel baru | ~5240 tok/s |
 | Context | 128K, KV pool dibagi 4 slot | sama | 16K (yang diuji) |
 
 Pembanding llama.cpp memuat seluruh model di VRAM dengan context 16K. cmod menyimpan semua expert di
@@ -30,6 +30,13 @@ VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara
   - **Run-ahead** (`CMOD_QWEN4_RUN_AHEAD=0`): chunk prompt berikutnya masuk ke grup step kedua
     selagi chunk sebelumnya masih jalan. 5080 mengerjakan chunk k+1 selagi 3090 di chunk k, dengan
     batch 512 penuh. Langkah ini sendiri memberi 3.29 → 2.52 s.
+- **GDN recurrent prompt, beberapa baris state per thread** (`gdn_recurrent_rows128`;
+  `CMOD_GDN_ROWS=0` kembali ke satu warp per baris). Kernel lama terikat bandwidth L1: setiap
+  baris state memuat ulang k dan q (1 KB per baris per token, 4 MB per token). Kini satu thread
+  memegang 4 baris × 8 kolom (16 lane per grup), sehingga k/q dimuat sekali per 4 baris; satu
+  putaran reduksi per token (`y = decay·(s·q) + d·(k·q)`). *Diukur* (512 token): 3090 1.61 →
+  0.64 µs/token, 5080 1.00 → 0.41. Prefill 6.7K 1.97 → 1.85 s, 12.3K 3.77 → 3.57 s, 15.2K
+  4.72 → 4.47 s.
 - **Attention prompt di tensor core** (`attn_gqa8_tc_rows_partial`; `CMOD_ATTN_TC=0` kembali ke
   kernel f32): 8 head query satu grup GQA menjadi baris M dari `mma m16n8k16`, sehingga seleksi
   indexer per baris tetap dipakai apa adanya. Di 3090 355 → 126 ms. Prefill 6.7K 2.18 → 1.97 s,
@@ -218,16 +225,18 @@ Target gabungan: 300–400 tok/s untuk satu user.
 
 ### P8 — Prefill dan serving
 
-Baseline (*diukur*): 1.97 s untuk 6.7K token. 3090 sibuk 1.79 s dari 2.02 s, jadi semua gain harus
-datang dari 3090. Di 3090: GEMM expert int8 390 ms, GEMM dense int8 343 ms, GDN recurrent 186 ms,
+Baseline (*diukur*): 1.85 s untuk 6.7K token (sebelum GDN baru: 3090 sibuk 1.79 s dari 2.02 s), jadi
+semua gain harus datang dari 3090. Di 3090: GEMM expert int8 390 ms, GEMM dense int8 343 ms, GDN
+recurrent ~90 ms (dulu 186),
 attention prompt 126 ms, hc_up_mix BF16 88 ms, split-K BF16 83 ms, MTP F16 83 ms. Pembanding
 llama.cpp ~5240 tok/s (model penuh di VRAM).
 
 - **P8.1** int8 MMQ: selesai untuk Q6_K (P2.1).
 - **P8.2** ~~Attention prompt dengan tensor core~~ **selesai** (lihat "Sudah selesai"). Sisa: K/V
   dimuat sinkron per warp; `cp.async` + double buffer bisa memberi sedikit lagi.
-- **P8.3** GDN recurrent untuk prompt: bentuk chunked (paralel di dalam chunk), bukan sekuensial per
-  token.
+- **P8.3** GDN recurrent untuk prompt: tata letak baru sudah 2.5× (lihat "Sudah selesai"). Sisa:
+  bentuk chunked (WY, matmul di tensor core per chunk 64 token) bisa memotong lagi ~60 ms di 3090,
+  tapi pekerjaannya besar.
 - **P8.4** ~~Fairness prefill~~ **selesai.** Prompt milik grup diurutkan berdasarkan sisa token
   terkecil. Prompt yang 10 s tidak mendapat baris (`PREFILL_AGE`) didahulukan lagi supaya tidak
   kelaparan. *Diukur:* request 40 token di belakang prompt 12.3K + 15.2K turun dari 8.8 s ke 0.65 s
@@ -258,7 +267,7 @@ Wajib lulus sebelum satu tipe atau optimasi dianggap selesai.
 ## Urutan yang disarankan
 
 1. **P0.5** (KLD/PPL harness): murah, dan diperlukan sebelum keputusan apa pun soal 4-bit.
-2. **P8.3** GDN recurrent chunked (186 ms di 3090), lalu tile GEMM dense lebih besar (sisa P2.1).
+2. Tile GEMM dense int8 lebih besar (sisa P2.1; 343 ms di 3090), lalu GDN chunked (sisa P8.3).
 3. **P8.4b** batas prefill saat ada decode.
 4. **P2.4** KV cache INT8: membebaskan VRAM untuk **P7.7** (seimbangkan layer) dan context lebih
    panjang (**P8.5**).

@@ -837,6 +837,95 @@ __device__ __forceinline__ void gdn_recurrent_multi_body(const float* qkv, uint 
     #pragma unroll
     for (int j = 0; j < PL; j++) state_out[srow + lane + 32 * j] = st[j];
 }
+#define GDN_ROWS_ARGS const float* qkv, uint qkv_stride, const float* beta, const float* gate, uint ab_stride, \
+    const float* state, float* state_out, float* out, uint out_stride, uint num_k_heads, uint num_v_heads, \
+    uint head_dim, uint q_off, uint k_off, uint v_off, uint ntok
+#define GDN_ROWS_PASS qkv, qkv_stride, beta, gate, ab_stride, state, state_out, out, out_stride, num_k_heads, \
+    head_dim, q_off, k_off, v_off, ntok
+// gdn_recurrent_multi for prompt runs. A thread holds R state rows x E columns; LPR = head_dim / E
+// lanes share a row group, so k and q are loaded once per R rows (with one row per thread the
+// k / q reloads, 1 KB per row and token, bound the kernel on L1). grid = (head_dim / (32 / LPR * R
+// * warps), num_v_heads). One reduction round per token: with a = s.k, c = s.q (s before decay)
+// and kq = k.q, s_k = decay * a and y = decay * c + d * kq (= (s * decay + k d) . q). The next
+// token's inputs are loaded before the current token's math. Same values as the per-token step
+// up to f32 rounding.
+template <int LPR, int E, int R>
+__device__ __forceinline__ void gdn_recurrent_rows_body(const float* __restrict__ qkv, uint qkv_stride,
+        const float* __restrict__ beta, const float* __restrict__ gate, uint ab_stride, const float* state,
+        float* state_out, float* __restrict__ out, uint out_stride, uint num_k_heads, uint head_dim, uint q_off,
+        uint k_off, uint v_off, uint ntok) {
+    constexpr int GPW = 32 / LPR;  // row groups per warp
+    const uint lane = threadIdx.x & 31, li = lane % LPR;
+    const uint col0 = ((blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * GPW + lane / LPR) * R, vh = blockIdx.y;
+    const uint kh = vh % num_k_heads;
+    float st[R][E];
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int j = 0; j < E; j += 4)
+            *(float4*)&st[r][j] = *(const float4*)(state + ((ulong)vh * head_dim + col0 + r) * head_dim + li * E + j);
+    }
+    const float inv_sqrt = rsqrtf((float)head_dim);
+    const ulong qo = q_off + (ulong)kh * head_dim + li * E, ko = k_off + (ulong)kh * head_dim + li * E;
+    const ulong vo = v_off + (ulong)vh * head_dim + col0;
+    float kn[E], qn[E], vn[R], gn, bn;
+    auto load = [&](uint t) {
+        const float* row = qkv + (ulong)t * qkv_stride;
+        #pragma unroll
+        for (int j = 0; j < E; j += 4) {
+            *(float4*)&kn[j] = __ldg((const float4*)(row + ko + j));
+            *(float4*)&qn[j] = __ldg((const float4*)(row + qo + j));
+        }
+        #pragma unroll
+        for (int r = 0; r < R; r++) vn[r] = __ldg(row + vo + r);
+        gn = __ldg(gate + (ulong)t * ab_stride + vh);
+        bn = __ldg(beta + (ulong)t * ab_stride + vh);
+    };
+    load(0);
+    for (uint t = 0; t < ntok; t++) {
+        float kr[E], qr[E], vv[R];
+        #pragma unroll
+        for (int j = 0; j < E; j++) { kr[j] = kn[j]; qr[j] = qn[j]; }
+        #pragma unroll
+        for (int r = 0; r < R; r++) vv[r] = vn[r];
+        const float decay = expf(gn), b = bn;
+        if (t + 1 < ntok) load(t + 1);
+        float a[R], c[R], kq = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < R; r++) { a[r] = 0.0f; c[r] = 0.0f; }
+        #pragma unroll
+        for (int j = 0; j < E; j++) {
+            kq = fmaf(kr[j], qr[j], kq);
+            #pragma unroll
+            for (int r = 0; r < R; r++) { a[r] = fmaf(st[r][j], kr[j], a[r]); c[r] = fmaf(st[r][j], qr[j], c[r]); }
+        }
+        #pragma unroll
+        for (int m = 1; m < LPR; m <<= 1) {
+            kq += __shfl_xor_sync(0xffffffffu, kq, m);
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                a[r] += __shfl_xor_sync(0xffffffffu, a[r], m);
+                c[r] += __shfl_xor_sync(0xffffffffu, c[r], m);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            const float d = (vv[r] - decay * a[r]) * b;
+            #pragma unroll
+            for (int j = 0; j < E; j++) st[r][j] = fmaf(st[r][j], decay, kr[j] * d);
+            if (li == r % LPR) out[(ulong)t * out_stride + (ulong)vh * head_dim + col0 + r] = (decay * c[r] + d * kq) * inv_sqrt;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int j = 0; j < E; j += 4)
+            *(float4*)(state_out + ((ulong)vh * head_dim + col0 + r) * head_dim + li * E + j) = *(const float4*)&st[r][j];
+    }
+}
+// 8 state rows per warp, one warp per block (measured best of R 1..8, LPR 4..32, 1..4 warps)
+extern "C" __global__ void __launch_bounds__(32) gdn_recurrent_rows128(GDN_ROWS_ARGS) { gdn_recurrent_rows_body<16, 8, 4>(GDN_ROWS_PASS); }
+extern "C" __global__ void __launch_bounds__(32) gdn_recurrent_rows256(GDN_ROWS_ARGS) { gdn_recurrent_rows_body<16, 16, 2>(GDN_ROWS_PASS); }
 // gdn_recurrent_multi for 1..4 tokens (decode / MTP verify) that also writes every token's state:
 // token t's state goes to keep.p[t] (the per-row copies MTP rollback needs). Same arithmetic as
 // gdn_recurrent_step per token (bit-identical); state read once, kept in registers.

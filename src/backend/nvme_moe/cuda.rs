@@ -182,6 +182,12 @@ fn splitk_on() -> bool {
     *V.get_or_init(|| std::env::var("CMOD_SPLITK").map_or(true, |v| v != "0"))
 }
 /// Q6_K prefill GEMMs in int8 (`mmq8_q6_k` / `mmgq8_q6_k`; `CMOD_MMQ8=0`: f16 `mm_q6_k_tc`).
+/// Prompt GDN recurrence with several state rows per thread (`CMOD_GDN_ROWS=0`: one warp per
+/// row, bit-identical to the per-token step).
+fn gdn_rows_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMOD_GDN_ROWS").map_or(true, |v| v != "0"))
+}
 /// Prompt attention (GQA8, head_dim 256) on tensor cores (`CMOD_ATTN_TC=0`: f32 kernel).
 fn attn_tc_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -484,6 +490,8 @@ const KERNELS: &[&str] = &[
     "gdn_recurrent_keep4",
     "gdn_recurrent_keep8",
     "gdn_recurrent_multi8",
+    "gdn_recurrent_rows128",
+    "gdn_recurrent_rows256",
     "attn_split_combine",
     "mul_sigmoid_gate",
     "add_sigmoid_scalar_mul",
@@ -2348,14 +2356,18 @@ impl CudaMoeDevice {
     pub fn gdn_recurrent_multi(&self, qkv: &impl DevAddr, qkv_stride: u32, beta: &impl DevAddr, gate: &impl DevAddr,
                                ab_stride: u32, state: &impl DevAddr, state_out: &impl DevAddr, out: &impl DevAddr,
                                out_stride: u32, num_k_heads: u32, num_v_heads: u32, head_dim: u32, ntok: u32) -> Result<bool> {
-        let name = match head_dim {
-            128 => "gdn_recurrent_multi4",
-            256 => "gdn_recurrent_multi8",
+        // 8 state rows per warp, one warp per block (CMOD_GDN_ROWS=0: one warp per row)
+        let rows_ok = gdn_rows_on() && qkv.addr() % 16 == 0 && qkv_stride % 4 == 0;
+        let (name, rows_per_block, threads) = match (head_dim, rows_ok) {
+            (128, true) => ("gdn_recurrent_rows128", 8, 32),
+            (256, true) => ("gdn_recurrent_rows256", 4, 32),
+            (128, false) => ("gdn_recurrent_multi4", 4, 128),
+            (256, false) => ("gdn_recurrent_multi8", 4, 128),
             _ => return Ok(false),
         };
         let k_total = num_k_heads * head_dim;
         let (q_off, k_off, v_off) = (0u32, k_total, k_total * 2);
-        let cfg = LaunchConfig { grid_dim: (head_dim / 4, num_v_heads, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: (head_dim / rows_per_block, num_v_heads, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
         let (qa, ba, ga, sa, soa, oa) = (qkv.addr(), beta.addr(), gate.addr(), state.addr(), state_out.addr(), out.addr());
         launch_k!(self, name, cfg, |b| {
             b.arg(&qa).arg(&qkv_stride).arg(&ba).arg(&ga).arg(&ab_stride).arg(&sa).arg(&soa).arg(&oa).arg(&out_stride)

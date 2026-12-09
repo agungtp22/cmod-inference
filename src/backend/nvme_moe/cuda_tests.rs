@@ -142,16 +142,24 @@ fn depthwise_conv1d_matches_cpu() {
     conv_case(&d, 130, 4, 3, true); // PLE style (dilation = n-gram size)
 }
 
-/// gdn_recurrent_multi over T tokens = T gdn_recurrent_step launches, bit for bit (outputs and the
-/// final state), with strided token rows; the input state is left untouched.
+/// gdn_recurrent_multi over T tokens = T gdn_recurrent_step launches (outputs and the final state;
+/// bit for bit with CMOD_GDN_ROWS=0), with strided token rows; the input state is left untouched.
 #[test]
 fn gdn_recurrent_multi_matches_steps() {
     let Some(d) = dev() else { return };
-    for (nk, nv, hd) in [(16usize, 32usize, 128usize), (2, 4, 256)] {
-        let ntok = 13usize;
+    for (nk, nv, hd, ntok) in [(16usize, 32usize, 128usize, 13usize), (16, 32, 128, 200), (2, 4, 256, 13), (2, 4, 256, 200)] {
         let qkv_len = nk * hd * 2 + nv * hd;
         let (qs, abs, os) = (qkv_len + 8, nv + 3, nv * hd + 4);
-        let qkv = up(&d, &rnd(ntok * qs, 41));
+        // q and k L2-normalised per head, as the model feeds them (gdn_l2_norm)
+        let mut qkv_h = rnd(ntok * qs, 41);
+        for t in 0..ntok {
+            for h in 0..2 * nk {
+                let v = &mut qkv_h[t * qs + h * hd..t * qs + (h + 1) * hd];
+                let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.iter_mut().for_each(|x| *x /= n);
+            }
+        }
+        let qkv = up(&d, &qkv_h);
         let beta = up(&d, &rnd(ntok * abs, 42).iter().map(|v| (v + 1.0) / 2.0).collect::<Vec<_>>());
         let gate = up(&d, &rnd(ntok * abs, 43).iter().map(|v| -0.5 * (v + 1.0)).collect::<Vec<_>>());
         let s0 = rnd(nv * hd * hd, 44);
@@ -165,10 +173,11 @@ fn gdn_recurrent_multi_matches_steps() {
                 &at(&ob, t * os), nk as u32, nv as u32, hd as u32).unwrap();
         }
         let (ga, gb) = (down(&d, &oa, ntok * os), down(&d, &ob, ntok * os));
+        // CMOD_GDN_ROWS (default): reassociated sums, f32 rounding only
         for t in 0..ntok {
-            assert_bits(&format!("gdn multi hd={hd} out t={t}"), &ga[t * os..t * os + nv * hd], &gb[t * os..t * os + nv * hd]);
+            close_rms(&format!("gdn multi hd={hd} out t={t}"), &ga[t * os..t * os + nv * hd], &gb[t * os..t * os + nv * hd], 1e-4);
         }
-        assert_bits(&format!("gdn multi hd={hd} state"), &down(&d, &sfin, nv * hd * hd), &down(&d, &sb, nv * hd * hd));
+        close_rms(&format!("gdn multi hd={hd} state"), &down(&d, &sfin, nv * hd * hd), &down(&d, &sb, nv * hd * hd), 1e-4);
         assert_bits(&format!("gdn multi hd={hd} input state"), &down(&d, &sa, nv * hd * hd), &s0);
     }
 }
@@ -2339,4 +2348,39 @@ fn mma_q6k_noise_stats() {
         }
         eprintln!("{rows}x{cols}: rms err/rms {:.3e}, max err/rms {:.3e}", (se / sr).sqrt(), mx);
     }
+}
+
+/// Timing of the prompt GDN recurrence at Qwen4 sizes (16 k heads, 32 v heads, head_dim 128,
+/// 512 tokens). `cargo test ... gdn_recurrent_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn gdn_recurrent_bench() {
+    let Some(d) = dev() else { return };
+    let (nk, nv, hd, ntok) = (16usize, 32usize, 128usize, 512usize);
+    let qs = nk * hd * 2 + nv * hd;
+    let qkv = up(&d, &rnd(ntok * qs, 51));
+    let beta = up(&d, &rnd(ntok * nv, 52).iter().map(|v| (v + 1.0) / 2.0).collect::<Vec<_>>());
+    let gate = up(&d, &rnd(ntok * nv, 53).iter().map(|v| -0.5 * (v + 1.0)).collect::<Vec<_>>());
+    let (sa, sb) = (up(&d, &rnd(nv * hd * hd, 54)), d.alloc_f32(nv * hd * hd).unwrap());
+    let out = d.alloc_f32(ntok * nv * hd).unwrap();
+    let run = || d.gdn_recurrent_multi(&qkv, qs as u32, &beta, &gate, nv as u32, &sa, &sb, &out, (nv * hd) as u32,
+        nk as u32, nv as u32, hd as u32, ntok as u32).unwrap();
+    run();
+    d.synchronize().unwrap();
+    let iters = 20;
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        run();
+    }
+    d.synchronize().unwrap();
+    let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!("gdn_recurrent_multi {ntok} tok: {us:.0} us ({:.2} us/tok)", us / ntok as f64);
+    // same row for every token (cache-resident inputs): the memory-latency share of the above
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        d.gdn_recurrent_multi(&qkv, 0, &beta, &gate, 0, &sa, &sb, &out, 0, nk as u32, nv as u32, hd as u32, ntok as u32).unwrap();
+    }
+    d.synchronize().unwrap();
+    let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!("  one cached row: {us:.0} us ({:.2} us/tok)", us / ntok as f64);
 }
