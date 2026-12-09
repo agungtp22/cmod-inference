@@ -95,7 +95,7 @@ pub mod engine {
             let stream = ctx.default_stream();
             let ptx = cudarc::nvrtc::compile_ptx(kernel_source())
                 .map_err(|e| anyhow!("NVRTC gagal compile kernel deepseek41: {e}"))?;
-            let module = ctx.load_module(ptx).map_err(|e| anyhow!("gagal memuat modul CUDA: {e:?}"))?;
+            let module = crate::backend::nvme_moe::cuda::load_ptx(&ctx, ptx, "deepseek41")?;
             let mut funcs = HashMap::new();
             for &k in KERNELS {
                 funcs.insert(k, module.load_function(k).map_err(|e| anyhow!("kernel '{k}' tidak ditemukan: {e:?}"))?);

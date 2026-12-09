@@ -10,8 +10,10 @@ fn dev() -> Option<CudaMoeDevice> {
     let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     match CudaMoeDevice::new(ord, 8, 1 << 16, 512, 512) {
         Ok(d) => Some(d),
-        // A kernel that fails to compile must fail the tests, not skip them.
+        // A kernel that fails to compile or load must fail the tests, not skip them (a corrupted
+        // driver JIT cache once turned the whole suite into silent skips).
         Err(e) if format!("{e}").contains("NVRTC") => panic!("kernel CUDA gagal di-compile: {e}"),
+        Err(e) if format!("{e}").contains("gagal memuat modul") => panic!("{e}"),
         Err(e) => {
             eprintln!("skip: tidak ada CUDA device ({e})");
             None

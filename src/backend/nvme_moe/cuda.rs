@@ -182,6 +182,38 @@ fn splitk_on() -> bool {
     *V.get_or_init(|| std::env::var("CMOD_SPLITK").map_or(true, |v| v != "0"))
 }
 /// Q6_K prefill GEMMs in int8 (`mmq8_q6_k` / `mmgq8_q6_k`; `CMOD_MMQ8=0`: f16 `mm_q6_k_tc`).
+/// Loads a PTX module. CUDA_ERROR_INVALID_PTX for PTX that NVRTC just produced means a corrupted
+/// entry in the driver's JIT cache (~/.nv/ComputeCache; seen on a machine with faulty RAM): the
+/// server (`JIT_CACHE_REEXEC`) then re-runs itself with `CUDA_CACHE_DISABLE=1`; anything else
+/// gets an error that says so.
+pub(crate) fn load_ptx(ctx: &Arc<CudaContext>, ptx: cudarc::nvrtc::Ptx, what: &str) -> Result<Arc<cudarc::driver::CudaModule>> {
+    use cudarc::driver::sys::CUresult;
+    let cache_on = std::env::var("CUDA_CACHE_DISABLE").map_or(true, |v| v != "1");
+    // CMOD_FAKE_INVALID_PTX=1: act as if the cache were corrupted (tests the recovery path)
+    let fake = cache_on && std::env::var("CMOD_FAKE_INVALID_PTX").is_ok_and(|v| v == "1");
+    let res = if fake { Err(cudarc::driver::DriverError(CUresult::CUDA_ERROR_INVALID_PTX)) } else { ctx.load_module(ptx) };
+    match res {
+        Ok(m) => Ok(m),
+        Err(e) if e.0 == CUresult::CUDA_ERROR_INVALID_PTX && cache_on => {
+            if super::JIT_CACHE_REEXEC.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::error!(
+                    "modul {what}: driver menolak PTX (cache JIT ~/.nv/ComputeCache kemungkinan rusak); \
+                     menjalankan ulang server dengan CUDA_CACHE_DISABLE=1. Bersihkan cache itu."
+                );
+                use std::os::unix::process::CommandExt;
+                let exe = std::env::current_exe().map_err(|e2| anyhow!("re-exec gagal: {e2}"))?;
+                let err = std::process::Command::new(exe)
+                    .args(std::env::args_os().skip(1))
+                    .env("CUDA_CACHE_DISABLE", "1")
+                    .exec();
+                bail!("re-exec dengan CUDA_CACHE_DISABLE=1 gagal: {err}");
+            }
+            bail!("gagal memuat modul {what} CUDA: {e:?}. Cache JIT driver (~/.nv/ComputeCache) kemungkinan \
+                   rusak: coba CUDA_CACHE_DISABLE=1, lalu pindahkan file terbaru di cache itu")
+        }
+        Err(e) => bail!("gagal memuat modul {what} CUDA: {e:?}"),
+    }
+}
 /// Prompt GDN recurrence with several state rows per thread (`CMOD_GDN_ROWS=0`: one warp per
 /// row, bit-identical to the per-token step).
 fn gdn_rows_on() -> bool {
@@ -761,9 +793,7 @@ impl CudaMoeDevice {
         let stream = ctx.new_stream().map_err(|e| anyhow!("gagal membuat CUDA stream: {e:?}"))?;
 
         let ptx = compile_ptx(CUDA_SOURCE).map_err(|e| anyhow!("NVRTC gagal compile kernel: {e}"))?;
-        let module = ctx
-            .load_module(ptx)
-            .map_err(|e| anyhow!("gagal memuat modul CUDA: {e:?}"))?;
+        let module = load_ptx(&ctx, ptx, "kernel")?;
         let mut funcs = HashMap::new();
         for &k in KERNELS.iter().chain(BATCH_KERNELS) {
             let f = module
@@ -772,9 +802,7 @@ impl CudaMoeDevice {
             funcs.insert(k, f);
         }
         let qptx = compile_ptx(CUDA_QUANT_SOURCE).map_err(|e| anyhow!("NVRTC gagal compile kernel kuantisasi: {e}"))?;
-        let qmodule = ctx
-            .load_module(qptx)
-            .map_err(|e| anyhow!("gagal memuat modul kuantisasi CUDA: {e:?}"))?;
+        let qmodule = load_ptx(&ctx, qptx, "kuantisasi")?;
         for g in GEN_QUANT {
             for k in [g.mv, g.multi, g.embed, g.deq] {
                 let f = qmodule
@@ -786,9 +814,11 @@ impl CudaMoeDevice {
         let mma_off = std::env::var("CMOD_MMA").is_ok_and(|v| v == "0");
         let has_mma = !mma_off && {
             let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+            // a GPU without tensor cores fails to compile / load: run without them; a corrupted
+            // JIT cache entry must not (load_ptx re-runs the server or fails)
             match cudarc::nvrtc::compile_ptx_with_opts(CUDA_MMA_SOURCE, opts)
                 .map_err(|e| anyhow!("{e}"))
-                .and_then(|ptx| ctx.load_module(ptx).map_err(|e| anyhow!("{e:?}")))
+                .and_then(|ptx| load_ptx(&ctx, ptx, "tensor-core"))
             {
                 Ok(m) => {
                     let mut ok = true;
@@ -803,6 +833,7 @@ impl CudaMoeDevice {
                     }
                     ok
                 }
+                Err(e) if format!("{e}").contains("ComputeCache") => return Err(e),
                 Err(e) => {
                     tracing::info!("kernel tensor-core tidak aktif di GPU {ordinal}: {e}");
                     false

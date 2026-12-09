@@ -641,6 +641,7 @@ async fn main() -> Result<()> {
             studio_ldap_insecure,
             studio_admin_user,
         } => {
+            cmod_inference::backend::nvme_moe::JIT_CACHE_REEXEC.store(true, std::sync::atomic::Ordering::Relaxed);
             if llama_logs {
                 std::env::set_var("CMOD_INFERENCE_LLAMA_LOGS", "1");
             }

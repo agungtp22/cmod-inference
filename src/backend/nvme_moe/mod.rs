@@ -1,4 +1,9 @@
 pub mod cache;
+
+/// Set by `serve`: a CUDA module the driver refuses with CUDA_ERROR_INVALID_PTX (a corrupted entry
+/// in its JIT cache, ~/.nv/ComputeCache) re-runs the process with `CUDA_CACHE_DISABLE=1` instead
+/// of failing (see `cuda::load_ptx`). Tests leave it off, so they fail loudly.
+pub static JIT_CACHE_REEXEC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "nvme-cuda")]
 pub mod cuda;
 #[cfg(all(test, feature = "nvme-cuda"))]
