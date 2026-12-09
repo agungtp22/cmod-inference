@@ -40,7 +40,7 @@ mod imp {
 
     use crate::backend::nvme_moe::qwen4exp_common::{
         dequant_ple_row, format_qwen4, format_qwen4_media, is_qwen4_template, qwen4_continues_assistant, qwen4_request_images,
-        pick_pair, IndexerParams, IndexerState, LayerPack,
+        pick_pair, script, IndexerParams, IndexerState, LayerPack,
     };
     use crate::backend::nvme_moe::vision::{MmPrompt, MEDIA_MARKER};
     #[cfg(feature = "multimodal")]
@@ -579,6 +579,8 @@ mod imp {
         mtp: Option<MtpModel>,
         _llama_backend: LlamaBackend,
         vocab_model: LlamaModel,
+        /// `script::token_mask` of every vocabulary token (sampler script filter).
+        token_scripts: Vec<u8>,
         model_id: String,
         model_path: String,
         hparams: Qwen4Hparams,
@@ -1744,6 +1746,16 @@ mod imp {
                 pool_mb = kv_pool.iter().flatten().count() * kv_pool_bytes(&hparams) / (1 << 20),
                 "KV pool bersama (paged): satu sequence bisa memakai seluruh context"
             );
+            let token_scripts: Vec<u8> = {
+                let v = vocab_model.vocab();
+                (0..v.n_tokens()).map(|t| script::token_mask(&v.token_to_piece(LlamaToken(t), true, None))).collect()
+            };
+            tracing::info!(
+                filtered = token_scripts.iter().filter(|&&m| m != 0).count(),
+                vocab = token_scripts.len(),
+                on = script_filter_on(),
+                "filter huruf non-Latin (CMOD_SCRIPT_FILTER)"
+            );
             let inner = Arc::new(Qwen4EngineInner {
                 n_slots,
                 n_copies,
@@ -1751,6 +1763,7 @@ mod imp {
                 mtp,
                 _llama_backend: llama_backend,
                 vocab_model,
+                token_scripts,
                 model_id,
                 model_path: cfg.model_path.clone(),
                 hparams,
@@ -3169,11 +3182,20 @@ mod imp {
         }
     }
 
-    /// OpenAI-style repetition penalties over the tokens generated so far.
+    /// OpenAI-style repetition penalties over the tokens generated so far, and the script filter:
+    /// candidates whose `scripts` mask meets `ban` are dropped (unless every candidate would be).
     struct Penalties<'a> {
         presence: f32,
         frequency: f32,
         counts: &'a HashMap<u32, u32>,
+        ban: u8,
+        scripts: &'a [u8],
+    }
+
+    /// Keep non-Latin scripts the request does not use out of the answer (`CMOD_SCRIPT_FILTER=0`: off).
+    fn script_filter_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_SCRIPT_FILTER").map_or(true, |v| v != "0"))
     }
 
     impl Penalties<'_> {
@@ -3190,12 +3212,13 @@ mod imp {
     /// penalties the order (and so the result) is that of the candidates as given.
     fn sample_token(top_v: &[f32], top_i: &[u32], temperature: f64, top_p: f64, top_k: usize, pen: &Penalties,
                     rng: &mut u64) -> u32 {
-        let mut cands: Vec<(u32, f32)> = top_i
-            .iter()
-            .zip(top_v)
-            .filter(|(_, v)| v.is_finite())
-            .map(|(&i, &v)| (i, pen.adjust(i, v)))
-            .collect();
+        let banned = |i: u32| pen.ban != 0 && pen.scripts.get(i as usize).is_some_and(|&m| m & pen.ban != 0);
+        let finite = || top_i.iter().zip(top_v).filter(|(_, v)| v.is_finite());
+        let mut cands: Vec<(u32, f32)> =
+            finite().filter(|(&i, _)| !banned(i)).map(|(&i, &v)| (i, pen.adjust(i, v))).collect();
+        if cands.is_empty() {
+            cands = finite().map(|(&i, &v)| (i, pen.adjust(i, v))).collect();
+        }
         if pen.presence != 0.0 || pen.frequency != 0.0 {
             // stable: equal logits keep the candidates' order (lower id first)
             cands.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -3270,6 +3293,9 @@ mod imp {
         top_k: usize,
         presence_penalty: f32,
         frequency_penalty: f32,
+        /// Script groups (`script::*`) this sequence may not sample: the non-Latin scripts its
+        /// request does not use itself.
+        script_ban: u8,
         /// Occurrences of each generated token (kept only when a penalty is set).
         gen_counts: HashMap<u32, u32>,
         rng: u64,
@@ -3410,6 +3436,7 @@ mod imp {
         };
         let mut tokens = ids;
         tokens.reserve(max_new);
+        let script_ban = if script_filter_on() { script::ALL & !script::request_mask(&req) } else { 0 };
         Some(ActiveSeq {
             slot,
             tx: job.tx,
@@ -3432,6 +3459,7 @@ mod imp {
             top_k: req.sampling.top_k.map_or(def.top_k, |k| k as usize).clamp(1, LOGITS_TOPK),
             presence_penalty: req.sampling.presence_penalty.unwrap_or(def.presence_penalty) as f32,
             frequency_penalty: req.sampling.frequency_penalty.unwrap_or(0.0) as f32,
+            script_ban,
             gen_counts: HashMap::new(),
             rng: 0x517cc1b727220a95 ^ (started.elapsed().as_nanos() as u64) ^ ((slot as u64) << 32),
             parser,
@@ -3905,7 +3933,13 @@ mod imp {
                     if let Some(c) = cand {
                         let k = LOGITS_TOPK;
                         let (tv, ti) = (&grp.top_v.as_slice()[c * k..(c + 1) * k], &grp.top_i.as_slice()[c * k..(c + 1) * k]);
-                        let pen = Penalties { presence: s.presence_penalty, frequency: s.frequency_penalty, counts: &s.gen_counts };
+                        let pen = Penalties {
+                            presence: s.presence_penalty,
+                            frequency: s.frequency_penalty,
+                            counts: &s.gen_counts,
+                            ban: s.script_ban,
+                            scripts: &inner.token_scripts,
+                        };
                         let tok = sample_token(tv, ti, s.temperature, s.top_p, s.top_k, &pen, &mut s.rng);
                         let next_draft = grp.rows.get(t + 1).filter(|nx| nx.slot == r.slot).map(|nx| nx.tok);
                         match accept_token(&inner, s, tok) {
@@ -4426,7 +4460,7 @@ mod imp {
 
     #[cfg(test)]
     mod sampling_tests {
-        use super::{sample_token, Penalties, SamplingDefaults};
+        use super::{sample_token, script, Penalties, SamplingDefaults};
         use std::collections::HashMap;
 
         fn none() -> HashMap<u32, u32> {
@@ -4434,9 +4468,25 @@ mod imp {
         }
 
         #[test]
+        fn script_filter_skips_banned_candidates() {
+            let counts = none();
+            let scripts = [0u8, script::CJK, 0, 0, 0, 0, 0, 0, 0, 0];
+            let pen = Penalties { presence: 0.0, frequency: 0.0, counts: &counts, ban: script::CJK, scripts: &scripts };
+            let mut rng = 1u64;
+            // token 1 (CJK) is the best candidate: the next one is taken
+            assert_eq!(sample_token(&[5.0, 4.0, 1.0], &[1, 7, 3], 0.0, 0.95, 20, &pen, &mut rng), 7);
+            // allowed by the request (ban 0): kept
+            let pen = Penalties { ban: 0, ..pen };
+            assert_eq!(sample_token(&[5.0, 4.0, 1.0], &[1, 7, 3], 0.0, 0.95, 20, &pen, &mut rng), 1);
+            // only banned candidates: the best one rather than nothing
+            let pen = Penalties { ban: script::CJK, ..pen };
+            assert_eq!(sample_token(&[5.0], &[1], 0.0, 0.95, 20, &pen, &mut rng), 1);
+        }
+
+        #[test]
         fn greedy_takes_first_candidate_without_penalties() {
             let counts = none();
-            let pen = Penalties { presence: 0.0, frequency: 0.0, counts: &counts };
+            let pen = Penalties { presence: 0.0, frequency: 0.0, counts: &counts, ban: 0, scripts: &[] };
             let mut rng = 1u64;
             assert_eq!(sample_token(&[5.0, 5.0, 1.0], &[7, 9, 3], 0.0, 0.95, 20, &pen, &mut rng), 7);
         }
@@ -4445,11 +4495,11 @@ mod imp {
         fn presence_penalty_moves_off_a_repeated_token() {
             let mut counts = none();
             counts.insert(7, 1);
-            let pen = Penalties { presence: 1.5, frequency: 0.0, counts: &counts };
+            let pen = Penalties { presence: 1.5, frequency: 0.0, counts: &counts, ban: 0, scripts: &[] };
             let mut rng = 1u64;
             // 5.0 - 1.5 < 4.0: the second candidate wins under greedy
             assert_eq!(sample_token(&[5.0, 4.0, 1.0], &[7, 9, 3], 0.0, 0.95, 20, &pen, &mut rng), 9);
-            let pen = Penalties { presence: 0.5, frequency: 0.0, counts: &counts };
+            let pen = Penalties { presence: 0.5, frequency: 0.0, counts: &counts, ban: 0, scripts: &[] };
             assert_eq!(sample_token(&[5.0, 4.0, 1.0], &[7, 9, 3], 0.0, 0.95, 20, &pen, &mut rng), 7);
         }
 
@@ -4457,7 +4507,7 @@ mod imp {
         fn frequency_penalty_scales_with_count() {
             let mut counts = none();
             counts.insert(7, 3);
-            let pen = Penalties { presence: 0.0, frequency: 0.4, counts: &counts };
+            let pen = Penalties { presence: 0.0, frequency: 0.4, counts: &counts, ban: 0, scripts: &[] };
             let mut rng = 1u64;
             // 5.0 - 3*0.4 = 3.8 < 4.0
             assert_eq!(sample_token(&[5.0, 4.0], &[7, 9], 0.0, 1.0, 20, &pen, &mut rng), 9);
@@ -4466,7 +4516,7 @@ mod imp {
         #[test]
         fn top_k_one_is_greedy_at_any_temperature() {
             let counts = none();
-            let pen = Penalties { presence: 0.0, frequency: 0.0, counts: &counts };
+            let pen = Penalties { presence: 0.0, frequency: 0.0, counts: &counts, ban: 0, scripts: &[] };
             let mut rng = 12345u64;
             for _ in 0..50 {
                 assert_eq!(sample_token(&[1.0, 0.9, 0.8], &[4, 5, 6], 1.0, 1.0, 1, &pen, &mut rng), 4);

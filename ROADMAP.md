@@ -30,6 +30,14 @@ VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara
   - **Run-ahead** (`CMOD_QWEN4_RUN_AHEAD=0`): chunk prompt berikutnya masuk ke grup step kedua
     selagi chunk sebelumnya masih jalan. 5080 mengerjakan chunk k+1 selagi 3090 di chunk k, dengan
     batch 512 penuh. Langkah ini sendiri memberi 3.29 → 2.52 s.
+- **Filter huruf non-Latin di sampler** (`CMOD_SCRIPT_FILTER=0` mematikan). Token yang memuat huruf
+  Han/kana/hangul, Kiril, Arab, Ibrani, Indic/Thai, dan sejenisnya (termasuk potongan byte UTF-8)
+  dibuang dari kandidat. Pengecualian: huruf itu muncul di percakapan, atau bahasa/aksaranya disebut
+  ("Mandarin", "hiragana", "Arab", "Rusia", …). Latin, Yunani, simbol, dan emoji tidak disentuh.
+  Selipan kata Inggris tidak difilter.
+- **Self-check saat startup**: 3 prompt greedy dengan jawaban pasti sebelum port dibuka. Kalau gagal,
+  server keluar dan systemd memulai ulang; setelah 3 kali gagal, server tetap melayani dengan ERROR.
+  Tujuannya menangkap bobot yang rusak di RAM saat disalin ke VRAM (`CMOD_SELFCHECK=0` mematikan).
 - **GDN recurrent prompt, beberapa baris state per thread** (`gdn_recurrent_rows128`;
   `CMOD_GDN_ROWS=0` kembali ke satu warp per baris). Kernel lama terikat bandwidth L1: setiap
   baris state memuat ulang k dan q (1 KB per baris per token, 4 MB per token). Kini satu thread

@@ -969,6 +969,30 @@ async fn main() -> Result<()> {
                     (managed, upstream)
                 };
 
+            // Weights corrupted on their way to VRAM (faulty host RAM) answer easy questions with
+            // garbage until the next start: check before serving. A failure exits with an error so
+            // systemd (Restart=on-failure) starts a fresh process; after 3 failures in a row the
+            // fault is not random, so serve anyway and say so.
+            if matches!(cfg.backend.kind, BackendKind::NvmeMoe) && std::env::var("CMOD_SELFCHECK").map_or(true, |v| v != "0") {
+                use cmod_inference::backend::selfcheck;
+                let t = std::time::Instant::now();
+                match selfcheck::run(&*backend).await {
+                    Ok(()) => {
+                        selfcheck::clear_failures(cfg.server.port);
+                        info!(ms = t.elapsed().as_millis() as u64, "self-check startup lulus");
+                    }
+                    Err(e) => {
+                        let n = selfcheck::record_failure(cfg.server.port);
+                        if n < 3 {
+                            tracing::error!(attempt = n, "self-check startup GAGAL ({e}); keluar supaya service dimulai ulang");
+                            std::process::exit(75);
+                        }
+                        selfcheck::clear_failures(cfg.server.port);
+                        tracing::error!("self-check startup GAGAL {n}x berturut-turut ({e}); tetap melayani, periksa model / GPU / RAM");
+                    }
+                }
+            }
+
             let scheduler = PriorityScheduler::new(&cfg.scheduler, cfg.backend.parallel_slots);
 
             let addr: SocketAddr = format!("{}:{}", cfg.server.bind, cfg.server.port).parse()?;

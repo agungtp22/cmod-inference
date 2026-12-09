@@ -486,9 +486,149 @@ pub fn rope_neox_inplace(h: &mut [f32], pos: u32, n_rot: u32, base: f32) {
     }
 }
 
+/// Non-Latin script groups the sampler keeps out of answers unless the request itself uses them
+/// (the model sometimes slips into Chinese and similar in Indonesian / English answers). Latin
+/// (any extension), Greek, digits, punctuation, symbols and emoji are never filtered.
+pub mod script {
+    use crate::ir::{CanonicalRequest, ContentPart};
+
+    pub const CJK: u8 = 1; // Han, kana, Hangul, Yi, CJK punctuation, fullwidth forms
+    pub const CYRILLIC: u8 = 2;
+    pub const ARABIC: u8 = 4; // + Syriac, Thaana, N'Ko, Samaritan, Mandaic
+    pub const HEBREW: u8 = 8;
+    pub const INDIC_SEA: u8 = 16; // Indic, Thai, Lao, Tibetan, Myanmar, Khmer, …
+    pub const OTHER: u8 = 32; // Armenian, Georgian, Ethiopic, Cherokee, Mongolian, …
+    pub const ALL: u8 = 63;
+
+    pub fn class(cp: u32) -> u8 {
+        match cp {
+            0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => CYRILLIC,
+            0x0530..=0x058F => OTHER,
+            0x0590..=0x05FF | 0xFB1D..=0xFB4F => HEBREW,
+            0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => ARABIC,
+            0x0900..=0x109F | 0x1780..=0x17FF | 0x1950..=0x19FF | 0x1A20..=0x1AAF => INDIC_SEA,
+            0x10A0..=0x10FF | 0x1200..=0x167F | 0x1800..=0x18AF => OTHER,
+            0x1100..=0x11FF | 0x2E80..=0x2FFF | 0x3000..=0xA4CF | 0xA960..=0xA97F | 0xAC00..=0xDFFF
+            | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => CJK,
+            _ => 0,
+        }
+    }
+
+    /// Script groups a vocabulary token can start or continue. A UTF-8 sequence cut off at the
+    /// token's end counts when every code point it can still become is in one group (a lone 0xE4
+    /// is Han); bytes continuing a character begun in an earlier token are not counted.
+    pub fn token_mask(bytes: &[u8]) -> u8 {
+        let mut m = 0u8;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let (len, init) = match b {
+                0x00..=0x7F => (1, b as u32),
+                0xC0..=0xDF => (2, (b & 0x1F) as u32),
+                0xE0..=0xEF => (3, (b & 0x0F) as u32),
+                0xF0..=0xF7 => (4, (b & 0x07) as u32),
+                _ => {
+                    i += 1; // continuation byte of a character from an earlier token
+                    continue;
+                }
+            };
+            let mut cp = init;
+            let mut have = 1;
+            while have < len && i + have < bytes.len() && bytes[i + have] & 0xC0 == 0x80 {
+                cp = (cp << 6) | (bytes[i + have] & 0x3F) as u32;
+                have += 1;
+            }
+            if have == len {
+                m |= class(cp);
+            } else if i + have == bytes.len() {
+                // cut off at the token's end: the range of code points it can still become
+                let rest = 6 * (len - have) as u32;
+                let (lo, hi) = (cp << rest, (cp << rest) | ((1u32 << rest) - 1));
+                let (a, z) = (class(lo), class(hi));
+                if a == z || (a != 0 && z != 0) {
+                    m |= a | z;
+                }
+            }
+            i += have.max(1);
+        }
+        m
+    }
+
+    pub fn text_mask(s: &str) -> u8 {
+        s.chars().fold(0, |m, c| m | class(c as u32))
+    }
+
+    /// Names of languages / scripts (Indonesian and English) that ask for a script the text may
+    /// not contain yet ("tulis 'terima kasih' dalam aksara Han").
+    const KEYWORDS: &[(u8, &[&str])] = &[
+        (CJK, &["mandarin", "cina", "china", "chinese", "tionghoa", "hanzi", "kanji", "aksara han", "kantonis",
+                "cantonese", "jepang", "japan", "nihongo", "hiragana", "katakana", "korea", "hangul", "hanja"]),
+        (CYRILLIC, &["rusia", "russia", "kiril", "cyrillic", "ukraina", "ukrain", "bulgaria", "serbia", "mongol"]),
+        (ARABIC, &["arab", "hijaiyah", "quran", "qur'an", "qur’an", "persia", "farsi", "urdu", "pegon", "jawi"]),
+        (HEBREW, &["ibrani", "hebrew"]),
+        (INDIC_SEA, &["thai", "hindi", "sanskerta", "sanskrit", "devanagari", "tamil", "bengali", "myanmar", "burma",
+                      "khmer", "kamboja", "cambodia", "laos", "lao ", "tibet", "aksara jawa", "hanacaraka", "aksara bali"]),
+        (OTHER, &["armenia", "georgia", "ethiopia", "amharic", "mongol"]),
+    ];
+
+    pub fn keyword_mask(s: &str) -> u8 {
+        let l = s.to_lowercase();
+        KEYWORDS.iter().filter(|(_, ws)| ws.iter().any(|w| l.contains(w))).fold(0, |m, (g, _)| m | g)
+    }
+
+    /// Script groups the request's own text uses (system, messages, tool calls and results) or
+    /// names (`keyword_mask`, in system and message text).
+    pub fn request_mask(req: &CanonicalRequest) -> u8 {
+        let mut m = req.system.iter().fold(0, |m, b| m | text_mask(&b.text) | keyword_mask(&b.text));
+        for msg in &req.messages {
+            for p in &msg.parts {
+                m |= match p {
+                    ContentPart::Text { text } => text_mask(text) | keyword_mask(text),
+                    ContentPart::ToolUse { arguments, .. } => text_mask(&arguments.to_string()),
+                    ContentPart::ToolResult { content, .. } => text_mask(content),
+                    ContentPart::Image { .. } => 0,
+                };
+            }
+        }
+        m
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_masks() {
+        use super::script::*;
+        assert_eq!(text_mask("Ibu kota Jepang adalah Tokyo — café, naïve, Việt, α+β, → … 😀"), 0);
+        assert_eq!(text_mask("荷兰"), CJK);
+        assert_eq!(text_mask("こんにちは 안녕"), CJK);
+        assert_eq!(text_mask("Привет"), CYRILLIC);
+        assert_eq!(text_mask("مرحبا"), ARABIC);
+        assert_eq!(text_mask("สวัสดี नमस्ते"), INDIC_SEA);
+        assert_eq!(text_mask("：，"), CJK); // fullwidth punctuation
+        // whole tokens
+        assert_eq!(token_mask(" Tokyo".as_bytes()), 0);
+        assert_eq!(token_mask("国家".as_bytes()), CJK);
+        // byte pieces: a lone lead byte of Han / Hangul, Han cut after two bytes
+        assert_eq!(token_mask(&[0xE4]), CJK);
+        assert_eq!(token_mask(&[0xEA]), CJK);
+        assert_eq!(token_mask(&"荷".as_bytes()[..2]), CJK);
+        // ambiguous lead (U+1000..1FFF holds Vietnamese letters too) and continuation bytes: allowed
+        assert_eq!(token_mask(&[0xE1]), 0);
+        assert_eq!(token_mask(&"荷".as_bytes()[1..]), 0);
+        // Cyrillic lead byte alone
+        assert_eq!(token_mask(&[0xD0]), CYRILLIC);
+        // emoji lead / CJK extension B lead
+        assert_eq!(token_mask(&[0xF0, 0x9F]), 0);
+        assert_eq!(token_mask(&[0xF0, 0xA0]), CJK);
+        // asking for a script by name allows it
+        assert_eq!(keyword_mask("Tulis 'terima kasih' dalam bahasa Mandarin"), CJK);
+        assert_eq!(keyword_mask("Bagaimana menulis ini dengan Hiragana?"), CJK);
+        assert_eq!(keyword_mask("Tuliskan ayat Al-Quran ini beserta artinya"), ARABIC);
+        assert_eq!(keyword_mask("Jelaskan mengapa langit berwarna biru"), 0);
+    }
 
     fn params() -> IndexerParams {
         IndexerParams { n_head: 2, head_dim: 8, top_k: 8, kpool: 4, n_rot: 4, rope_base: 10_000.0, eps: 1e-6 }
