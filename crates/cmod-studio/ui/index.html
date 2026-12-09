@@ -2435,7 +2435,29 @@ const VIDEO_TOOL = {
     },
   },
 };
-const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch', 'generate_image', 'generate_audio', 'generate_video']);
+const COMPOSE_VIDEO_TOOL = {
+  type: 'function',
+  function: {
+    name: 'compose_story_video',
+    description: 'Create a complete multi-scene narrated MP4 video (e.g. 15–60 seconds) combining multiple visual scenes with a synchronized voiceover audio track. Use this whenever the user asks for a video WITH voiceover/audio/narration or a story video longer than 5 seconds.',
+    parameters: {
+      type: 'object',
+      properties: {
+        scenes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Ordered list of 3 to 6 detailed English visual scene descriptions in a consistent visual style (e.g. 3D Pixar-style children storybook illustration) covering the story from start to finish',
+        },
+        narration: { type: 'string', description: 'Complete voiceover narration script in the user language (plain text with natural punctuation, no markdown; ~70–85 words for a ~30 second video)' },
+        voice_style: { type: 'string', description: 'Natural-language English voice direction for the narrator (e.g. "A cheerful, energetic young Indonesian girl with bright, playful storytelling voice")' },
+        mode: { type: 'string', enum: ['storyboard', 'video'], description: 'Use "storyboard" (default, fast illustrated animated scenes + smooth camera motion + VO) or "video" (full AI motion video clips + VO, slower)' },
+        size: { type: 'string', enum: ['16:9', '9:16', '1:1'], description: 'Aspect ratio (default 16:9)' },
+      },
+      required: ['scenes', 'narration'],
+    },
+  },
+};
+const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch', 'generate_image', 'generate_audio', 'generate_video', 'compose_story_video']);
 const WEB_MAX_ROUNDS = 6;
 const web = { enabled: false, provider: null, running: new Set() };
 const imgGen = { enabled: false, model: null };
@@ -2536,11 +2558,10 @@ async function loadWebStatus() {
   setVideoGen(prefs.videoGen !== false, false);
 }
 function videoSystemHint() {
-  return 'You can generate short videos directly using the generate_video tool. '
-    + 'Whenever the user asks to generate, create, or animate a video clip, ALWAYS call generate_video instead of saying you cannot generate video. '
-    + 'Expand the user\'s request into ONE vivid English cinematic motion caption (subject motion, camera movement, lighting, style). '
-    + 'If animating an image previously generated in this chat, pass its /studio/v1/images/... URL in image_url. '
-    + 'When generate_video succeeds and returns a URL, include it in your final response as a markdown link: [Watch video](URL).';
+  return 'You can generate short videos directly using generate_video (single 2-5s silent clip) OR complete narrated multi-scene videos with voiceover audio using compose_story_video (15-60s MP4 with synchronized VO). '
+    + 'Whenever the user asks for a video WITH audio/voiceover/narration or a story video (e.g. 15-60s), ALWAYS call compose_story_video with 4-6 consistent English scene prompts, the full narration script (~75 words for 30s), and a matching English voice_style. '
+    + 'For a short silent clip (2-5s) or animating an image, call generate_video. '
+    + 'When either tool succeeds and returns a URL, include it in your final response as a markdown link: [Watch video](URL).';
 }
 function audioSystemHint() {
   return 'You can generate spoken audio directly using the generate_audio tool. '
@@ -2576,6 +2597,17 @@ async function execWebTool(tc) {
       });
       const sec = ((r.elapsed_ms || 0) / 1000).toFixed(1);
       return `Image generated (${r.width}x${r.height}, ${sec}s, seed ${r.seed})\nURL: ${r.url}\nShow this image to the user in markdown: ![generated image](${r.url})`;
+    }
+    if (tc.name === 'compose_story_video') {
+      const r = await studioFetch('POST', '/studio/v1/video/compose', {
+        scenes: Array.isArray(args.scenes) ? args.scenes.map(String) : [],
+        narration: args.narration ? String(args.narration) : undefined,
+        voice_style: args.voice_style ? String(args.voice_style) : undefined,
+        mode: args.mode ? String(args.mode) : undefined,
+        size: args.size ? String(args.size) : undefined,
+      });
+      const sec = ((r.elapsed_ms || 0) / 1000).toFixed(1);
+      return `Video generated (${r.width}x${r.height}, ${r.duration_s}s, ${r.scenes} scenes${r.has_audio ? ' + audio' : ''}, ${sec}s)\nURL: ${r.url}\nInclude this link in your response so the video player renders: [Watch video](${r.url})`;
     }
     if (tc.name === 'generate_video') {
       const r = await studioFetch('POST', '/studio/v1/video/generate', {
@@ -2613,7 +2645,7 @@ async function runWebTools(thread, msg) {
   const allowed = (name) => (
     name === 'generate_image' ? imgActive()
     : name === 'generate_audio' ? audioActive()
-    : name === 'generate_video' ? videoActive()
+    : (name === 'generate_video' || name === 'compose_story_video') ? videoActive()
     : webActive() && WEB_TOOL_NAMES.has(name)
   );
   const calls = (v.toolCalls || []).filter((tc) => allowed(tc.name) && tc.id && !hasToolResult(thread, tc.id, msg));
@@ -2625,7 +2657,7 @@ async function runWebTools(thread, msg) {
   if (rounds > WEB_MAX_ROUNDS) { toast('Built-in tools stopped after ' + WEB_MAX_ROUNDS + ' rounds', 'error'); return; }
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
-  const hasVid = calls.some((tc) => tc.name === 'generate_video');
+  const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
   $('live-tps-pill').textContent = hasVid ? 'generating video…' : (hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…'));
   calls.forEach((tc) => web.running.add(tc.id));
   renderMessages();
@@ -4756,7 +4788,7 @@ function webActivityDom(thread, msg, calls, streaming) {
   const label = el('span', 't-label');
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
-  const hasVid = calls.some((tc) => tc.name === 'generate_video');
+  const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
   sum.append(icon(hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search')), 'i sm'), label, icon('chev', 'i sm chev'));
   const list = el('div', 'web-steps');
   let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, videos = 0, reading = false, generating = false, speaking = false, filming = false;
@@ -4770,12 +4802,15 @@ function webActivityDom(thread, msg, calls, streaming) {
       if (tc.name === 'web_fetch') reading = true;
       if (tc.name === 'generate_image') generating = true;
       if (tc.name === 'generate_audio') speaking = true;
-      if (tc.name === 'generate_video') filming = true;
+      if (tc.name === 'generate_video' || tc.name === 'compose_story_video') filming = true;
     }
     const step = el('div', 'web-step');
-    if (tc.name === 'generate_video') {
+    if (tc.name === 'generate_video' || tc.name === 'compose_story_video') {
       videos++;
-      const shortP = String(args.prompt || '…').slice(0, 120) + ((args.prompt || '').length > 120 ? '…' : '');
+      const rawDesc = tc.name === 'compose_story_video'
+        ? ((Array.isArray(args.scenes) ? args.scenes.length + ' scenes' : 'Story video') + (args.narration ? ' + VO' : ''))
+        : String(args.prompt || '…');
+      const shortP = rawDesc.slice(0, 120) + (rawDesc.length > 120 ? '…' : '');
       step.append(icon('video', 'i sm'), el('span', null, shortP));
       const um = res && !failed ? (res.content || '').match(/URL:\s*(\/studio\/v1\/video\/[a-zA-Z0-9._-]+\.mp4)/) : null;
       const metaM = res && !failed ? (res.content || '').match(/^Video generated \(([^)]+)\)/) : null;
@@ -5209,7 +5244,7 @@ function buildRequestBody(thread, upto) {
     ...(webActive() ? WEB_TOOLS : []),
     ...(imgActive() ? [IMAGE_TOOL] : []),
     ...(audioActive() ? [AUDIO_TOOL] : []),
-    ...(videoActive() ? [VIDEO_TOOL] : []),
+    ...(videoActive() ? [VIDEO_TOOL, COMPOSE_VIDEO_TOOL] : []),
   ];
   const builtInNames = new Set(builtIn.map((t) => t.function?.name));
   const allTools = builtIn.length ? [...userTools.filter((t) => !builtInNames.has(t.function?.name)), ...builtIn] : userTools;

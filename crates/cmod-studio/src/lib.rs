@@ -167,6 +167,7 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/audio/{file}", get(audio::serve))
         .route("/studio/v1/video/status", get(video::status))
         .route("/studio/v1/video/generate", post(video::generate))
+        .route("/studio/v1/video/compose", post(video::compose))
         .route("/studio/v1/video/{file}", get(video::serve))
         .route("/studio/v1/extract", post(docs::extract))
         .route("/studio/vendor/{*path}", get(vendor::serve))
