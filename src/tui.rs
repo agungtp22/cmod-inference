@@ -508,15 +508,19 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
                         .checked_div(tm.active_prompt_total)
                         .unwrap_or(0)
                         .min(100);
+                    let ptps = if tm.prefill_speed_tps > 0.0 { tm.prefill_speed_tps } else { tm.active_speed_tps };
                     (
-                        format!("Reading prompt · {pct}% · {:.1} tok/s", tm.active_speed_tps),
+                        format!("Reading prompt · {pct}% · {ptps:.1} tok/s"),
                         th.progress,
                     )
                 }
-                "generating" => (
-                    format!("Generating · {:.1} tok/s", tm.active_speed_tps),
-                    th.accent,
-                ),
+                "generating" => {
+                    let dtps = if tm.decode_speed_tps > 0.0 { tm.decode_speed_tps } else { tm.active_speed_tps };
+                    (
+                        format!("Generating · {dtps:.1} tok/s"),
+                        th.accent,
+                    )
+                }
                 "queued" => ("Queued".to_string(), th.warn),
                 "error" => ("Error".to_string(), th.error),
                 _ => ("Idle · Ready".to_string(), th.accent),
@@ -649,7 +653,7 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
     // 1. Model state banner
     draw_model_state_bar(f, app, st, vertical[0]);
 
-    // 2. Metric cards Row 1 (Speed, GPU load, VRAM, GPU temp)
+    // 2. Metric cards Row 1 (Decode, Prefill, GPU load, VRAM)
     let r1 = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -660,21 +664,42 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
         ])
         .split(vertical[1]);
 
-    let speed_val = tm.map(|t| t.active_speed_tps).unwrap_or(0.0);
-    let speed_sub = tm
-        .map(|t| t.speed_phase.as_str())
+    let dec_val = tm.map(|t| t.decode_speed_tps).unwrap_or(0.0);
+    let dec_sub = tm
+        .map(|t| t.decode_speed_state.as_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or("idle")
         .to_string();
-    let speed_hist: Vec<u64> = tm
-        .map(|t| t.history.speed_tps.iter().map(|v| (*v * 10.0) as u64).collect())
+    let dec_hist: Vec<u64> = tm
+        .map(|t| t.history.decode_tps.iter().map(|v| (*v * 10.0) as u64).collect())
         .unwrap_or_default();
     draw_metric_card(
         f,
         r1[0],
-        "Speed",
-        &format!("{speed_val:.1} tok/s"),
-        &speed_sub,
-        &speed_hist,
+        "Decode",
+        &format!("{dec_val:.1} tok/s"),
+        &dec_sub,
+        &dec_hist,
+        None,
+        th,
+    );
+
+    let pre_val = tm.map(|t| t.prefill_speed_tps).unwrap_or(0.0);
+    let pre_sub = tm
+        .map(|t| t.prefill_speed_state.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("idle")
+        .to_string();
+    let pre_hist: Vec<u64> = tm
+        .map(|t| t.history.prefill_tps.iter().map(|v| (*v * 10.0) as u64).collect())
+        .unwrap_or_default();
+    draw_metric_card(
+        f,
+        r1[1],
+        "Prefill",
+        &format!("{pre_val:.1} tok/s"),
+        &pre_sub,
+        &pre_hist,
         None,
         th,
     );
@@ -694,7 +719,7 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
         .unwrap_or_default();
     draw_metric_card(
         f,
-        r1[1],
+        r1[2],
         "GPU load",
         &gpu_label,
         &gpu_name,
@@ -717,7 +742,7 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
         .unwrap_or_default();
     draw_metric_card(
         f,
-        r1[2],
+        r1[3],
         "VRAM",
         &format!("{:.1} / {:.0} GB", vram_used_mb as f64 / 1024.0, vram_total_mb as f64 / 1024.0),
         &format!("RSS {rss_gb:.1} GB · {kv_hits} KV hits"),
@@ -726,22 +751,7 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
         th,
     );
 
-    let temp_label = tm
-        .and_then(|t| t.system.gpu_temp_c)
-        .map(|t| format!("{t:.0} °C"))
-        .unwrap_or_else(|| "-- °C".to_string());
-    draw_metric_card(
-        f,
-        r1[3],
-        "GPU temp",
-        &temp_label,
-        &format!("kv_quant: {}", st.kv_cache_quant),
-        &[],
-        None,
-        th,
-    );
-
-    // 3. Metric cards Row 2 (Power, Memory/PCIe, CPU, Disk read)
+    // 3. Metric cards Row 2 (GPU temp, Power, CPU, Disk read)
     let r2 = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -752,6 +762,21 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
         ])
         .split(vertical[2]);
 
+    let temp_label = tm
+        .and_then(|t| t.system.gpu_temp_c)
+        .map(|t| format!("{t:.0} °C"))
+        .unwrap_or_else(|| "-- °C".to_string());
+    draw_metric_card(
+        f,
+        r2[0],
+        "GPU temp",
+        &temp_label,
+        &format!("kv_quant: {} · {}", st.kv_cache_quant, st.backend.kind),
+        &[],
+        None,
+        th,
+    );
+
     let power_label = tm
         .and_then(|t| t.system.gpu_power_w)
         .map(|w| format!("{w:.0} W"))
@@ -760,26 +785,10 @@ fn draw_overview(f: &mut Frame, app: &TuiApp, area: Rect) {
     let total_slots = tm.map(|t| t.slots.len()).unwrap_or(st.scheduler.interactive_slots);
     draw_metric_card(
         f,
-        r2[0],
+        r2[1],
         "Power",
         &power_label,
         &format!("slots {active_slots}/{total_slots} · done {}", st.scheduler.total_completed),
-        &[],
-        None,
-        th,
-    );
-
-    let unified = tm.map(|t| t.system.unified_memory).unwrap_or(false);
-    draw_metric_card(
-        f,
-        r2[1],
-        "PCIe",
-        if unified { "not used" } else { "discrete" },
-        if unified {
-            "memory is shared"
-        } else {
-            &st.backend.kind
-        },
         &[],
         None,
         th,
@@ -886,13 +895,13 @@ fn draw_model_state_bar(f: &mut Frame, app: &TuiApp, st: &StatusResponse, area: 
                 let total = tm.active_prompt_total.max(1);
                 let proc = tm.active_prompt_processed.min(total);
                 let r = proc as f64 / total as f64;
+                let ptps = if tm.prefill_speed_tps > 0.0 { tm.prefill_speed_tps } else { tm.active_speed_tps };
                 (
                     format!(
-                        "{} / {} tokens · {:.0}% · {:.1} tok/s",
+                        "{} / {} tokens · {:.0}% · prefill {ptps:.1} tok/s",
                         fmt_commas(proc),
                         fmt_commas(total),
                         r * 100.0,
-                        tm.active_speed_tps
                     ),
                     r,
                     th.progress,
@@ -902,11 +911,16 @@ fn draw_model_state_bar(f: &mut Frame, app: &TuiApp, st: &StatusResponse, area: 
                 let total = tm.context_total.max(1);
                 let used = (tm.active_prompt_total + tm.active_output_tokens).min(total);
                 let r = (used as f64 / total as f64).clamp(0.05, 1.0);
+                let dtps = if tm.decode_speed_tps > 0.0 { tm.decode_speed_tps } else { tm.active_speed_tps };
+                let pre = if tm.prefill_speed_tps > 0.0 {
+                    format!(" · prefill {:.0} tok/s", tm.prefill_speed_tps)
+                } else {
+                    String::new()
+                };
                 (
                     format!(
-                        "{} out tokens · {:.1} tok/s",
+                        "{} out tokens · decode {dtps:.1} tok/s{pre}",
                         fmt_commas(tm.active_output_tokens),
-                        tm.active_speed_tps
                     ),
                     r,
                     th.accent,
@@ -1331,7 +1345,7 @@ fn draw_serving(f: &mut Frame, app: &TuiApp, area: Rect) {
         .split(area);
 
     let header = Row::new(vec![
-        "SLOT", "STATE", "LANE", "MODEL", "PROMPT", "OUTPUT", "CTX USED", "LIVE TOK/S", "PREFIX",
+        "SLOT", "STATE", "LANE", "MODEL", "PROMPT", "OUTPUT", "CTX USED", "PREFILL", "DECODE", "PREFIX",
     ])
     .style(Style::default().fg(th.accent).add_modifier(Modifier::BOLD));
 
@@ -1355,11 +1369,18 @@ fn draw_serving(f: &mut Frame, app: &TuiApp, area: Rect) {
                 Cell::from(format!("{}/{}", s.prompt_processed, s.prompt_tokens)),
                 Cell::from(s.output_tokens.to_string()),
                 Cell::from(format!("{} ({ctx_pct}%)", fmt_k(s.context_used))),
-                Cell::from(if s.live_tps > 0.0 {
-                    format!("{:.1}", s.live_tps)
+                Cell::from(if s.prefill_tps > 0.0 {
+                    format!("{:.0} t/s", s.prefill_tps)
                 } else {
                     "--".to_string()
-                }),
+                })
+                .style(Style::default().fg(if s.prefill_tps > 0.0 { th.progress } else { th.muted })),
+                Cell::from(if s.decode_tps > 0.0 {
+                    format!("{:.1} t/s", s.decode_tps)
+                } else {
+                    "--".to_string()
+                })
+                .style(Style::default().fg(if s.decode_tps > 0.0 { th.accent } else { th.muted })),
                 Cell::from(s.last_prefix.clone().unwrap_or_else(|| "-".to_string()))
                     .style(Style::default().fg(th.muted)),
             ]));
@@ -1369,15 +1390,16 @@ fn draw_serving(f: &mut Frame, app: &TuiApp, area: Rect) {
     let slot_table = Table::new(
         slot_rows,
         [
-            Constraint::Length(6),
+            Constraint::Length(5),
             Constraint::Length(11),
+            Constraint::Length(11),
+            Constraint::Min(12),
             Constraint::Length(12),
-            Constraint::Min(14),
-            Constraint::Length(13),
-            Constraint::Length(8),
-            Constraint::Length(13),
+            Constraint::Length(7),
+            Constraint::Length(12),
             Constraint::Length(11),
-            Constraint::Length(11),
+            Constraint::Length(10),
+            Constraint::Length(10),
         ],
     )
     .header(header)

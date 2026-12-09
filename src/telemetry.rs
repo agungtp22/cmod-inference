@@ -28,6 +28,12 @@ pub struct SlotTelemetry {
     pub output_tokens: u64,
     pub context_used: u64,
     pub live_tps: f64,
+    #[serde(default)]
+    pub prefill_tps: f64,
+    #[serde(default)]
+    pub decode_tps: f64,
+    #[serde(default)]
+    pub prefill_ms: u64,
     pub last_prefix: Option<String>,
     pub started_at_ms: Option<u64>,
 }
@@ -46,6 +52,9 @@ impl SlotTelemetry {
             output_tokens: 0,
             context_used: 0,
             live_tps: 0.0,
+            prefill_tps: 0.0,
+            decode_tps: 0.0,
+            prefill_ms: 0,
             last_prefix: None,
             started_at_ms: None,
         }
@@ -120,6 +129,10 @@ pub struct GpuMetrics {
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryHistory {
     pub speed_tps: Vec<f64>,
+    #[serde(default)]
+    pub prefill_tps: Vec<f64>,
+    #[serde(default)]
+    pub decode_tps: Vec<f64>,
     pub gpu_load_pct: Vec<f32>,
     pub vram_used_mb: Vec<u64>,
     pub cpu_load_pct: Vec<f32>,
@@ -135,6 +148,14 @@ pub struct TelemetrySnapshot {
     pub model_state: String,
     pub active_speed_tps: f64,
     pub speed_phase: String,
+    #[serde(default)]
+    pub prefill_speed_tps: f64,
+    #[serde(default)]
+    pub prefill_speed_state: String,
+    #[serde(default)]
+    pub decode_speed_tps: f64,
+    #[serde(default)]
+    pub decode_speed_state: String,
     pub active_prompt_processed: u64,
     pub active_prompt_total: u64,
     pub active_output_tokens: u64,
@@ -158,6 +179,10 @@ struct TelemetryInner {
     logs: VecDeque<TelemetryLogEntry>,
     system: SystemMetrics,
     speed_history: VecDeque<f64>,
+    prefill_history: VecDeque<f64>,
+    decode_history: VecDeque<f64>,
+    period_prefill_peak: f64,
+    period_decode_peak: f64,
     gpu_history: VecDeque<f32>,
     gpu_history_per: Vec<VecDeque<f32>>,
     vram_history: VecDeque<u64>,
@@ -239,6 +264,10 @@ impl TelemetryStore {
                 logs,
                 system: initial_system,
                 speed_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
+                prefill_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
+                decode_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
+                period_prefill_peak: 0.0,
+                period_decode_peak: 0.0,
                 gpu_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
                 gpu_history_per: Vec::new(),
                 vram_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
@@ -290,19 +319,32 @@ impl TelemetryStore {
             slot.output_tokens = 0;
             slot.context_used = prompt_tokens;
             slot.live_tps = 0.0;
+            slot.prefill_tps = 0.0;
+            slot.decode_tps = 0.0;
+            slot.prefill_ms = 0;
             slot.started_at_ms = Some(now_ms());
         }
     }
 
     pub fn update_slot_prefill(&self, slot_idx: usize, processed_tokens: u64, live_prefill_tps: f64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let mut peak = 0.0_f64;
         if let Some(slot) = g.slots.get_mut(slot_idx) {
             slot.state = "reading".to_string();
             slot.prompt_processed = processed_tokens;
             slot.context_used = processed_tokens.max(slot.context_used);
+            if let Some(t0) = slot.started_at_ms {
+                slot.prefill_ms = now.saturating_sub(t0);
+            }
             if live_prefill_tps.is_finite() && live_prefill_tps > 0.0 {
                 slot.live_tps = live_prefill_tps;
+                slot.prefill_tps = live_prefill_tps;
+                peak = live_prefill_tps;
             }
+        }
+        if peak > g.period_prefill_peak {
+            g.period_prefill_peak = peak;
         }
     }
 
@@ -314,14 +356,40 @@ impl TelemetryStore {
         context_used: u64,
     ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let mut dec_peak = 0.0_f64;
+        let mut pre_peak = 0.0_f64;
         if let Some(slot) = g.slots.get_mut(slot_idx) {
+            if slot.state != "generating" {
+                if let Some(t0) = slot.started_at_ms {
+                    let ms = now.saturating_sub(t0).max(1);
+                    if slot.prefill_ms == 0 {
+                        slot.prefill_ms = ms;
+                    }
+                    if slot.prefill_tps <= 0.0 {
+                        let uncached = slot.prompt_tokens.saturating_sub(slot.cached_tokens);
+                        if uncached > 0 {
+                            slot.prefill_tps = (uncached as f64) * 1000.0 / (slot.prefill_ms as f64);
+                            pre_peak = slot.prefill_tps;
+                        }
+                    }
+                }
+            }
             slot.state = "generating".to_string();
             slot.prompt_processed = slot.prompt_tokens;
             slot.output_tokens = output_tokens;
             slot.context_used = context_used;
             if live_decode_tps.is_finite() && live_decode_tps > 0.0 {
                 slot.live_tps = live_decode_tps;
+                slot.decode_tps = live_decode_tps;
+                dec_peak = live_decode_tps;
             }
+        }
+        if pre_peak > g.period_prefill_peak {
+            g.period_prefill_peak = pre_peak;
+        }
+        if dec_peak > g.period_decode_peak {
+            g.period_decode_peak = dec_peak;
         }
     }
 
@@ -336,6 +404,9 @@ impl TelemetryStore {
             slot.state = "idle".to_string();
             slot.request_id = None;
             slot.live_tps = 0.0;
+            slot.prefill_tps = 0.0;
+            slot.decode_tps = 0.0;
+            slot.prefill_ms = 0;
             slot.context_used = retained_context_tokens;
             if let Some(p) = last_prefix.filter(|s| !s.is_empty()) {
                 let short: String = p.chars().take(10).collect();
@@ -379,6 +450,12 @@ impl TelemetryStore {
             },
             MAX_LOGS,
         );
+        if rec.prefill_tps.is_finite() && rec.prefill_tps > g.period_prefill_peak {
+            g.period_prefill_peak = rec.prefill_tps;
+        }
+        if rec.decode_tps.is_finite() && rec.decode_tps > g.period_decode_peak {
+            g.period_decode_peak = rec.decode_tps;
+        }
         if g.recent_requests.len() >= MAX_RECENT_REQUESTS {
             g.recent_requests.pop_back();
         }
@@ -388,6 +465,11 @@ impl TelemetryStore {
     pub fn record_system_sample(&self, sample: SystemMetrics) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let active_speed = compute_active_speed(&g.slots, &g.recent_requests).0;
+        let (live_prefill, live_decode) = compute_live_split_speeds(&g.slots);
+        let sample_prefill = if live_prefill > 0.0 { live_prefill } else { g.period_prefill_peak };
+        let sample_decode = if live_decode > 0.0 { live_decode } else { g.period_decode_peak };
+        g.period_prefill_peak = 0.0;
+        g.period_decode_peak = 0.0;
         let gpu_pct = sample.gpu_load_pct.unwrap_or(0.0);
         let vram_mb = sample.vram_used_mb.unwrap_or(sample.process_rss_mb);
         let cpu_pct = sample.cpu_load_pct;
@@ -402,6 +484,8 @@ impl TelemetryStore {
             push_capped(h, v, MAX_HISTORY_POINTS);
         }
         push_capped(&mut g.speed_history, active_speed, MAX_HISTORY_POINTS);
+        push_capped(&mut g.prefill_history, sample_prefill, MAX_HISTORY_POINTS);
+        push_capped(&mut g.decode_history, sample_decode, MAX_HISTORY_POINTS);
         push_capped(&mut g.gpu_history, gpu_pct, MAX_HISTORY_POINTS);
         push_capped(&mut g.vram_history, vram_mb, MAX_HISTORY_POINTS);
         push_capped(&mut g.cpu_history, cpu_pct, MAX_HISTORY_POINTS);
@@ -411,6 +495,8 @@ impl TelemetryStore {
     pub fn snapshot(&self, total_queued: usize) -> TelemetrySnapshot {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (active_speed_tps, speed_phase) = compute_active_speed(&g.slots, &g.recent_requests);
+        let (prefill_speed_tps, prefill_speed_state, decode_speed_tps, decode_speed_state) =
+            compute_split_speeds(&g.slots, &g.recent_requests);
 
         let reading_slot = g.slots.iter().find(|s| s.state == "reading");
         let generating_slot = g.slots.iter().find(|s| s.state == "generating");
@@ -449,6 +535,10 @@ impl TelemetryStore {
             model_state,
             active_speed_tps,
             speed_phase,
+            prefill_speed_tps,
+            prefill_speed_state,
+            decode_speed_tps,
+            decode_speed_state,
             active_prompt_processed,
             active_prompt_total,
             active_output_tokens,
@@ -461,6 +551,8 @@ impl TelemetryStore {
             system: g.system.clone(),
             history: TelemetryHistory {
                 speed_tps: g.speed_history.iter().copied().collect(),
+                prefill_tps: g.prefill_history.iter().copied().collect(),
+                decode_tps: g.decode_history.iter().copied().collect(),
                 gpu_load_pct: g.gpu_history.iter().copied().collect(),
                 vram_used_mb: g.vram_history.iter().copied().collect(),
                 cpu_load_pct: g.cpu_history.iter().copied().collect(),
@@ -592,6 +684,71 @@ pub fn make_request_record(
         duration_ms,
         stop_reason: stop_reason.to_string(),
     }
+}
+
+fn compute_live_split_speeds(slots: &[SlotTelemetry]) -> (f64, f64) {
+    let mut prefill_sum = 0.0;
+    let mut decode_sum = 0.0;
+    for s in slots {
+        if s.state == "reading" {
+            prefill_sum += if s.prefill_tps > 0.0 { s.prefill_tps } else { s.live_tps };
+        } else if s.state == "generating" {
+            decode_sum += if s.decode_tps > 0.0 { s.decode_tps } else { s.live_tps };
+        }
+    }
+    (prefill_sum, decode_sum)
+}
+
+fn compute_split_speeds(
+    slots: &[SlotTelemetry],
+    recent: &VecDeque<RequestRecord>,
+) -> (f64, String, f64, String) {
+    let mut reading_n = 0usize;
+    let mut reading_sum = 0.0;
+    let mut gen_n = 0usize;
+    let mut gen_sum = 0.0;
+    let mut active_req_prefill = 0.0;
+    for s in slots {
+        if s.state == "reading" {
+            reading_n += 1;
+            reading_sum += if s.prefill_tps > 0.0 { s.prefill_tps } else { s.live_tps };
+        } else if s.state == "generating" {
+            gen_n += 1;
+            gen_sum += if s.decode_tps > 0.0 { s.decode_tps } else { s.live_tps };
+            if s.prefill_tps > active_req_prefill {
+                active_req_prefill = s.prefill_tps;
+            }
+        }
+    }
+    let (prefill_tps, prefill_state) = if reading_n > 0 {
+        let lbl = if reading_n > 1 {
+            format!("reading · {reading_n} slots")
+        } else {
+            "reading".to_string()
+        };
+        (reading_sum, lbl)
+    } else if active_req_prefill > 0.0 {
+        (active_req_prefill, "active req".to_string())
+    } else if let Some(last) = recent.iter().find(|r| r.prefill_tps > 0.0) {
+        (last.prefill_tps, "last request".to_string())
+    } else {
+        (0.0, "idle".to_string())
+    };
+
+    let (decode_tps, decode_state) = if gen_n > 0 {
+        let lbl = if gen_n > 1 {
+            format!("generating · {gen_n} slots")
+        } else {
+            "generating".to_string()
+        };
+        (gen_sum, lbl)
+    } else if let Some(last) = recent.iter().find(|r| r.decode_tps > 0.0) {
+        (last.decode_tps, "last request".to_string())
+    } else {
+        (0.0, "idle".to_string())
+    };
+
+    (prefill_tps, prefill_state, decode_tps, decode_state)
 }
 
 fn compute_active_speed(
@@ -789,5 +946,35 @@ mod tests {
         });
         assert_eq!(p.gpu_load_pct, Some(49.5));
         assert_eq!(p.gpu_power_w, Some(370.2));
+    }
+
+    #[test]
+    fn split_prefill_and_decode_tracks_multi_slot_independently() {
+        let mut s0 = SlotTelemetry::new(0);
+        s0.state = "reading".into();
+        s0.prefill_tps = 3500.0;
+        let mut s1 = SlotTelemetry::new(1);
+        s1.state = "generating".into();
+        s1.prefill_tps = 2800.0;
+        s1.decode_tps = 215.5;
+        let slots = vec![s0, s1];
+        let recent = VecDeque::new();
+
+        let (pre, pre_st, dec, dec_st) = compute_split_speeds(&slots, &recent);
+        assert_eq!(pre, 3500.0);
+        assert_eq!(pre_st, "reading");
+        assert_eq!(dec, 215.5);
+        assert_eq!(dec_st, "generating");
+
+        // When slot 0 finishes prefill and moves to generating, decode sums both slots
+        // while prefill reports the active request's prefill speed.
+        let mut slots2 = slots;
+        slots2[0].state = "generating".into();
+        slots2[0].decode_tps = 190.0;
+        let (pre2, pre_st2, dec2, dec_st2) = compute_split_speeds(&slots2, &recent);
+        assert_eq!(pre2, 3500.0);
+        assert_eq!(pre_st2, "active req");
+        assert!((dec2 - 405.5).abs() < 1e-6);
+        assert_eq!(dec_st2, "generating · 2 slots");
     }
 }

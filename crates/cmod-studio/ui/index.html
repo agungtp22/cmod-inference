@@ -1473,11 +1473,11 @@ Cara mengganti kata sandi akun saya</textarea>
                   <thead>
                     <tr>
                       <th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th>
-                      <th class="num">Output</th><th class="num">Tok/s</th><th class="num">Duration</th>
+                      <th class="num">Output</th><th class="num">Prefill</th><th class="num">Decode</th><th class="num">Duration</th>
                     </tr>
                   </thead>
                   <tbody id="monitor-requests-body">
-                    <tr><td colspan="7" class="muted">No requests yet.</td></tr>
+                    <tr><td colspan="8" class="muted">No requests yet.</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -5350,8 +5350,8 @@ function setStateChip(st) {
 
 // Stat tiles with interactive sparklines (built once, updated in place)
 const TILE_DEFS = [
-  ['speed', 'Speed'], ['gpu', 'GPU load'], ['vram', 'VRAM'], ['temp', 'GPU temp'],
-  ['power', 'Power'], ['pcie', 'Memory bus'], ['cpu', 'CPU'], ['disk', 'Disk read'],
+  ['decode', 'Decode'], ['prefill', 'Prefill'], ['gpu', 'GPU load'], ['vram', 'VRAM'],
+  ['temp', 'GPU temp'], ['power', 'Power'], ['cpu', 'CPU'], ['disk', 'Disk read'],
 ];
 function buildTiles() {
   const grid = $('monitor-cards');
@@ -5490,15 +5490,18 @@ async function pollStatus() {
       const total = Math.max(1, tm.activePromptTotal || 1);
       const proc = Math.min(total, tm.activePromptProcessed || 0);
       const pct = Math.round((proc / total) * 100);
+      const ptps = tm.prefillSpeedTps || tm.activeSpeedTps || 0;
       stateBar.className = 'progress-fill reading';
       stateBar.style.width = pct + '%';
-      stateMeta.textContent = `${fmtInt(proc)} / ${fmtInt(total)} tokens · ${pct}%`;
+      stateMeta.textContent = `${fmtInt(proc)} / ${fmtInt(total)} tokens · ${pct}% · prefill ${ptps.toFixed(0)} tok/s`;
     } else if (modelState === 'generating' && tm) {
       const total = Math.max(1, tm.contextTotal || s.maxModelLen || 1);
       const used = Math.min(total, (tm.activePromptTotal || 0) + (tm.activeOutputTokens || 0));
+      const dtps = tm.decodeSpeedTps || tm.activeSpeedTps || 0;
+      const ptps = tm.prefillSpeedTps || 0;
       stateBar.className = 'progress-fill';
       stateBar.style.width = Math.max(5, Math.round((used / total) * 100)) + '%';
-      stateMeta.textContent = `${fmtInt(tm.activeOutputTokens)} out tokens · ${(tm.activeSpeedTps || 0).toFixed(1)} tok/s`;
+      stateMeta.textContent = `${fmtInt(tm.activeOutputTokens)} out tokens · decode ${dtps.toFixed(1)} tok/s` + (ptps > 0 ? ` · prefill ${ptps.toFixed(0)} tok/s` : '');
     } else {
       stateBar.className = 'progress-fill';
       stateBar.style.width = '0%';
@@ -5517,12 +5520,12 @@ async function pollStatus() {
     const gpuNameShort = (sys.gpuName || hw.recommendedBackend || '').replace('Apple Silicon GPU (', '').replace(')', '');
     const f1 = (u) => (x) => x.toFixed(1) + ' ' + u;
     const f0 = (u) => (x) => Math.round(x) + ' ' + u;
-    updateTile('speed', (tm?.activeSpeedTps || 0).toFixed(1), 'tok/s', tm?.speedPhase || 'idle', hist.speedTps, null, f1('tok/s'));
+    updateTile('decode', (tm?.decodeSpeedTps || 0).toFixed(1), 'tok/s', tm?.decodeSpeedState || 'idle', hist.decodeTps, null, f1('tok/s'));
+    updateTile('prefill', (tm?.prefillSpeedTps || 0).toFixed(0), 'tok/s', tm?.prefillSpeedState || 'idle', hist.prefillTps, null, f0('tok/s'));
     updateTile('gpu', sys.gpuLoadPct != null ? String(Math.round(sys.gpuLoadPct)) : '--', '%', gpuNameShort || s.backend?.kind || '', hist.gpuLoadPct, 100, f0('%'));
     updateTile('vram', vramUsedGb, '/ ' + vramTotGb + ' GB', `RSS ${rssGb} GB · ${fmtInt(hits)} KV hits`, hist.vramUsedMb, vramTotMb, (x) => (x / 1024).toFixed(1) + ' GB');
-    updateTile('temp', sys.gpuTempC != null ? String(Math.round(sys.gpuTempC)) : '--', '°C', `kv_quant: ${s.kvCacheQuant || '-'}`, [], null);
+    updateTile('temp', sys.gpuTempC != null ? String(Math.round(sys.gpuTempC)) : '--', '°C', `kv_quant: ${s.kvCacheQuant || '-'} · ${s.backend?.kind || ''}`, [], null);
     updateTile('power', sys.gpuPowerW != null ? String(Math.round(sys.gpuPowerW)) : '--', 'W', `slots ${activeSlots}/${totalSlots} · done ${fmtInt(sc.totalCompleted)}`, [], null);
-    updateTile('pcie', sys.unifiedMemory ? 'unified' : 'PCIe', '', sys.unifiedMemory ? 'CPU and GPU share memory' : 'discrete GPU · ' + (s.backend?.kind || ''), [], null);
     updateTile('cpu', String(Math.round(sys.cpuLoadPct || 0)), '%', `${sys.cpuCores || hw.cpuCores || 1} cores`, hist.cpuLoadPct, 100, f0('%'));
     updateTile('disk', (sys.diskReadMbps || 0).toFixed(1), 'MB/s', `write ${(sys.diskWriteMbps || 0).toFixed(1)} MB/s`, hist.diskReadMbps, null, f1('MB/s'));
 
@@ -5571,7 +5574,20 @@ async function pollStatus() {
       const d = el('span', 'dot');
       d.style.background = sl.state === 'generating' ? 'var(--ok)' : sl.state === 'reading' ? 'var(--brand)' : 'var(--border-strong)';
       left.append(d, `#${sl.slot} ${sl.state}`);
-      row.append(left, el('span', 'muted', `ctx ${fmtInt(sl.contextUsed)}` + (sl.liveTps > 0 ? ` · ${sl.liveTps.toFixed(1)} tok/s` : '')));
+      const right = el('span', 'mono');
+      right.style.cssText = 'display:inline-flex;gap:8px;align-items:center;font-size:11.5px;flex-wrap:wrap';
+      right.append(el('span', 'muted', `ctx ${fmtInt(sl.contextUsed)}`));
+      if (sl.prefillTps > 0) {
+        const p = el('span', null, `pre ${sl.prefillTps.toFixed(0)} t/s`);
+        p.style.color = 'var(--brand)';
+        right.append(p);
+      }
+      if (sl.decodeTps > 0) {
+        const dec = el('span', null, `dec ${sl.decodeTps.toFixed(1)} t/s`);
+        dec.style.color = 'var(--ok)';
+        right.append(dec);
+      }
+      row.append(left, right);
       slotsEl.append(row);
     }
 
@@ -5583,7 +5599,7 @@ async function pollStatus() {
     if (!reqs.length) {
       const tr = el('tr');
       const td = el('td', 'muted', 'No completed requests yet.');
-      td.colSpan = 7;
+      td.colSpan = 8;
       tr.append(td);
       tbody.append(tr);
     } else {
@@ -5596,15 +5612,17 @@ async function pollStatus() {
         stTd.append(tag);
         tr.append(el('td', 'muted', r.timeLabel || '--'), stTd);
         const cells = [
-          [fmtInt(r.promptTokens), ''],
-          [fmtInt(r.reusedTokens), r.reusedTokens > 0 ? 'var(--ok)' : 'var(--muted)'],
-          [fmtInt(r.outputTokens), ''],
-          [r.decodeTps > 0 ? r.decodeTps.toFixed(1) : '--', ''],
-          [((r.durationMs || 0) / 1000).toFixed(1) + ' s', 'var(--muted)'],
+          [fmtInt(r.promptTokens), '', ''],
+          [fmtInt(r.reusedTokens), r.reusedTokens > 0 ? 'var(--ok)' : 'var(--muted)', ''],
+          [fmtInt(r.outputTokens), '', ''],
+          [r.prefillTps > 0 ? r.prefillTps.toFixed(0) + ' t/s' : '--', r.prefillTps > 0 ? 'var(--brand)' : 'var(--muted)', r.prefillMs > 0 ? `Prefill ${fmtInt(r.prefillMs)} ms` : ''],
+          [r.decodeTps > 0 ? r.decodeTps.toFixed(1) + ' t/s' : '--', r.decodeTps > 0 ? 'var(--ok)' : 'var(--muted)', ''],
+          [((r.durationMs || 0) / 1000).toFixed(1) + ' s', 'var(--muted)', ''],
         ];
-        for (const [txt, col] of cells) {
+        for (const [txt, col, tip] of cells) {
           const td = el('td', 'num', txt);
           if (col) td.style.color = col;
+          if (tip) td.title = tip;
           tr.append(td);
         }
         tbody.append(tr);
