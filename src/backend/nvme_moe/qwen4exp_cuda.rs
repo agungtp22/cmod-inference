@@ -229,21 +229,21 @@ mod imp {
 
     /// KV cache quantization mode (`CMOD_KV_Q8`):
     /// - `"0"` / `"f16"`: FP16 on every GPU
-    /// - `"1"` / `"all"` / `"q8"`: Q8_0 on every GPU (~47% smaller KV pool)
-    /// - default (`"auto"`): Q8_0 on GPUs with <= 20 GiB total VRAM (e.g. RTX 5080 16 GB so more
-    ///   layers fit in VRAM) and FP16 on larger GPUs / MTP block (preserves full MTP acceptance).
+    /// - `"hybrid"`: Q8_0 on GPUs with <= 20 GiB free VRAM and FP16 on larger GPUs / MTP
+    /// - default (`"1"` / `"all"` / `"q8"`): Q8_0 on every GPU (~47% smaller KV pool, ~2x KV
+    ///   bandwidth at long context, with measured identical MTP acceptance).
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum KvQ8Mode {
         Off,
         All,
-        Auto,
+        Hybrid,
     }
     fn kv_q8_mode() -> KvQ8Mode {
         static V: std::sync::OnceLock<KvQ8Mode> = std::sync::OnceLock::new();
         *V.get_or_init(|| match std::env::var("CMOD_KV_Q8").ok().as_deref().map(str::trim) {
             Some("0") | Some("f16") | Some("false") => KvQ8Mode::Off,
-            Some("1") | Some("all") | Some("q8") | Some("true") => KvQ8Mode::All,
-            _ => KvQ8Mode::Auto,
+            Some("hybrid") => KvQ8Mode::Hybrid,
+            _ => KvQ8Mode::All,
         })
     }
     fn gpu_uses_kv_q8(hp: &Qwen4Hparams, gpu_free_mb: usize, is_mtp: bool) -> bool {
@@ -253,7 +253,7 @@ mod imp {
         match kv_q8_mode() {
             KvQ8Mode::Off => false,
             KvQ8Mode::All => true,
-            KvQ8Mode::Auto => !is_mtp && gpu_free_mb < 20_000,
+            KvQ8Mode::Hybrid => !is_mtp && gpu_free_mb < 20_000,
         }
     }
 
@@ -705,20 +705,17 @@ mod imp {
         None
     }
 
-    /// Genuinely warms the lazy PLE tensor into the OS page cache in the background via sequential
-    /// `pread` into a reusable 4 MiB scratch buffer when the host has abundant free RAM
-    /// (`MemAvailable >= byte_len + 8 GiB`, `CMOD_PLE_WARM=0`: off). Uses 0 anonymous RAM beyond
-    /// the 4 MiB scratch (OS can reclaim page cache freely under pressure) and only sets `done`
-    /// once all bytes are actually resident in page cache.
+    /// Genuinely warms BOTH the OS page cache AND the process page-table entries (PTEs) for
+    /// `ple_mmap` in the background when host RAM has abundant headroom (`MemAvailable >= byte_len
+    /// + 8 GiB`, `CMOD_PLE_WARM=0`: off). Issues `MADV_WILLNEED` in 16 MiB chunks and touches 1
+    /// byte per 4 KiB page directly through `ple_mmap`, eliminating minor page faults during decode.
     fn spawn_ple_pagecache_warmup(
-        path: std::path::PathBuf,
-        abs_offset: u64,
-        byte_len: u64,
+        mm: Arc<LazyTableMmap>,
         done: Arc<std::sync::atomic::AtomicBool>,
     ) {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::FileExt;
+            let byte_len = mm.data_len as u64;
             if std::env::var("CMOD_PLE_WARM").is_ok_and(|v| v == "0") || byte_len == 0 {
                 return;
             }
@@ -728,28 +725,39 @@ mod imp {
                 return;
             }
             let _ = std::thread::Builder::new().name("cmod-ple-warm".into()).spawn(move || {
-                let Ok(f) = File::open(&path) else { return };
                 let t0 = Instant::now();
-                const CHUNK: usize = 4 << 20;
-                let mut buf = vec![0u8; CHUNK];
-                let mut off = 0u64;
-                while off < byte_len {
-                    let len = (byte_len - off).min(CHUNK as u64) as usize;
-                    if f.read_exact_at(&mut buf[..len], abs_offset + off).is_err() {
-                        return;
+                let data = mm.as_slice();
+                const CHUNK: usize = 16 << 20;
+                let mut off = 0usize;
+                let mut acc = 0u8;
+                while off < data.len() {
+                    let len = (data.len() - off).min(CHUNK);
+                    unsafe {
+                        // Prefetch next chunk asynchronously into page cache before faulting PTEs.
+                        let ptr = data.as_ptr().add(off) as *mut libc::c_void;
+                        let aligned = (ptr as usize) & !4095usize;
+                        let alen = len + ((ptr as usize) - aligned);
+                        libc::madvise(aligned as *mut libc::c_void, alen, libc::MADV_WILLNEED);
                     }
-                    off += len as u64;
+                    let mut p = off;
+                    let end = off + len;
+                    while p < end {
+                        acc ^= data[p];
+                        p += 4096;
+                    }
+                    off = end;
                 }
+                std::hint::black_box(acc);
                 done.store(true, std::sync::atomic::Ordering::Release);
                 tracing::info!(
                     gb = format!("{:.2}", byte_len as f64 / (1u64 << 30) as f64),
                     ms = t0.elapsed().as_millis() as u64,
-                    "PLE page-cache warmup selesai"
+                    "PLE page-cache + PTE warmup selesai"
                 );
             });
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (path, abs_offset, byte_len, done);
+        let _ = (mm, done);
     }
 
     struct Qwen4EngineInner {
@@ -778,7 +786,7 @@ mod imp {
         hc_head_buf: CudaSlice<u8>,
         hc_head: HcRefs,
         ple_table_info: Option<GgufTensorInfo>,
-        ple_mmap: Option<LazyTableMmap>,
+        ple_mmap: Option<Arc<LazyTableMmap>>,
         ple_warmed: Arc<std::sync::atomic::AtomicBool>,
         /// GPUs hosting at least one PLE layer (they need `ple_emb` refreshed each token).
         ple_gpus: Vec<usize>,
@@ -1650,7 +1658,7 @@ mod imp {
             let ple_warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let ple_mmap = ple_table_info.as_ref().and_then(|t| {
                 let f = shard_files.get(t.shard_idx as usize)?;
-                LazyTableMmap::open(f, t.abs_offset, t.byte_len)
+                LazyTableMmap::open(f, t.abs_offset, t.byte_len).map(Arc::new)
             });
 
             // One block `blk.{l}` of `tensors` (read from `files`) onto `gpu`. `extra` = more tensor
@@ -2044,15 +2052,8 @@ mod imp {
                 on = script_filter_on(),
                 "filter huruf non-Latin (CMOD_SCRIPT_FILTER)"
             );
-            if ple_mmap.is_some() {
-                if let Some(t) = ple_table_info.as_ref() {
-                    let shard_path = if plan.shard_paths.is_empty() {
-                        plan.path.clone()
-                    } else {
-                        plan.shard_paths.get(t.shard_idx as usize).cloned().unwrap_or_else(|| plan.path.clone())
-                    };
-                    spawn_ple_pagecache_warmup(shard_path, t.abs_offset, t.byte_len, Arc::clone(&ple_warmed));
-                }
+            if let Some(mm) = ple_mmap.as_ref() {
+                spawn_ple_pagecache_warmup(Arc::clone(mm), Arc::clone(&ple_warmed));
             }
             let inner = Arc::new(Qwen4EngineInner {
                 n_slots,
@@ -2334,7 +2335,15 @@ mod imp {
         let n_gram = hp.ple_ngram_size;
         let per_gram = hp.ple_heads_per_ngram;
         let eos = hp.ple_eos_token_id;
-        let mut ctx = vec![eos; n_gram];
+        let mut stack = [0i64; 16];
+        let mut heap = Vec::new();
+        let ctx: &mut [i64] = if n_gram <= stack.len() {
+            stack[..n_gram].fill(eos);
+            &mut stack[..n_gram]
+        } else {
+            heap.resize(n_gram, eos);
+            &mut heap
+        };
         ctx[0] = win[0];
         let mut cut = false;
         for s in 1..n_gram {
@@ -3044,7 +3053,9 @@ mod imp {
                         t1 += 1;
                     }
                     let run = (t1 - t0) as u32;
-                    if run >= QSA_ROWS_MIN && slots[r.slot].mm.is_none() && qsa_rows_on() {
+                    // Also batch MTP verify runs (run >= 2): packs 2 rows per Tensor Core MMA
+                    // (halves KV reads and QSA kernel launches on decode & prefill).
+                    if run >= 2 && slots[r.slot].mm.is_none() && qsa_rows_on() {
                         let (LayerRuntimeState::Qsa, Some(pool)) = (&slots[r.slot].layers[l], &inner.kv_pool[l]) else {
                             bail!("Mismatch runtime state untuk layer {l}");
                         };

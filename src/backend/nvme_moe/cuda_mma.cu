@@ -1455,6 +1455,227 @@ extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_q8_rows_partial(c
                             page_shift);
 }
 
+// Packed 2-row GQA-8 Tensor Core attention (dense causal, head_dim 256):
+// Packs row 2*b (pos = pos0 + 2*b, n_pos0 = pos + 1) into MMA rows 0..7 and
+// row 2*b + 1 (pos = pos0 + 2*b + 1, n_pos1 = pos + 2) into MMA rows 8..15.
+// Uses all 16 rows of m16n8k16 with ZERO extra KV cache reads and ZERO extra MMAs:
+// halves KV bandwidth and MMA count for both MTP b=2 decode and multi-row prefill!
+template <bool Q8>
+__device__ __forceinline__ void attn_gqa8_tc_body2(const float* __restrict__ q0, const float* __restrict__ q1,
+        const void* __restrict__ k_cache, const ushort* __restrict__ k_scale, const void* __restrict__ v_cache,
+        const ushort* __restrict__ v_scale, float* __restrict__ partial0, float* __restrict__ partial1,
+        uint n_head_kv, uint max_seq, uint n_pos0, uint n_pos1, uint per_split, float scale,
+        const uint* __restrict__ pt, uint page_shift) {
+    __shared__ __align__(16) ushort kv_s[4][16][AT_LDS];
+    __shared__ float s_m[4][8], s_l[4][8];
+    const uint kvh = blockIdx.x, split = blockIdx.y;
+    const uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g4 = lane >> 2, t4 = lane & 3;
+    const ushort* k16 = (const ushort*)k_cache;
+    const ushort* v16 = (const ushort*)v_cache;
+    const i8* k8 = (const i8*)k_cache;
+    const i8* v8 = (const i8*)v_cache;
+
+    uint qa0[16][2], qa1[16][2];
+    {
+        const float* qh0 = q0 + (ulong)(kvh * 8 + g4) * 256;
+        const float* qh1 = q1 + (ulong)(kvh * 8 + g4) * 256;
+        #pragma unroll
+        for (uint ks = 0; ks < 16; ks++) {
+            const float2 lo0 = *(const float2*)(qh0 + ks * 16 + 2 * t4), hi0 = *(const float2*)(qh0 + ks * 16 + 8 + 2 * t4);
+            const float2 lo1 = *(const float2*)(qh1 + ks * 16 + 2 * t4), hi1 = *(const float2*)(qh1 + ks * 16 + 8 + 2 * t4);
+            qa0[ks][0] = mm_pack(lo0.x * scale, lo0.y * scale);
+            qa0[ks][1] = mm_pack(hi0.x * scale, hi0.y * scale);
+            qa1[ks][0] = mm_pack(lo1.x * scale, lo1.y * scale);
+            qa1[ks][1] = mm_pack(hi1.x * scale, hi1.y * scale);
+        }
+    }
+    float o[32][4];
+    #pragma unroll
+    for (uint i = 0; i < 32; i++) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    float m_run0 = AT_NEG_INF, l_run0 = 0.0f;
+    float m_run1 = AT_NEG_INF, l_run1 = 0.0f;
+
+    const uint i0 = split * per_split;
+    const uint i1 = min(i0 + per_split, n_pos1);
+    const uint i1_0 = min(i1, n_pos0);
+    ushort (*tile)[AT_LDS] = kv_s[warp];
+    for (uint c0 = i0 + warp * 16; c0 < i1; c0 += 64) {
+        const uint nc1 = min(16u, i1 - c0);
+        const uint nc0 = (c0 < i1_0) ? min(16u, i1_0 - c0) : 0u;
+        ulong cells[16];
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) {
+            const uint i = c0 + min(j, nc1 - 1);
+            cells[j] = at_kv_cell(kvh, i, n_head_kv, max_seq, pt, page_shift);
+        }
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) {
+            if (Q8) {
+                const float kd = mm_h2f(k_scale[cells[j] * 8 + g4]);
+                *(uint4*)&tile[j][lane * 8] = at_q8x8_to_h8(*(const uint2*)(k8 + cells[j] * 256 + lane * 8), kd);
+            } else {
+                *(uint4*)&tile[j][lane * 8] = *(const uint4*)(k16 + cells[j] * 256 + lane * 8);
+            }
+        }
+        __syncwarp();
+        float sc[2][4];
+        #pragma unroll
+        for (uint i = 0; i < 2; i++) { sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.0f; }
+        #pragma unroll
+        for (uint ks = 0; ks < 16; ks++) {
+            uint b00, b01, b10, b11;
+            at_ldsm_x4(b00, b01, b10, b11,
+                       &tile[(lane & 7) + ((lane >> 4) & 1) * 8][ks * 16 + ((lane >> 3) & 1) * 8]);
+            mm_mma(sc[0], qa0[ks][0], qa1[ks][0], qa0[ks][1], qa1[ks][1], b00, b01);
+            mm_mma(sc[1], qa0[ks][0], qa1[ks][0], qa0[ks][1], qa1[ks][1], b10, b11);
+        }
+        const uint cid[4] = {2 * t4, 2 * t4 + 1, 8 + 2 * t4, 9 + 2 * t4};
+        // Row 0 online softmax
+        float p0[4] = {sc[0][0], sc[0][1], sc[1][0], sc[1][1]};
+        float mx0 = AT_NEG_INF;
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (cid[i] >= nc0) p0[i] = AT_NEG_INF;
+            mx0 = fmaxf(mx0, p0[i]);
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        const float m_new0 = fmaxf(m_run0, mx0);
+        const float alpha0 = (m_new0 == AT_NEG_INF || m_run0 == AT_NEG_INF) ? 0.0f : __expf(m_run0 - m_new0);
+        float ps0 = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            p0[i] = (p0[i] == AT_NEG_INF) ? 0.0f : __expf(p0[i] - m_new0);
+            ps0 += p0[i];
+        }
+        l_run0 = l_run0 * alpha0 + ps0;
+        m_run0 = m_new0;
+
+        // Row 1 online softmax
+        float p1[4] = {sc[0][2], sc[0][3], sc[1][2], sc[1][3]};
+        float mx1 = AT_NEG_INF;
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            if (cid[i] >= nc1) p1[i] = AT_NEG_INF;
+            mx1 = fmaxf(mx1, p1[i]);
+        }
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        const float m_new1 = fmaxf(m_run1, mx1);
+        const float alpha1 = (m_new1 == AT_NEG_INF || m_run1 == AT_NEG_INF) ? 0.0f : __expf(m_run1 - m_new1);
+        float ps1 = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            p1[i] = (p1[i] == AT_NEG_INF) ? 0.0f : __expf(p1[i] - m_new1);
+            ps1 += p1[i];
+        }
+        l_run1 = l_run1 * alpha1 + ps1;
+        m_run1 = m_new1;
+
+        #pragma unroll
+        for (uint i = 0; i < 32; i++) {
+            o[i][0] *= alpha0; o[i][1] *= alpha0;
+            o[i][2] *= alpha1; o[i][3] *= alpha1;
+        }
+        const uint pa0_0 = mm_pack(p0[0], p0[1]), pa2_0 = mm_pack(p0[2], p0[3]);
+        const uint pa0_1 = mm_pack(p1[0], p1[1]), pa2_1 = mm_pack(p1[2], p1[3]);
+        __syncwarp();
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) {
+            if (Q8) {
+                const float vd = mm_h2f(v_scale[cells[j] * 8 + g4]);
+                *(uint4*)&tile[j][lane * 8] = at_q8x8_to_h8(*(const uint2*)(v8 + cells[j] * 256 + lane * 8), vd);
+            } else {
+                *(uint4*)&tile[j][lane * 8] = *(const uint4*)(v16 + cells[j] * 256 + lane * 8);
+            }
+        }
+        __syncwarp();
+        #pragma unroll
+        for (uint np = 0; np < 16; np++) {
+            uint b00, b01, b10, b11;
+            at_ldsm_x4_t(b00, b01, b10, b11, &tile[(lane & 7) + ((lane >> 3) & 1) * 8][np * 16 + (lane >> 4) * 8]);
+            mm_mma(o[2 * np], pa0_0, pa0_1, pa2_0, pa2_1, b00, b01);
+            mm_mma(o[2 * np + 1], pa0_0, pa0_1, pa2_0, pa2_1, b10, b11);
+        }
+        __syncwarp();
+    }
+
+    float* os = (float*)&kv_s[0][0][0];
+    // Warp merge pass 0 -> partial0
+    l_run0 += __shfl_xor_sync(0xffffffffu, l_run0, 1);
+    l_run0 += __shfl_xor_sync(0xffffffffu, l_run0, 2);
+    if (t4 == 0) { s_m[warp][g4] = m_run0; s_l[warp][g4] = l_run0; }
+    __syncthreads();
+    #pragma unroll
+    for (uint i = 0; i < 32; i++) *(float2*)&os[warp * 2048 + g4 * 256 + i * 8 + 2 * t4] = make_float2(o[i][0], o[i][1]);
+    __syncthreads();
+    for (uint e = tid; e < 2048; e += blockDim.x) {
+        const uint h = e >> 8, d = e & 255;
+        float m = AT_NEG_INF;
+        #pragma unroll
+        for (uint w = 0; w < 4; w++) m = fmaxf(m, s_m[w][h]);
+        float a = 0.0f, l = 0.0f;
+        #pragma unroll
+        for (uint w = 0; w < 4; w++) {
+            const float wt = s_m[w][h] == AT_NEG_INF ? 0.0f : __expf(s_m[w][h] - m);
+            a += wt * os[w * 2048 + e];
+            l += wt * s_l[w][h];
+        }
+        float* out = partial0 + ((ulong)(kvh * 8 + h) * gridDim.y + split) * 258;
+        out[2 + d] = a;
+        if (d == 0) { out[0] = m; out[1] = l; }
+    }
+
+    // Warp merge pass 1 -> partial1
+    __syncthreads();
+    l_run1 += __shfl_xor_sync(0xffffffffu, l_run1, 1);
+    l_run1 += __shfl_xor_sync(0xffffffffu, l_run1, 2);
+    if (t4 == 0) { s_m[warp][g4] = m_run1; s_l[warp][g4] = l_run1; }
+    __syncthreads();
+    #pragma unroll
+    for (uint i = 0; i < 32; i++) *(float2*)&os[warp * 2048 + g4 * 256 + i * 8 + 2 * t4] = make_float2(o[i][2], o[i][3]);
+    __syncthreads();
+    for (uint e = tid; e < 2048; e += blockDim.x) {
+        const uint h = e >> 8, d = e & 255;
+        float m = AT_NEG_INF;
+        #pragma unroll
+        for (uint w = 0; w < 4; w++) m = fmaxf(m, s_m[w][h]);
+        float a = 0.0f, l = 0.0f;
+        #pragma unroll
+        for (uint w = 0; w < 4; w++) {
+            const float wt = s_m[w][h] == AT_NEG_INF ? 0.0f : __expf(s_m[w][h] - m);
+            a += wt * os[w * 2048 + e];
+            l += wt * s_l[w][h];
+        }
+        float* out = partial1 + ((ulong)(kvh * 8 + h) * gridDim.y + split) * 258;
+        out[2 + d] = a;
+        if (d == 0) { out[0] = m; out[1] = l; }
+    }
+}
+
+// Packed 2-row dense causal kernels: grid (n_head_kv, n_split, pairs), block 128.
+extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_rows2_partial(const float* q, ulong qs,
+        const ushort* k_cache, const ushort* v_cache, float* partial, uint n_heads, uint n_head_kv, uint max_seq,
+        uint pos0, float scale, const uint* pt, uint page_shift) {
+    const uint r = blockIdx.z * 2, n_pos0 = pos0 + r + 1, n_pos1 = n_pos0 + 1;
+    const uint per_split = max(1u, (n_pos1 + gridDim.y - 1) / gridDim.y);
+    const ulong p_stride = (ulong)n_heads * gridDim.y * 258;
+    attn_gqa8_tc_body2<false>(q + (ulong)r * qs, q + (ulong)(r + 1) * qs, k_cache, 0, v_cache, 0,
+                              partial + (ulong)r * p_stride, partial + (ulong)(r + 1) * p_stride,
+                              n_head_kv, max_seq, n_pos0, n_pos1, per_split, scale, pt, page_shift);
+}
+
+extern "C" __global__ void __launch_bounds__(128) attn_gqa8_tc_q8_rows2_partial(const float* q, ulong qs,
+        const i8* k_cache, const ushort* k_scale, const i8* v_cache, const ushort* v_scale, float* partial,
+        uint n_heads, uint n_head_kv, uint max_seq, uint pos0, float scale, const uint* pt, uint page_shift) {
+    const uint r = blockIdx.z * 2, n_pos0 = pos0 + r + 1, n_pos1 = n_pos0 + 1;
+    const uint per_split = max(1u, (n_pos1 + gridDim.y - 1) / gridDim.y);
+    const ulong p_stride = (ulong)n_heads * gridDim.y * 258;
+    attn_gqa8_tc_body2<true>(q + (ulong)r * qs, q + (ulong)(r + 1) * qs, k_cache, k_scale, v_cache, v_scale,
+                             partial + (ulong)r * p_stride, partial + (ulong)(r + 1) * p_stride,
+                             n_head_kv, max_seq, n_pos0, n_pos1, per_split, scale, pt, page_shift);
+}
+
 // Generic types (cuda_quant.cuh), cols % 128 == 0: dense mmq_<t>_tc and grouped mmgq_<t>_tc,
 // same launch shapes and arguments as mm_q6_k_tc / mmg_q6_k_tc.
 #define QT_MMA_KERNELS(name, QT) \

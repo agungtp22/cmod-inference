@@ -186,7 +186,8 @@ const MMA_KERNELS: &[&str] = &["mm_q6_k_tc", "mmg_q6_k_tc", "moe_group_pairs", "
     "mmq8_q8_0_128x64", "mmq8_q8_0_128x32", "mmgq8_q8_0_128x32",
     "mmq8_q4_k_128x64", "mmq8_q4_k_128x32", "mmgq8_q4_k_128x32",
     "mmq8_q5_k_128x64", "mmq8_q5_k_128x32", "mmgq8_q5_k_128x32",
-    "attn_gqa8_tc_rows_partial", "attn_gqa8_tc_q8_rows_partial"];
+    "attn_gqa8_tc_rows_partial", "attn_gqa8_tc_q8_rows_partial",
+    "attn_gqa8_tc_rows2_partial", "attn_gqa8_tc_q8_rows2_partial"];
 /// BF16 matrices with fewer rows (e.g. the MoE router) keep the exact f32 matvec.
 /// (Prefill batches only, >= MMA_MIN_TOK tokens.) `CMOD_MMA_MIN_BF16_ROWS` overrides it; the
 /// Qwen4 router is F32 and stays exact anyway. Default 1: the small BF16 matrices (hc_*_down /
@@ -3145,21 +3146,48 @@ impl CudaMoeDevice {
         let mut r0 = 0u32;
         while r0 < rows {
             // splits per row from the longest row of the chunk; rows × splits within the scratch
+            let rem = rows - r0;
             let last = pos0 + rows - 1;
             let longest = if sel_on == 1 && kp > 0 && (last + 1) / kp > n_top { (n_top * kp + kp).max(1) } else { last + 1 };
-            let n_split = longest.div_ceil(512).clamp(1, 8).min(budget.max(1));
-            let rc = (budget / n_split).max(1).min(rows - r0);
+            let (target_per_split, max_sp) = if rem <= 4 {
+                (64u32, (budget / rem.max(1)).clamp(1, 64))
+            } else {
+                (512u32, 8u32)
+            };
+            let n_split = longest.div_ceil(target_per_split).clamp(1, max_sp).min(budget.max(1));
+            let rc = (budget / n_split).max(1).min(rem);
             let (qa, oa) = (q.addr() + r0 as u64 * qs * 4, out.addr() + r0 as u64 * os * 4);
             let sa = if sel_on == 1 { sel_a + r0 as u64 * sel_s * 4 } else { sel_a };
             let p0 = pos0 + r0;
-            // tensor cores (4 warps) or the f32 kernel (8 warps); same partials
-            let (kname, threads) =
-                if self.has_mma && attn_tc_on() { ("attn_gqa8_tc_rows_partial", 128) } else { ("attn_gqa8_rows_partial", 256) };
-            let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
-            launch_k!(self, kname, cfg, |b| {
-                b.arg(&qa).arg(&qs).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                    .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
-            });
+            // Packed 2-row Tensor Core attention (dense causal, head_dim 256): reads KV once per pair.
+            if self.has_mma && attn_tc_on() && sel_on == 0 && rc >= 2 {
+                let pairs = rc / 2;
+                let cfg2p = LaunchConfig { grid_dim: (n_head_kv, n_split, pairs), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                launch_k!(self, "attn_gqa8_tc_rows2_partial", cfg2p, |b| {
+                    b.arg(&qa).arg(&qs).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
+                        .arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                });
+                if rc % 2 == 1 {
+                    let rem_r = pairs * 2;
+                    let qa_rem = qa + rem_r as u64 * qs * 4;
+                    let part_rem = partial.addr() + rem_r as u64 * (n_heads * n_split * (head_dim + 2)) as u64 * 4;
+                    let p_rem = p0 + rem_r;
+                    let cfg1p = LaunchConfig { grid_dim: (n_head_kv, n_split, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    launch_k!(self, "attn_gqa8_tc_rows_partial", cfg1p, |b| {
+                        b.arg(&qa_rem).arg(&qs).arg(k_cache).arg(v_cache).arg(&part_rem).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
+                            .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p_rem).arg(&scale).arg(&pt).arg(&sh);
+                    });
+                }
+            } else {
+                // tensor cores (4 warps) or the f32 kernel (8 warps); same partials
+                let (kname, threads) =
+                    if self.has_mma && attn_tc_on() { ("attn_gqa8_tc_rows_partial", 128) } else { ("attn_gqa8_rows_partial", 256) };
+                let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+                launch_k!(self, kname, cfg, |b| {
+                    b.arg(&qa).arg(&qs).arg(k_cache).arg(v_cache).arg(partial).arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
+                        .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                });
+            }
             launch_k!(self, "attn_split_combine_rows", cfg2(n_heads, rc, 256), |b| {
                 b.arg(partial).arg(&oa).arg(&os).arg(&head_dim).arg(&n_split);
             });
@@ -3231,21 +3259,49 @@ impl CudaMoeDevice {
         let (pt, sh) = pages.map_or((0u64, 0u32), |p| (p.table, p.shift));
         let mut r0 = 0u32;
         while r0 < rows {
+            let rem = rows - r0;
             let last = pos0 + rows - 1;
             let longest = if sel_on == 1 && kp > 0 && (last + 1) / kp > n_top { (n_top * kp + kp).max(1) } else { last + 1 };
-            let n_split = longest.div_ceil(512).clamp(1, 8).min(budget.max(1));
-            let rc = (budget / n_split).max(1).min(rows - r0);
+            let (target_per_split, max_sp) = if rem <= 4 {
+                (64u32, (budget / rem.max(1)).clamp(1, 64))
+            } else {
+                (512u32, 8u32)
+            };
+            let n_split = longest.div_ceil(target_per_split).clamp(1, max_sp).min(budget.max(1));
+            let rc = (budget / n_split).max(1).min(rem);
             let (qa, oa) = (q.addr() + r0 as u64 * qs * 4, out.addr() + r0 as u64 * os * 4);
             let sa = if sel_on == 1 { sel_a + r0 as u64 * sel_s * 4 } else { sel_a };
             let p0 = pos0 + r0;
-            let (kname, threads) =
-                if self.has_mma && attn_tc_on() { ("attn_gqa8_tc_q8_rows_partial", 128) } else { ("attn_gqa8_q8_rows_partial", 256) };
-            let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
-            launch_k!(self, kname, cfg, |b| {
-                b.arg(&qa).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(partial)
-                    .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
-                    .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
-            });
+            if self.has_mma && attn_tc_on() && sel_on == 0 && rc >= 2 {
+                let pairs = rc / 2;
+                let cfg2p = LaunchConfig { grid_dim: (n_head_kv, n_split, pairs), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                launch_k!(self, "attn_gqa8_tc_q8_rows2_partial", cfg2p, |b| {
+                    b.arg(&qa).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(partial)
+                        .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
+                        .arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                });
+                if rc % 2 == 1 {
+                    let rem_r = pairs * 2;
+                    let qa_rem = qa + rem_r as u64 * qs * 4;
+                    let part_rem = partial.addr() + rem_r as u64 * (n_heads * n_split * (head_dim + 2)) as u64 * 4;
+                    let p_rem = p0 + rem_r;
+                    let cfg1p = LaunchConfig { grid_dim: (n_head_kv, n_split, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    launch_k!(self, "attn_gqa8_tc_q8_rows_partial", cfg1p, |b| {
+                        b.arg(&qa_rem).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(&part_rem)
+                            .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
+                            .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p_rem).arg(&scale).arg(&pt).arg(&sh);
+                    });
+                }
+            } else {
+                let (kname, threads) =
+                    if self.has_mma && attn_tc_on() { ("attn_gqa8_tc_q8_rows_partial", 128) } else { ("attn_gqa8_q8_rows_partial", 256) };
+                let cfg = LaunchConfig { grid_dim: (n_head_kv, n_split, rc), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+                launch_k!(self, kname, cfg, |b| {
+                    b.arg(&qa).arg(&qs).arg(k_cache).arg(k_scale).arg(v_cache).arg(v_scale).arg(partial)
+                        .arg(&n_heads).arg(&n_head_kv).arg(&max_seq)
+                        .arg(&sa).arg(&sel_s).arg(&sel_on).arg(&kp).arg(&n_top).arg(&p0).arg(&scale).arg(&pt).arg(&sh);
+                });
+            }
             launch_k!(self, "attn_split_combine_rows", cfg2(n_heads, rc, 256), |b| {
                 b.arg(partial).arg(&oa).arg(&os).arg(&head_dim).arg(&n_split);
             });

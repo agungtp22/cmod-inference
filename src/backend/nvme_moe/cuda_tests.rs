@@ -2593,6 +2593,26 @@ fn kv_q8_attention_close_to_f16() {
     d.gqa_attention_q8(&at(&q, (rows - 1) * qd), &kq8, &kqs, &vq8, &vqs, &d_q8_last, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, rows as u32, scale, None).unwrap();
     let dl = down(&d, &d_q8_last, qd);
     close_rms("kv_q8_tc_vs_decode", &b[(rows - 1) * qd..rows * qd], &dl, 2e-3);
+
+    // 4. Packed 2-row TC attention (rows=2 MTP verify & rows=3 odd) matches single-row reference on EVERY row
+    for verify_rows in [2usize, 3usize] {
+        let pos0 = rows - verify_rows;
+        let out_f16_v = d.alloc_f32(verify_rows * qd).unwrap();
+        let out_q8_v = d.alloc_f32(verify_rows * qd).unwrap();
+        assert!(d.gqa_attention_rows(&at(&q, pos0 * qd), qd as u64, &kf16, &vf16, &out_f16_v, qd as u64, nh as u32, nkv as u32, hd as u32, max_seq as u32, None, pos0 as u32, verify_rows as u32, scale, None).unwrap());
+        assert!(d.gqa_attention_q8_rows(&at(&q, pos0 * qd), qd as u64, &kq8, &kqs, &vq8, &vqs, &out_q8_v, qd as u64, nh as u32, nkv as u32, hd as u32, max_seq as u32, None, pos0 as u32, verify_rows as u32, scale, None).unwrap());
+        let (vf, vq) = (down(&d, &out_f16_v, verify_rows * qd), down(&d, &out_q8_v, verify_rows * qd));
+        let ref_f = d.alloc_f32(qd).unwrap();
+        let ref_q = d.alloc_f32(qd).unwrap();
+        for r in 0..verify_rows {
+            let p = pos0 + r;
+            d.gqa_attention_f16(&at(&q, p * qd), &kf16, &vf16, &ref_f, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, (p + 1) as u32, scale, None).unwrap();
+            d.gqa_attention_q8(&at(&q, p * qd), &kq8, &kqs, &vq8, &vqs, &ref_q, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, (p + 1) as u32, scale, None).unwrap();
+            let (rf, rq) = (down(&d, &ref_f, qd), down(&d, &ref_q, qd));
+            close_rms(&format!("rows2 f16 n={verify_rows} r={r}"), &vf[r * qd..(r + 1) * qd], &rf, 2e-3);
+            close_rms(&format!("rows2 q8  n={verify_rows} r={r}"), &vq[r * qd..(r + 1) * qd], &rq, 2e-3);
+        }
+    }
 }
 
 /// Int8 MMQ for Q8_0, Q4_K, and Q5_K (128x64 dense & 128x32 dynamic-warp narrow/wide) matches
