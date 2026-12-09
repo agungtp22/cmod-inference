@@ -705,9 +705,11 @@ mod imp {
         None
     }
 
-    /// Gently warms the lazy PLE tensor into the OS page cache in the background when the host
-    /// has abundant free RAM (`MemAvailable >= byte_len + 8 GiB`, `CMOD_PLE_WARM=0`: off).
-    /// Uses `posix_fadvise(WILLNEED)` on a separate fd so the OS can evict it freely under pressure.
+    /// Genuinely warms the lazy PLE tensor into the OS page cache in the background via sequential
+    /// `pread` into a reusable 4 MiB scratch buffer when the host has abundant free RAM
+    /// (`MemAvailable >= byte_len + 8 GiB`, `CMOD_PLE_WARM=0`: off). Uses 0 anonymous RAM beyond
+    /// the 4 MiB scratch (OS can reclaim page cache freely under pressure) and only sets `done`
+    /// once all bytes are actually resident in page cache.
     fn spawn_ple_pagecache_warmup(
         path: std::path::PathBuf,
         abs_offset: u64,
@@ -716,7 +718,7 @@ mod imp {
     ) {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::io::AsRawFd;
+            use std::os::unix::fs::FileExt;
             if std::env::var("CMOD_PLE_WARM").is_ok_and(|v| v == "0") || byte_len == 0 {
                 return;
             }
@@ -727,22 +729,23 @@ mod imp {
             }
             let _ = std::thread::Builder::new().name("cmod-ple-warm".into()).spawn(move || {
                 let Ok(f) = File::open(&path) else { return };
-                const CHUNK: u64 = 16 << 20;
+                let t0 = Instant::now();
+                const CHUNK: usize = 4 << 20;
+                let mut buf = vec![0u8; CHUNK];
                 let mut off = 0u64;
                 while off < byte_len {
-                    let len = (byte_len - off).min(CHUNK);
-                    unsafe {
-                        libc::posix_fadvise(
-                            f.as_raw_fd(),
-                            (abs_offset + off) as libc::off_t,
-                            len as libc::off_t,
-                            libc::POSIX_FADV_WILLNEED,
-                        );
+                    let len = (byte_len - off).min(CHUNK as u64) as usize;
+                    if f.read_exact_at(&mut buf[..len], abs_offset + off).is_err() {
+                        return;
                     }
-                    off += len;
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    off += len as u64;
                 }
                 done.store(true, std::sync::atomic::Ordering::Release);
+                tracing::info!(
+                    gb = format!("{:.2}", byte_len as f64 / (1u64 << 30) as f64),
+                    ms = t0.elapsed().as_millis() as u64,
+                    "PLE page-cache warmup selesai"
+                );
             });
         }
         #[cfg(not(target_os = "linux"))]
@@ -1647,14 +1650,7 @@ mod imp {
             let ple_warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let ple_mmap = ple_table_info.as_ref().and_then(|t| {
                 let f = shard_files.get(t.shard_idx as usize)?;
-                let mm = LazyTableMmap::open(f, t.abs_offset, t.byte_len)?;
-                let shard_path = if plan.shard_paths.is_empty() {
-                    plan.path.clone()
-                } else {
-                    plan.shard_paths.get(t.shard_idx as usize).cloned().unwrap_or_else(|| plan.path.clone())
-                };
-                spawn_ple_pagecache_warmup(shard_path, t.abs_offset, t.byte_len, Arc::clone(&ple_warmed));
-                Some(mm)
+                LazyTableMmap::open(f, t.abs_offset, t.byte_len)
             });
 
             // One block `blk.{l}` of `tensors` (read from `files`) onto `gpu`. `extra` = more tensor
@@ -2048,6 +2044,16 @@ mod imp {
                 on = script_filter_on(),
                 "filter huruf non-Latin (CMOD_SCRIPT_FILTER)"
             );
+            if ple_mmap.is_some() {
+                if let Some(t) = ple_table_info.as_ref() {
+                    let shard_path = if plan.shard_paths.is_empty() {
+                        plan.path.clone()
+                    } else {
+                        plan.shard_paths.get(t.shard_idx as usize).cloned().unwrap_or_else(|| plan.path.clone())
+                    };
+                    spawn_ple_pagecache_warmup(shard_path, t.abs_offset, t.byte_len, Arc::clone(&ple_warmed));
+                }
+            }
             let inner = Arc::new(Qwen4EngineInner {
                 n_slots,
                 n_copies,
