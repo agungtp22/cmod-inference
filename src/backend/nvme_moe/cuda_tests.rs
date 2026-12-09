@@ -1105,6 +1105,31 @@ fn logits_topk_matches_host_sort() {
             assert!(!v.is_finite(), "n={n} rank {j} should be empty");
         }
     }
+    // Adversarial multi-row batch: row 0 = all zeros (>512 ties overflow path), row 1 = all NaN,
+    // row 2 = 248_320 random with top-5 ties.
+    {
+        let n = 8192usize;
+        let mut v = vec![0.0f32; 3 * n];
+        for x in &mut v[n..2 * n] { *x = f32::NAN; }
+        let r2 = rnd(n, 777);
+        v[2 * n..3 * n].copy_from_slice(&r2);
+        v[2 * n + 3] = 99.0;
+        v[2 * n + 4099] = 99.0;
+        let gv = up(&d, &v);
+        let cl = logits_topk_cand_len(n as u32);
+        let (cv, ci) = (d.alloc_f32(3 * cl).unwrap(), d.alloc_u32(3 * cl).unwrap());
+        let (ov, oi) = (d.alloc_f32(3 * LOGITS_TOPK).unwrap(), d.alloc_u32(3 * LOGITS_TOPK).unwrap());
+        d.logits_topk_rows(&gv, n as u32, n as u64, &cv, &ci, cl as u64, &ov, &oi, LOGITS_TOPK as u64, 3).unwrap();
+        let (mut hv, mut hi) = (vec![0f32; 3 * LOGITS_TOPK], vec![0u32; 3 * LOGITS_TOPK]);
+        d.dtoh_f32(&ov, &mut hv).unwrap();
+        d.dtoh_u32(&oi, &mut hi).unwrap();
+        for j in 0..LOGITS_TOPK {
+            assert_eq!((hi[j], hv[j]), (j as u32, 0.0), "all-zero tie rank {j}");
+            assert!(!hv[LOGITS_TOPK + j].is_finite(), "all-NaN rank {j}");
+        }
+        assert_eq!((hi[2 * LOGITS_TOPK], hv[2 * LOGITS_TOPK]), (3, 99.0));
+        assert_eq!((hi[2 * LOGITS_TOPK + 1], hv[2 * LOGITS_TOPK + 1]), (4099, 99.0));
+    }
 }
 
 /// Cross-GPU ordering: B waits on an event recorded on A after a long queue; once B's own
@@ -2800,6 +2825,42 @@ fn multi_quant_decode_and_hc_match_ref() {
         }
         assert_bits(&format!("embed_rows {ty:?}"), &down(&d, &ob, n * cols), &down(&d, &or, n * cols));
     }
+    // 4. Wide Q8_0 decode (n=1,2,3,4), wide Q8_0 segmented (256+4 x 8192), and small-M mmq8_q8_0_64x32 (260x2048, n=64)
+    {
+        let (r0, r1, cols) = (256usize, 4usize, 2048usize);
+        let rows = r0 + r1;
+        let rb = (cols / 32) * 34;
+        let w = d.upload_u8(&rand_weights(T::Q8_0, rows, cols, 850)).unwrap();
+        let x = up(&d, &rnd(64 * cols, 851));
+        for n in [1usize, 2, 3, 4] {
+            let yw = d.alloc_f32(n * rows).unwrap();
+            let y0 = d.alloc_f32(n * r0).unwrap();
+            let y1 = d.alloc_f32(n * r1).unwrap();
+            d.launch_matvec_rows(&w, 0, T::Q8_0, rows as u32, cols as u32, &x, cols, &yw, rows, n).unwrap();
+            if n == 1 {
+                let segs = [(0usize, r0 as u32, y0.addr()), (r0 * rb, r1 as u32, y1.addr())];
+                d.launch_matvec_segs(&w, T::Q8_0, cols as u32, &segs, &x).unwrap();
+            } else {
+                let segs = [(0usize, r0 as u32, y0.addr(), r0), (r0 * rb, r1 as u32, y1.addr(), r1)];
+                assert!(d.launch_matvec_segs_rows(&w, T::Q8_0, cols as u32, &segs, &x, cols, n).unwrap());
+            }
+            let hw = down(&d, &yw, n * rows);
+            let h0 = down(&d, &y0, n * r0);
+            let h1 = down(&d, &y1, n * r1);
+            for t in 0..n {
+                close(&format!("q8_0_wide seg0 n={n} t={t}"), &h0[t * r0..(t + 1) * r0], &hw[t * rows..t * rows + r0], 1e-4);
+                close(&format!("q8_0_wide seg1 n={n} t={t}"), &h1[t * r1..(t + 1) * r1], &hw[t * rows + r0..(t + 1) * rows], 1e-4);
+            }
+        }
+        // Small-M mmq8_q8_0_64x32 (n=64) vs matvec reference
+        let y_gemm = d.alloc_f32(64 * rows).unwrap();
+        let y_ref = d.alloc_f32(64 * rows).unwrap();
+        d.launch_matvec_rows(&w, 0, T::Q8_0, rows as u32, cols as u32, &x, cols, &y_gemm, rows, 64).unwrap();
+        for t in 0..64 {
+            d.launch_matvec(&w, 0, T::Q8_0, rows as u32, cols as u32, &at(&x, t * cols), &at(&y_ref, t * rows)).unwrap();
+        }
+        close_rms("mmq8_q8_0_64x32", &down(&d, &y_gemm, 64 * rows), &down(&d, &y_ref, 64 * rows), 3e-2);
+    }
 }
 
 /// DP4A decode matvec (`rows >= 1024`, `n = 1..=4`) across Q6_K, Q4_K, Q5_K, Q8_0 matches FP32 matvec.
@@ -2960,4 +3021,168 @@ fn bench_multi_quant_all() {
             }
         }
     }
+}
+
+/// Exact microsecond breakdown of every Qwen4-35B-A3B-Q6_K decode (n=2) & prefill (n=512) component
+/// on the selected GPU (set `CMOD_CUDA_DEVICE=1` for RTX 3090, `0` for RTX 5080).
+#[test]
+#[ignore]
+fn bench_qwen4_layer_parts() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::cuda::{logits_topk_cand_len, DevAddr, ShexpFused};
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    let Some(d) = dev() else { return };
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    fn time_us<F: FnMut(usize)>(d: &CudaMoeDevice, iters: usize, mut f: F) -> f64 {
+        for i in 0..20 { f(i); }
+        d.synchronize().unwrap();
+        let t = std::time::Instant::now();
+        for i in 0..iters { f(i); }
+        d.synchronize().unwrap();
+        t.elapsed().as_secs_f64() * 1e6 / iters as f64
+    }
+    let bench_mv = |label: &str, ty: T, rows: usize, cols: usize, n: usize, copies: usize| {
+        let one = rand_weights(ty, rows, cols, 17);
+        let mut all = Vec::with_capacity(one.len() * copies);
+        for _ in 0..copies { all.extend_from_slice(&one); }
+        let w = d.upload_u8(&all).unwrap();
+        let x = up(&d, &rnd(n * cols, 19));
+        let y = d.alloc_f32(n * rows).unwrap();
+        let us = time_us(&d, 300, |i| {
+            d.launch_matvec_rows(&w, (i % copies) * one.len(), ty, rows as u32, cols as u32, &x, cols, &y, rows, n).unwrap();
+        });
+        let gbs = one.len() as f64 / us / 1e3;
+        println!("PART {label:<28} ({ty:?} {rows}x{cols} n={n}): {us:6.1} us ({gbs:5.0} GB/s, {:.2} MB)", one.len() as f64 / 1e6);
+    };
+    // 1. HC down_inject (260x8192): BF16 vs Q8_0
+    bench_mv("hc_down_inject BF16", T::BF16, 260, 8192, 2, 32);
+    bench_mv("hc_down_inject Q8_0", T::Q8_0, 260, 8192, 2, 32);
+    // 2. HC up_mix (8192x256): BF16 vs Q8_0
+    for (label, ty) in [("hc_up_mix BF16", T::BF16), ("hc_up_mix Q8_0", T::Q8_0)] {
+        let copies = 32usize;
+        let one = rand_weights(ty, 8192, 256, 23);
+        let mut all = Vec::with_capacity(one.len() * copies);
+        for _ in 0..copies { all.extend_from_slice(&one); }
+        let w = d.upload_u8(&all).unwrap();
+        let lo = up(&d, &rnd(2 * 256, 24));
+        let xn = up(&d, &rnd(2 * 8192, 25));
+        let out = d.alloc_f32(2 * 2048).unwrap();
+        let us = time_us(&d, 300, |i| {
+            assert!(d.hc_up_mix_rows(&w, ((i % copies) * one.len()) as u64, ty, 256, &lo, 0.25, &xn, &out, 2048, 4, 2).unwrap());
+        });
+        println!("PART {label:<28} ({ty:?} 8192x256 n=2): {us:6.1} us ({:5.0} GB/s, {:.2} MB)", one.len() as f64 / us / 1e3, one.len() as f64 / 1e6);
+    }
+    // 3. Router (256x2048): F32 vs BF16 vs Q8_0
+    bench_mv("ffn_gate_inp F32", T::F32, 256, 2048, 2, 32);
+    bench_mv("ffn_gate_inp BF16", T::BF16, 256, 2048, 2, 32);
+    bench_mv("ffn_gate_inp Q8_0", T::Q8_0, 256, 2048, 2, 32);
+    // 4. Main dense Q6_K projections
+    bench_mv("gdn_qkv_gate Q6_K", T::Q6K, 12288, 2048, 2, 8);
+    bench_mv("gdn_ssm_out Q6_K", T::Q6K, 2048, 4096, 2, 16);
+    bench_mv("qsa_attn_q Q6_K", T::Q6K, 8192, 2048, 2, 16);
+    bench_mv("qsa_attn_out Q6_K", T::Q6K, 2048, 4096, 2, 16);
+    // 5. GDN recurrent keep4 (ntok=2) + norm_gated_sigmoid
+    {
+        let (nk, nv, hd, ntok) = (16usize, 32usize, 128usize, 2usize);
+        let qkv_stride = (2 * nk + nv) * hd;
+        let qkv = up(&d, &rnd(ntok * qkv_stride, 31));
+        let beta = up(&d, &vec![0.3f32; ntok * nv]);
+        let gate = up(&d, &vec![-0.2f32; ntok * nv]);
+        let copies = 16usize;
+        let st_len = nv * hd * hd;
+        let s_in = d.alloc_f32(copies * st_len).unwrap();
+        let s_out0 = d.alloc_f32(copies * st_len).unwrap();
+        let s_out1 = d.alloc_f32(copies * st_len).unwrap();
+        let out = d.alloc_f32(ntok * nv * hd).unwrap();
+        let us = time_us(&d, 300, |i| {
+            let c = i % copies;
+            let o0 = at(&s_out0, c * st_len).addr();
+            let o1 = at(&s_out1, c * st_len).addr();
+            assert!(d.gdn_recurrent_keep(&qkv, qkv_stride as u32, &beta, &gate, nv as u32, &at(&s_in, c * st_len), &[o0, o1], &out, (nv * hd) as u32, nk as u32, nv as u32, hd as u32).unwrap());
+        });
+        println!("PART {:<28} (32x128x128 n=2):    {us:6.1} us ({:5.0} GB/s)", "gdn_recurrent_keep4", (3.0 * st_len as f64 * 4.0) / us / 1e3);
+        let z = up(&d, &rnd(ntok * nv * hd, 32));
+        let nw = d.upload_u8(&f32_bytes(&rnd(hd, 33))).unwrap();
+        let ng_y = d.alloc_f32(ntok * nv * hd).unwrap();
+        let us_ng = time_us(&d, 500, |_| {
+            d.gdn_norm_gated_sigmoid(&out, &nw, 0, &z, &ng_y, (ntok * nv) as u32, hd as u32, 1e-6).unwrap();
+        });
+        println!("PART {:<28} (64x128):            {us_ng:6.1} us", "gdn_norm_gated_sigmoid");
+    }
+    // 6. lm_head (248320x2048 Q6_K, n=2) & logits_topk (248320, 2 rows)
+    {
+        let (nv, embd) = (248320usize, 2048usize);
+        let w = d.upload_u8(&rand_weights(T::Q6K, nv, embd, 41)).unwrap();
+        let x = up(&d, &rnd(2 * embd, 42));
+        let logits = d.alloc_f32(2 * nv).unwrap();
+        let us_lm = time_us(&d, 100, |_| {
+            d.launch_matvec_rows(&w, 0, T::Q6K, nv as u32, embd as u32, &x, embd, &logits, nv, 2).unwrap();
+        });
+        let mb = (nv * (embd / 256) * 210) as f64 / 1e6;
+        println!("PART {:<28} (Q6_K 248320x2048 n=2): {us_lm:6.1} us ({:5.0} GB/s, {mb:.1} MB)", "lm_head", mb * 1e3 / us_lm);
+        let cand = logits_topk_cand_len(nv as u32);
+        let cv = d.alloc_f32(2 * cand).unwrap();
+        let ci = d.alloc_u32(2 * cand).unwrap();
+        let ov = d.alloc_f32(2 * 64).unwrap();
+        let oi = d.alloc_u32(2 * 64).unwrap();
+        let us_tk = time_us(&d, 300, |_| {
+            d.logits_topk_rows(&logits, nv as u32, nv as u64, &cv, &ci, cand as u64, &ov, &oi, 20, 2).unwrap();
+        });
+        println!("PART {:<28} (248320 x 2 rows):   {us_tk:6.1} us", "logits_topk_rows_x2");
+    }
+    // 7. Prefill HC (n=512): BF16 vs Q8_0 for both 260x8192 and 8192x256
+    for (label, ty, r, c) in [
+        ("prefill hc_down BF16", T::BF16, 260usize, 8192usize),
+        ("prefill hc_down Q8_0", T::Q8_0, 260, 8192),
+        ("prefill hc_up BF16", T::BF16, 8192, 256),
+        ("prefill hc_up Q8_0", T::Q8_0, 8192, 256),
+    ] {
+        let w = d.upload_u8(&rand_weights(ty, r, c, 51)).unwrap();
+        let x = up(&d, &rnd(512 * c, 52));
+        let y = d.alloc_f32(512 * r).unwrap();
+        let us = time_us(&d, 100, |_| {
+            d.launch_matvec_rows(&w, 0, ty, r as u32, c as u32, &x, c, &y, r, 512).unwrap();
+        });
+        let tflops = 2.0 * r as f64 * c as f64 * 512.0 / (us * 1e6);
+        println!("PART {label:<28} ({ty:?} {r}x{c} n=512): {us:6.1} us ({tflops:5.1} TFLOPS)");
+    }
+    // 8. Prefill MoE grouped (n=512, 256 experts, top-k=8, Q6_K)
+    {
+        let (embd, ff, n_expert, k, n_rows) = (2048usize, 512usize, 256usize, 8usize, 512usize);
+        let mat = ff * embd / 256 * 210;
+        let md = CudaMoeDevice::new(ord, n_expert, 3 * mat, embd, ff).unwrap();
+        let tref = |r: usize, c: usize| TensorSliceRef {
+            shard_idx: 0, abs_offset: 0, byte_len: (r * c / 256 * 210) as u64,
+            cols: c as u32, rows: r as u32, ggml_type: T::Q6K,
+        };
+        let offsets = SlotTensorOffsets::SplitGateUp {
+            gate_offset: 0, gate: tref(ff, embd),
+            up_offset: mat, up: tref(ff, embd),
+            down_offset: 2 * mat, down: tref(embd, ff),
+        };
+        let one_exp = {
+            let mut v = rand_weights(T::Q6K, 2 * ff, embd, 71);
+            v.extend(rand_weights(T::Q6K, embd, ff, 72));
+            v
+        };
+        let mut entries = Vec::with_capacity(n_expert);
+        for e in 0..n_expert {
+            md.write_slot_for_test(e, &one_exp, 0, e as u16).unwrap();
+            entries.push((0usize, e, e, offsets));
+        }
+        let r = md.build_routed(1, n_expert, k, n_rows, &entries).unwrap();
+        let gx = up(&md, &rnd(embd * n_rows, 73));
+        let glog = up(&md, &rnd(n_expert * n_rows, 74));
+        md.router_topk(&r, &glog, n_rows as u32).unwrap();
+        let out = md.alloc_f32(embd * n_rows).unwrap();
+        for _ in 0..5 { md.moe_experts_routed(&r, 0, &gx, &out, embd as u32, true, 0.0, n_rows as u32).unwrap(); }
+        md.synchronize().unwrap();
+        let iters = 30;
+        let t = std::time::Instant::now();
+        for _ in 0..iters { md.moe_experts_routed(&r, 0, &gx, &out, embd as u32, true, 0.0, n_rows as u32).unwrap(); }
+        md.synchronize().unwrap();
+        let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("PART {:<28} (Q6_K 256exp k=8 n=512): {us:6.1} us ({:.2} ms)", "prefill_moe_grouped", us / 1e3);
+    }
+    let _ = ShexpFused { w: 0, gate_off: 0, up_off: 0, down_off: 0, mid: 0, down_out: 0 };
 }

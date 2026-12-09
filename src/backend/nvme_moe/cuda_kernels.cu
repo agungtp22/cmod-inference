@@ -2055,52 +2055,184 @@ extern "C" __global__ void add_three_inplace(float* dst, const float* a, const f
 // block. chunk <= TOPK_CHUNK.
 #define TOPK_N 20
 #define TOPK_CHUNK 4096
+// Exact single-pass float4 top-k per chunk (blockDim.x = 256, grid = (ceil(n/4096), n_rows)):
+// Each thread scans 16 elements once into registers and finds its local max tmax. Warp 0 computes
+// the 20th largest tmax across the 256 threads as a mathematically exact lower bound `thresh`:
+// at most 19*16 = 304 elements can satisfy v > thresh, so collecting v > thresh into a 512-entry
+// shared buffer never overflows. Ties at v == thresh are collected when count <= 512, with an
+// exact register min-index fallback if > 512 elements equal thresh. 100% bit-exact (value desc,
+// index asc on ties; non-finite = -inf).
 extern "C" __global__ void topk_pass(const float* __restrict__ v_in, const uint* __restrict__ idx_in, uint n,
-                                     uint chunk, float* __restrict__ out_v, uint* __restrict__ out_i) {
-    __shared__ float sv[TOPK_CHUNK];
-    __shared__ uint si[TOPK_CHUNK];
-    __shared__ float wv[32];
-    __shared__ uint wi[32], wp[32];
+                                     ulong in_stride, uint chunk, float* __restrict__ out_v,
+                                     uint* __restrict__ out_i, ulong out_stride) {
+    __shared__ float s_tmax[256];
+    __shared__ float cv[512];
+    __shared__ uint ci[512];
+    __shared__ float s_thresh;
+    __shared__ uint s_cnt, s_eq_cnt;
+    __shared__ uint s_min_i[8];
+    const uint row = blockIdx.y;
+    v_in += (ulong)row * in_stride;
+    if (idx_in) idx_in += (ulong)row * in_stride;
+    out_v += (ulong)row * out_stride;
+    out_i += (ulong)row * out_stride;
+    const uint tid = threadIdx.x;
     const uint base = blockIdx.x * chunk;
     const uint len = base < n ? min(chunk, n - base) : 0u;
-    for (uint i = threadIdx.x; i < len; i += blockDim.x) {
-        float v = v_in[base + i];
-        sv[i] = isfinite(v) ? v : NEG_INF_F;
-        si[i] = idx_in ? idx_in[base + i] : base + i;
-    }
-    __syncthreads();
-    const uint lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    for (uint k = 0; k < TOPK_N; k++) {
-        float bv = NEG_INF_F; uint bi = 0xffffffffu, bp = 0xffffffffu;
-        for (uint i = threadIdx.x; i < len; i += blockDim.x) {
-            float v = sv[i]; uint ix = si[i];
-            if (v > bv || (v == bv && ix < bi)) { bv = v; bi = ix; bp = i; }
-        }
+    float rv[16];
+    uint ri[16];
+    float tmax = NEG_INF_F;
+    if (idx_in == 0 && len == 4096u && (((ulong)(v_in + base)) & 15ull) == 0ull) {
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            uint oi = __shfl_xor_sync(0xffffffffu, bi, o), op = __shfl_xor_sync(0xffffffffu, bp, o);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+        for (uint j = 0; j < 4; j++) {
+            const uint off = j * 1024u + tid * 4u;
+            const float4 q = *(const float4*)(v_in + base + off);
+            const float v0 = isfinite(q.x) ? q.x : NEG_INF_F;
+            const float v1 = isfinite(q.y) ? q.y : NEG_INF_F;
+            const float v2 = isfinite(q.z) ? q.z : NEG_INF_F;
+            const float v3 = isfinite(q.w) ? q.w : NEG_INF_F;
+            rv[j * 4 + 0] = v0; ri[j * 4 + 0] = base + off + 0u;
+            rv[j * 4 + 1] = v1; ri[j * 4 + 1] = base + off + 1u;
+            rv[j * 4 + 2] = v2; ri[j * 4 + 2] = base + off + 2u;
+            rv[j * 4 + 3] = v3; ri[j * 4 + 3] = base + off + 3u;
+            tmax = fmaxf(tmax, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
         }
-        if (lane == 0) { wv[wid] = bv; wi[wid] = bi; wp[wid] = bp; }
-        __syncthreads();
-        if (wid == 0) {
-            bv = lane < nw ? wv[lane] : NEG_INF_F;
-            bi = lane < nw ? wi[lane] : 0xffffffffu;
-            bp = lane < nw ? wp[lane] : 0xffffffffu;
+    } else {
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) {
+            const uint pos = j * 256u + tid;
+            if (pos < len) {
+                const float v = v_in[base + pos];
+                const float fv = isfinite(v) ? v : NEG_INF_F;
+                rv[j] = fv;
+                ri[j] = idx_in ? idx_in[base + pos] : (base + pos);
+                if (fv > tmax) tmax = fv;
+            } else {
+                rv[j] = NEG_INF_F;
+                ri[j] = 0xffffffffu;
+            }
+        }
+    }
+    s_tmax[tid] = tmax;
+    if (tid == 0) { s_cnt = 0u; s_eq_cnt = 0u; }
+    __syncthreads();
+    if (tid < 32u) {
+        float tv[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; j++) tv[j] = s_tmax[j * 32u + tid];
+        float th = NEG_INF_F;
+        for (uint k = 0; k < TOPK_N; k++) {
+            float bv = NEG_INF_F;
+            uint bj = 0u;
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) {
+                if (tv[j] > bv) { bv = tv[j]; bj = j; }
+            }
+            float wv = bv;
+            uint wl = tid;
             #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
-                float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                uint oi = __shfl_xor_sync(0xffffffffu, bi, o), op = __shfl_xor_sync(0xffffffffu, bp, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+                const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+                const uint ol = __shfl_xor_sync(0xffffffffu, wl, o);
+                if (ov > wv || (ov == wv && ol < wl)) { wv = ov; wl = ol; }
             }
-            if (lane == 0) {
-                out_v[blockIdx.x * TOPK_N + k] = bv;
-                out_i[blockIdx.x * TOPK_N + k] = bi;
-                if (bp < len) { sv[bp] = NEG_INF_F; si[bp] = 0xffffffffu; }
+            if (tid == wl) tv[bj] = NEG_INF_F;
+            th = wv;
+        }
+        if (tid == 0) s_thresh = th;
+    }
+    __syncthreads();
+    const float thresh = s_thresh;
+    if (tmax > thresh) {
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) {
+            if (rv[j] > thresh) {
+                const uint p = atomicAdd(&s_cnt, 1u);
+                cv[p] = rv[j];
+                ci[p] = ri[j];
             }
         }
-        __syncthreads();
+    }
+    __syncthreads();
+    const uint n_gt = s_cnt;
+    if (n_gt < TOPK_N && isfinite(thresh) && tmax >= thresh) {
+        #pragma unroll
+        for (uint j = 0; j < 16; j++) {
+            if (rv[j] == thresh && ri[j] != 0xffffffffu) {
+                const uint p = atomicAdd(&s_eq_cnt, 1u);
+                if (n_gt + p < 512u) {
+                    cv[n_gt + p] = rv[j];
+                    ci[n_gt + p] = ri[j];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    const uint n_eq = s_eq_cnt;
+    const bool overflow = (n_gt < TOPK_N) && (n_gt + n_eq > 512u);
+    const uint total = overflow ? n_gt : (n_gt + n_eq);
+    const uint n_sel = overflow ? n_gt : TOPK_N;
+    if (tid < 32u) {
+        for (uint k = 0; k < n_sel; k++) {
+            float bv = NEG_INF_F;
+            uint bi = 0xffffffffu, bp = 0xffffffffu;
+            for (uint i = tid; i < total; i += 32u) {
+                const float v = cv[i];
+                const uint ix = ci[i];
+                if (v > bv || (v == bv && ix < bi)) { bv = v; bi = ix; bp = i; }
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const uint oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                const uint op = __shfl_xor_sync(0xffffffffu, bp, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+            }
+            if (tid == 0) {
+                out_v[blockIdx.x * TOPK_N + k] = bv;
+                out_i[blockIdx.x * TOPK_N + k] = bi;
+                if (bp < total) { cv[bp] = NEG_INF_F; ci[bp] = 0xffffffffu; }
+            }
+            __syncwarp();
+        }
+    }
+    if (overflow) {
+        const uint lane = tid & 31u, wid = tid >> 5;
+        for (uint k = n_gt; k < TOPK_N; k++) {
+            uint bi = 0xffffffffu;
+            #pragma unroll
+            for (uint j = 0; j < 16; j++) {
+                if (rv[j] == thresh && ri[j] < bi) bi = ri[j];
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const uint oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (oi < bi) bi = oi;
+            }
+            if (lane == 0) s_min_i[wid] = bi;
+            __syncthreads();
+            uint winner = 0xffffffffu;
+            if (wid == 0) {
+                uint wi = lane < 8u ? s_min_i[lane] : 0xffffffffu;
+                #pragma unroll
+                for (int o = 4; o > 0; o >>= 1) {
+                    const uint oi = __shfl_xor_sync(0xffffffffu, wi, o);
+                    if (oi < wi) wi = oi;
+                }
+                if (lane == 0) {
+                    s_min_i[0] = wi;
+                    out_v[blockIdx.x * TOPK_N + k] = wi != 0xffffffffu ? thresh : NEG_INF_F;
+                    out_i[blockIdx.x * TOPK_N + k] = wi;
+                }
+            }
+            __syncthreads();
+            winner = s_min_i[0];
+            if (winner == 0xffffffffu) break;
+            #pragma unroll
+            for (uint j = 0; j < 16; j++) {
+                if (ri[j] == winner) ri[j] = 0xffffffffu;
+            }
+        }
     }
 }
 
@@ -2613,33 +2745,36 @@ __device__ __forceinline__ void hc_up_mix_q8_0_rows_body(const uchar* __restrict
             xb[r] = *(const float4*)(s_a[r] + k + 4);
         }
         const ulong stride = (ulong)embd * row_bytes;
-        const uchar* w0 = w_raw + w_off + (ulong)i * row_bytes;
-        float wv0[8], wv1[8], wv2[8], wv3[8];
-        load8_q8_0(w0, k, wv0);
-        load8_q8_0(w0 + stride, k, wv1);
-        load8_q8_0(w0 + 2 * stride, k, wv2);
-        load8_q8_0(w0 + 3 * stride, k, wv3);
-        float d[4][NR];
-        #pragma unroll
-        for (int r = 0; r < NR; r++) {
-            d[0][r] = wv0[0] * xa[r].x + wv0[1] * xa[r].y + wv0[2] * xa[r].z + wv0[3] * xa[r].w
-                    + wv0[4] * xb[r].x + wv0[5] * xb[r].y + wv0[6] * xb[r].z + wv0[7] * xb[r].w;
-            d[1][r] = wv1[0] * xa[r].x + wv1[1] * xa[r].y + wv1[2] * xa[r].z + wv1[3] * xa[r].w
-                    + wv1[4] * xb[r].x + wv1[5] * xb[r].y + wv1[6] * xb[r].z + wv1[7] * xb[r].w;
-            d[2][r] = wv2[0] * xa[r].x + wv2[1] * xa[r].y + wv2[2] * xa[r].z + wv2[3] * xa[r].w
-                    + wv2[4] * xb[r].x + wv2[5] * xb[r].y + wv2[6] * xb[r].z + wv2[7] * xb[r].w;
-            d[3][r] = wv3[0] * xa[r].x + wv3[1] * xa[r].y + wv3[2] * xa[r].z + wv3[3] * xa[r].w
-                    + wv3[4] * xb[r].x + wv3[5] * xb[r].y + wv3[6] * xb[r].z + wv3[7] * xb[r].w;
-        }
+        const uchar* w0 = w_raw + w_off + (ulong)i * row_bytes + (ulong)(k >> 5) * 34;
+        const uint qoff = 2u + (k & 31u);
+        // Issue all 4 stream Q8_0 block loads into compact uint+ushort regs (12 regs instead of 32 floats)
+        // so DRAM latency overlaps while keeping register pressure low for high SM occupancy.
+        const float d0 = h2f(*(const ushort*)(w0));
+        const uint q0a = ld32_a2(w0 + qoff), q0b = ld32_a2(w0 + qoff + 4);
+        const float d1 = h2f(*(const ushort*)(w0 + stride));
+        const uint q1a = ld32_a2(w0 + stride + qoff), q1b = ld32_a2(w0 + stride + qoff + 4);
+        const float d2 = h2f(*(const ushort*)(w0 + 2 * stride));
+        const uint q2a = ld32_a2(w0 + 2 * stride + qoff), q2b = ld32_a2(w0 + 2 * stride + qoff + 4);
+        const float d3 = h2f(*(const ushort*)(w0 + 3 * stride));
+        const uint q3a = ld32_a2(w0 + 3 * stride + qoff), q3b = ld32_a2(w0 + 3 * stride + qoff + 4);
+        const float ds[4] = {d0, d1, d2, d3};
+        const uint qa[4] = {q0a, q1a, q2a, q3a};
+        const uint qb[4] = {q0b, q1b, q2b, q3b};
         float acc[NR];
         #pragma unroll
         for (int r = 0; r < NR; r++) acc[r] = 0.0f;
         #pragma unroll
         for (int c = 0; c < 4; c++) {
+            const float w0f = (float)(i8)(qa[c] & 0xFFu), w1f = (float)(i8)((qa[c] >> 8) & 0xFFu);
+            const float w2f = (float)(i8)((qa[c] >> 16) & 0xFFu), w3f = (float)(i8)(qa[c] >> 24);
+            const float w4f = (float)(i8)(qb[c] & 0xFFu), w5f = (float)(i8)((qb[c] >> 8) & 0xFFu);
+            const float w6f = (float)(i8)((qb[c] >> 16) & 0xFFu), w7f = (float)(i8)(qb[c] >> 24);
             const ulong row = (ulong)c * embd + i;
             #pragma unroll
             for (int r = 0; r < NR; r++) {
-                const float dr = warp_sum(d[c][r]);
+                const float dot = ds[c] * (w0f * xa[r].x + w1f * xa[r].y + w2f * xa[r].z + w3f * xa[r].w
+                                         + w4f * xb[r].x + w5f * xb[r].y + w6f * xb[r].z + w7f * xb[r].w);
+                const float dr = warp_sum(dot);
                 acc[r] += xn[(ulong)r * 4 * embd + row] * safe_sigmoid(dr);
             }
         }
@@ -3676,6 +3811,68 @@ MVB_Q8_0(2) MVB_Q8_0(3) MVB_Q8_0(4) MVB_Q8_0(5) MVB_Q8_0(6) MVB_Q8_0(7) MVB_Q8_0
         ulong ys; float* y = segb_y(segs, min(row, rows - 1), ys); \
         matvec_q8_0_batch_body<N>(w_raw, x, xs, y, ys, rows, cols, off); }
 MVSB_Q8_0(2) MVSB_Q8_0(3) MVSB_Q8_0(4)
+
+// Wide Q8_0 matvec: 1 block (256 threads = 8 warps) per output row for small-row/wide-col
+// matrices (e.g. hc_*_down_inject 260x8192, router 256x2048). 32 Q8_0 blocks (1024 elems) per step.
+template <int NB>
+__device__ __forceinline__ void matvec_q8_0_wide_batch_body(const uchar* __restrict__ w_raw, const float* __restrict__ x,
+        ulong xs, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off) {
+    __shared__ float s_part[8][NB];
+    const uint row = blockIdx.x;
+    if (row >= rows) return;
+    const uint nb32 = cols >> 5;
+    const uchar* row_ptr = w_raw + off + (ulong)row * nb32 * 34;
+    const uint tid = threadIdx.x, b0 = tid >> 3, l0 = (tid & 7) * 4;
+    float acc[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) acc[t] = 0.0f;
+    #pragma unroll 2
+    for (uint b = b0; b < nb32; b += 32) {
+        const uchar* blk = row_ptr + (ulong)b * 34;
+        const float d = h2f(*(const ushort*)blk);
+        const uint q = ld32_a2(blk + 2 + l0);
+        const float w0 = (float)(i8)(q & 0xFFu);
+        const float w1 = (float)(i8)((q >> 8) & 0xFFu);
+        const float w2 = (float)(i8)((q >> 16) & 0xFFu);
+        const float w3 = (float)(i8)(q >> 24);
+        const uint xoff = b * 32 + l0;
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float4 xv = *(const float4*)(x + (ulong)t * xs + xoff);
+            acc[t] = fmaf(d, w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w, acc[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float v = warp_sum(acc[t]);
+        if ((tid & 31) == 0) s_part[tid >> 5][t] = v;
+    }
+    __syncthreads();
+    if (tid < NB) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) tot += s_part[i][tid];
+        y[(ulong)tid * ys + row] = tot;
+    }
+}
+extern "C" __global__ void matvec_q8_0_wide(MV_ARGS) {
+    matvec_q8_0_wide_batch_body<1>(w_raw, x, 0, y, 0, rows, cols, off);
+}
+extern "C" __global__ void matvec_q8_0_wide_seg(MVS_ARGS) {
+    const uint row = blockIdx.x;
+    if (row >= rows) return;
+    matvec_q8_0_wide_batch_body<1>(w_raw, x, 0, seg_y(segs, row), 0, rows, cols, off);
+}
+#define MVB_Q8_0_WIDE(N) \
+    extern "C" __global__ void matvec_q8_0_wide_b##N(MVB_ARGS) { matvec_q8_0_wide_batch_body<N>(w_raw, x, xs, y, ys, rows, cols, off); }
+MVB_Q8_0_WIDE(2) MVB_Q8_0_WIDE(3) MVB_Q8_0_WIDE(4) MVB_Q8_0_WIDE(5) MVB_Q8_0_WIDE(6) MVB_Q8_0_WIDE(7) MVB_Q8_0_WIDE(8) MVB_Q8_0_WIDE(16) MVB_Q8_0_WIDE(32)
+#define MVSB_Q8_0_WIDE(N) \
+    extern "C" __global__ void matvec_q8_0_wide_seg_b##N(MVSB_ARGS) { \
+        const uint row = blockIdx.x; \
+        if (row >= rows) return; \
+        ulong ys; float* y = segb_y(segs, row, ys); \
+        matvec_q8_0_wide_batch_body<N>(w_raw, x, xs, y, ys, rows, cols, off); }
+MVSB_Q8_0_WIDE(2) MVSB_Q8_0_WIDE(3) MVSB_Q8_0_WIDE(4)
 
 template <int NB>
 __device__ __forceinline__ void q8_0_dd_rows(const uchar* __restrict__ w, const float* __restrict__ x,

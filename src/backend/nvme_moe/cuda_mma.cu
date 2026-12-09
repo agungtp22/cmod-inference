@@ -1028,6 +1028,95 @@ extern "C" __global__ void __launch_bounds__(256) mmq8_q8_0_128x32(const uchar* 
         uint cols, ulong off, uint ntok) {
     mmq_q8_body_128<32>(w_raw + off, xq, xd, y, ys, rows, cols, ntok, blockIdx.y * 32, 0, 1);
 }
+// Small-M (rows <= 512) Q8_0 int8 Tensor Core GEMM (64x32 tile, 256 threads = 4x2 warps, each 16x16):
+// doubles grid parallelism on wide shapes like hc_*_down_inject (260x8192, n=512 -> 80 blocks vs 24).
+extern "C" __global__ void __launch_bounds__(256) mmq8_q8_0_64x32(const uchar* __restrict__ w_raw,
+        const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, ulong ys, uint rows,
+        uint cols, ulong off, uint ntok) {
+    const uchar* w = w_raw + off;
+    const uint t0 = blockIdx.y * 32;
+    __shared__ __align__(16) uint Wq[64][36];
+    __shared__ __align__(16) uint Xq[32][36];
+    __shared__ __align__(16) float Wd[64][4];
+    __shared__ __align__(16) float Xd[32][4];
+
+    const uint tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint wm = warp >> 1, wn = warp & 1;
+    const uint g4 = lane >> 2, t4 = lane & 3;
+    const uint lr0 = tid >> 2, p = tid & 3;
+    const uint grow0 = min(blockIdx.x * 64 + lr0, rows - 1);
+    const ulong row_bytes = (ulong)(cols >> 5) * 34;
+    const uchar* wrow0 = w + (ulong)grow0 * row_bytes;
+    const uint nb32 = cols >> 5;
+
+    const uint xt = tid >> 3, xc = (tid & 7) * 16;
+    const bool xv = t0 + xt < ntok;
+    const signed char* xqrow = xq + (ulong)(xv ? (t0 + xt) : 0) * cols + xc;
+    const float* xdrow = xd + (ulong)(xv ? (t0 + xt) : 0) * nb32;
+    const bool xdl = xv && ((tid & 7) == 0);
+
+    float c[2][4];
+    #pragma unroll
+    for (uint nt = 0; nt < 2; nt++) c[nt][0] = c[nt][1] = c[nt][2] = c[nt][3] = 0.0f;
+
+    Q8Raw raw0;
+    mmq_load_q8(raw0, wrow0, 0, p);
+    uint4 xv0 = xv ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
+    float4 xd4 = xdl ? *(const float4*)xdrow : make_float4(0.f, 0.f, 0.f, 0.f);
+
+    for (uint kb = 0; kb < cols; kb += MM_BK) {
+        *(uint4*)&Wq[lr0][p * 8] = make_uint4(raw0.q[0], raw0.q[1], raw0.q[2], raw0.q[3]);
+        *(uint4*)&Wq[lr0][p * 8 + 4] = make_uint4(raw0.q[4], raw0.q[5], raw0.q[6], raw0.q[7]);
+        Wd[lr0][p] = mm_h2f(raw0.d);
+        *(uint4*)&Xq[xt][xc >> 2] = xv0;
+        if ((tid & 7) == 0) *(float4*)&Xd[xt][0] = xd4;
+        __syncthreads();
+
+        if (kb + MM_BK < cols) {
+            mmq_load_q8(raw0, wrow0, kb + MM_BK, p);
+            xv0 = xv ? *(const uint4*)(xqrow + kb + MM_BK) : make_uint4(0, 0, 0, 0);
+            xd4 = xdl ? *(const float4*)(xdrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+
+        const uint ra = wm * 16 + g4;
+        #pragma unroll
+        for (uint kp = 0; kp < 4; kp++) {
+            int acc[2][4];
+            const uint kw0 = kp * 8 + t4, kw1 = kw0 + 4;
+            const uint a00 = Wq[ra][kw0], a10 = Wq[ra + 8][kw0];
+            const uint a01 = Wq[ra][kw1], a11 = Wq[ra + 8][kw1];
+            #pragma unroll
+            for (uint nt = 0; nt < 2; nt++) {
+                const uint rb = wn * 16 + nt * 8 + g4;
+                mmq_mma_k32(acc[nt], a00, a10, a01, a11, Xq[rb][kw0], Xq[rb][kw1]);
+            }
+            const float d0 = Wd[ra][kp], d1 = Wd[ra + 8][kp];
+            #pragma unroll
+            for (uint nt = 0; nt < 2; nt++) {
+                const uint tc = wn * 16 + nt * 8 + 2 * t4;
+                const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                c[nt][0] = fmaf((float)acc[nt][0], d0 * x0, c[nt][0]);
+                c[nt][1] = fmaf((float)acc[nt][1], d0 * x1, c[nt][1]);
+                c[nt][2] = fmaf((float)acc[nt][2], d1 * x0, c[nt][2]);
+                c[nt][3] = fmaf((float)acc[nt][3], d1 * x1, c[nt][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint r0 = blockIdx.x * 64 + wm * 16 + g4;
+    #pragma unroll
+    for (uint nt = 0; nt < 2; nt++) {
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            const uint row = r0 + (q >> 1) * 8;
+            const uint tk = t0 + wn * 16 + nt * 8 + 2 * t4 + (q & 1);
+            if (row < rows && tk < ntok) {
+                y[(ulong)tk * ys + row] = c[nt][q];
+            }
+        }
+    }
+}
 extern "C" __global__ void __launch_bounds__(256) mmgq8_q8_0_128x32(const ulong* __restrict__ table, uint table_base,
         const uint4* __restrict__ tiles, const uint* __restrict__ perm, const signed char* __restrict__ xq,
         const float* __restrict__ xd, uint x_group, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off) {

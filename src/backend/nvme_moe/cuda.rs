@@ -164,6 +164,14 @@ fn q4k_shape(rows: u32, cols: u32) -> Option<(&'static str, LaunchConfig)> {
 const Q4K_SPLIT_MAX_ROWS: u32 = 1024;
 const Q4K_SPLIT_MIN_COLS: u32 = 2048;
 
+fn q8_0_wide_cfg(rows: u32, cols: u32) -> Option<LaunchConfig> {
+    if rows <= 512 && cols >= 2048 && cols % 32 == 0 {
+        Some(LaunchConfig { grid_dim: (rows.max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+    } else {
+        None
+    }
+}
+
 fn gen_quant(t: GgmlType) -> Option<&'static GenQuant> {
     GEN_QUANT.iter().find(|g| g.t == t)
 }
@@ -183,7 +191,7 @@ const MMA_KERNELS: &[&str] = &["mm_q6_k_tc", "mmg_q6_k_tc", "moe_group_pairs", "
     "mm_f16_tc", "mm_hc_up_mix_f16",
     "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "quant_q8_32_pair", "swiglu_to_q8_32", "mmq8_q6_k", "mmgq8_q6_k",
     "mmq8_q6_k_128x64", "mmgq8_q6_k_128x32",
-    "mmq8_q8_0_128x64", "mmq8_q8_0_128x32", "mmgq8_q8_0_128x32",
+    "mmq8_q8_0_128x64", "mmq8_q8_0_128x32", "mmq8_q8_0_64x32", "mmgq8_q8_0_128x32",
     "mmq8_q4_k_128x64", "mmq8_q4_k_128x32", "mmgq8_q4_k_128x32",
     "mmq8_q5_k_128x64", "mmq8_q5_k_128x32", "mmgq8_q5_k_128x32",
     "attn_gqa8_tc_rows_partial", "attn_gqa8_tc_q8_rows_partial",
@@ -683,6 +691,20 @@ const KERNELS: &[&str] = &[
     "matvec_q8_0_seg_b2",
     "matvec_q8_0_seg_b3",
     "matvec_q8_0_seg_b4",
+    "matvec_q8_0_wide",
+    "matvec_q8_0_wide_seg",
+    "matvec_q8_0_wide_b2",
+    "matvec_q8_0_wide_b3",
+    "matvec_q8_0_wide_b4",
+    "matvec_q8_0_wide_b5",
+    "matvec_q8_0_wide_b6",
+    "matvec_q8_0_wide_b7",
+    "matvec_q8_0_wide_b8",
+    "matvec_q8_0_wide_b16",
+    "matvec_q8_0_wide_b32",
+    "matvec_q8_0_wide_seg_b2",
+    "matvec_q8_0_wide_seg_b3",
+    "matvec_q8_0_wide_seg_b4",
     "matvec_q8_0_multi_dd",
     "matvec_q8_0_multi_dd2",
     "matvec_q8_0_multi_dd_gu",
@@ -1419,6 +1441,7 @@ impl CudaMoeDevice {
         let (kname, bm, bn) = match (qname, big) {
             ("q6_k", true) => ("mmq8_q6_k_128x64", 128u32, 64u32),
             ("q6_k", false) => ("mmq8_q6_k", 64u32, MMA_TILE_TOK as u32),
+            ("q8_0", _) if rows <= 512 && nt >= 64 => ("mmq8_q8_0_64x32", 64u32, 32u32),
             ("q8_0", true) => ("mmq8_q8_0_128x64", 128u32, 64u32),
             ("q8_0", false) => ("mmq8_q8_0_128x32", 128u32, 32u32),
             ("q4_k", true) => ("mmq8_q4_k_128x64", 128u32, 64u32),
@@ -1555,6 +1578,19 @@ impl CudaMoeDevice {
     /// `out_v`/`out_i`, in two `topk_pass` launches. `cand_*` hold `logits_topk_cand_len(n)`.
     pub fn logits_topk(&self, logits: &impl DevAddr, n: u32, cand_v: &impl DevAddr, cand_i: &impl DevAddr,
                        out_v: &impl DevAddr, out_i: &impl DevAddr) -> Result<()> {
+        self.logits_topk_rows(logits, n, n as u64, cand_v, cand_i, logits_topk_cand_len(n) as u64,
+                              out_v, out_i, LOGITS_TOPK as u64, 1)
+    }
+
+    /// Batched `logits_topk` for `n_rows` rows in 2 launches total (`blockIdx.y = row`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits_topk_rows(&self, logits: &impl DevAddr, n: u32, logits_stride: u64,
+                            cand_v: &impl DevAddr, cand_i: &impl DevAddr, cand_stride: u64,
+                            out_v: &impl DevAddr, out_i: &impl DevAddr, out_stride: u64,
+                            n_rows: u32) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
         let blocks = n.div_ceil(TOPK_CHUNK);
         if blocks * LOGITS_TOPK as u32 > TOPK_CHUNK {
             bail!("logits_topk: n={n} terlalu besar");
@@ -1562,12 +1598,12 @@ impl CudaMoeDevice {
         let chunk = TOPK_CHUNK;
         let none: u64 = 0;
         let (la, cva, cia, ova, oia) = (logits.addr(), cand_v.addr(), cand_i.addr(), out_v.addr(), out_i.addr());
-        launch_k!(self, "topk_pass", cfg1(blocks, 1024), |b| {
-            b.arg(&la).arg(&none).arg(&n).arg(&chunk).arg(&cva).arg(&cia);
+        launch_k!(self, "topk_pass", cfg2(blocks, n_rows, 256), |b| {
+            b.arg(&la).arg(&none).arg(&n).arg(&logits_stride).arg(&chunk).arg(&cva).arg(&cia).arg(&cand_stride);
         });
         let m = blocks * LOGITS_TOPK as u32;
-        launch_k!(self, "topk_pass", cfg1(1, 1024), |b| {
-            b.arg(&cva).arg(&cia).arg(&m).arg(&chunk).arg(&ova).arg(&oia);
+        launch_k!(self, "topk_pass", cfg2(1, n_rows, 256), |b| {
+            b.arg(&cva).arg(&cia).arg(&m).arg(&cand_stride).arg(&chunk).arg(&ova).arg(&oia).arg(&out_stride);
         });
         Ok(())
     }
@@ -1920,6 +1956,11 @@ impl CudaMoeDevice {
                     shared_mem_bytes: 0,
                 },
             ),
+            None if t == GgmlType::Q8_0 && off % 2 == 0 && x.addr() % 16 == 0
+                && q8_0_wide_cfg(rows, cols).is_some() => (
+                "matvec_q8_0_wide",
+                q8_0_wide_cfg(rows, cols).unwrap(),
+            ),
             None if t == GgmlType::Q6K && rows <= Q6K_SPLIT_MAX_ROWS && cols >= Q6K_SPLIT_MIN_COLS => (
                 "matvec_q6_k_split",
                 LaunchConfig { grid_dim: (rows.max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 },
@@ -1963,6 +2004,8 @@ impl CudaMoeDevice {
         let total: u32 = segs.iter().map(|s| s.1).sum();
         let kernel = if !(2..=4).contains(&segs.len()) || !contiguous || segs.iter().any(|s| s.1 == 0) {
             None
+        } else if t == GgmlType::Q8_0 && segs[0].0 % 2 == 0 && xa % 16 == 0 && q8_0_wide_cfg(total, cols).is_some() {
+            Some(("matvec_q8_0_wide_seg", q8_0_wide_cfg(total, cols).unwrap()))
         } else if (t == GgmlType::Q6K
             || (tuned_kq(t).is_some() && segs[0].0 % 2 == 0 && xa % 16 == 0
                 && (t != GgmlType::Q4K || segs.iter().all(|s| q4k_shape(s.1, cols).is_none()))))
@@ -2121,6 +2164,10 @@ impl CudaMoeDevice {
                     shared_mem_bytes: 0,
                 },
             )
+        } else if t == GgmlType::Q8_0 && segs[0].0 % 2 == 0 && xa % 16 == 0 && x_stride % 4 == 0
+            && q8_0_wide_cfg(total, cols).is_some()
+        {
+            (format!("matvec_q8_0_wide_seg_b{n}"), q8_0_wide_cfg(total, cols).unwrap())
         } else if let Some(q) = tuned_kq(t).filter(|_| {
             t != GgmlType::Q6K && cols % tuned_kq_col_align(t) == 0 && segs[0].0 % 2 == 0
                 && xa % 16 == 0 && x_stride % 4 == 0
@@ -2391,6 +2438,8 @@ impl CudaMoeDevice {
         });
         let kind: Option<(&str, LaunchConfig)> = if let Some(sh) = q4k_shape(rows, cols).filter(|_| t == GgmlType::Q4K && tuned_q.is_some()) {
             Some(sh)
+        } else if let Some(cfg) = q8_0_wide_cfg(rows, cols).filter(|_| t == GgmlType::Q8_0 && tuned_q.is_some()) {
+            Some(("q8_0_wide", cfg))
         } else if t == GgmlType::Q6K || tuned_q.is_some() {
             Some((
                 tuned_q.unwrap_or("q6_k"),

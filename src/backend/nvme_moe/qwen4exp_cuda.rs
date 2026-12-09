@@ -949,6 +949,74 @@ mod imp {
         Ok(out)
     }
 
+    /// Quantize BF16/F16 2D weight matrix (`cols % 32 == 0`) to Q8_0 (f16 scale + 32 × i8).
+    /// Halves Hyper-Connection DRAM traffic (~676 MB -> 359 MB/step) & VRAM (~160 MB/GPU)
+    /// while staying higher precision (~8.5 bpw) than Q6_K/Q5_K/Q4_K model weights.
+    fn float16_to_q8_0_bytes(raw: &[u8], ty: GgmlType) -> Result<Vec<u8>> {
+        if raw.len() % 64 != 0 {
+            bail!("data {ty:?} {} byte bukan kelipatan 64 (32 elemen)", raw.len());
+        }
+        let n_blk = raw.len() / 64;
+        let mut out = Vec::with_capacity(n_blk * 34);
+        let is_bf16 = ty == GgmlType::BF16;
+        let mut vals = [0.0f32; 32];
+        for blk in raw.chunks_exact(64) {
+            let mut amax = 0.0f32;
+            for (i, pair) in blk.chunks_exact(2).enumerate() {
+                let u = u16::from_le_bytes([pair[0], pair[1]]);
+                let v = if is_bf16 {
+                    f32::from_bits((u as u32) << 16)
+                } else {
+                    f16::from_bits(u).to_f32()
+                };
+                vals[i] = v;
+                amax = amax.max(v.abs());
+            }
+            let d = amax / 127.0;
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            out.extend_from_slice(&f16::from_f32(d).to_le_bytes());
+            for &v in &vals {
+                let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                out.push(q as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    /// On-load BF16/F16 -> Q8_0 compression for Hyper-Connection (`hc_*_down_inject`, `hc_*_up`,
+    /// `output_hc_*`) matrices (`CMOD_HC_Q8=0` keeps original BF16/F16).
+    fn hc_q8_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_HC_Q8").map_or(true, |v| v != "0"))
+    }
+
+    fn is_hc_q8_candidate(name: &str, info: &GgufTensorInfo) -> bool {
+        hc_q8_on()
+            && matches!(info.ggml_type, GgmlType::BF16 | GgmlType::F16)
+            && info.dims.len() == 2
+            && info.dims[0] % 32 == 0
+            && (name.ends_with(".hc_attn_down_inject.weight")
+                || name.ends_with(".hc_attn_down.weight")
+                || name.ends_with(".hc_attn_inject.weight")
+                || name.ends_with(".hc_attn_up.weight")
+                || name.ends_with(".hc_ffn_down_inject.weight")
+                || name.ends_with(".hc_ffn_down.weight")
+                || name.ends_with(".hc_ffn_inject.weight")
+                || name.ends_with(".hc_ffn_up.weight")
+                || name == "output_hc_down.weight"
+                || name == "output_hc_up.weight")
+    }
+
+    fn packed_tensor_bytes(name: &str, info: &GgufTensorInfo) -> usize {
+        if is_f32_vector_tensor(name) && info.ggml_type != GgmlType::F32 {
+            info.byte_len as usize * 2
+        } else if is_hc_q8_candidate(name, info) {
+            (info.byte_len as usize / 64) * 34
+        } else {
+            info.byte_len as usize
+        }
+    }
+
     fn is_f32_vector_tensor(name: &str) -> bool {
         name.ends_with("_norm.weight")
             || name.ends_with("norm_key.weight")
@@ -983,9 +1051,7 @@ mod imp {
                 if !a.owns(l) || name.contains("_exps") {
                     continue;
                 }
-                // BF16 vectors are widened to F32 on upload; budget 2x for them.
-                let widen = if is_f32_vector_tensor(name) && info.ggml_type != GgmlType::F32 { 2 } else { 1 };
-                total += info.byte_len as usize * widen + RESIDENT_ALIGN;
+                total += packed_tensor_bytes(name, info) + RESIDENT_ALIGN;
                 if name.ends_with(".ssm_a") {
                     gdn_layers += 1;
                 } else if name.ends_with(".attn_q.weight") {
@@ -1013,7 +1079,8 @@ mod imp {
         }
         if is_last {
             let out = if plan.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
-            total += size_of(out) + size_of("output_hc_norm.weight") + size_of("output_hc_down.weight") + size_of("output_hc_up.weight");
+            let psize_of = |n: &str| plan.tensors.get(n).map(|t| packed_tensor_bytes(n, t)).unwrap_or(0);
+            total += size_of(out) + psize_of("output_hc_norm.weight") + psize_of("output_hc_down.weight") + psize_of("output_hc_up.weight");
         }
         total
     }
@@ -1035,7 +1102,7 @@ mod imp {
             if t.name == "token_embd.weight" || t.name == "output.weight" {
                 continue;
             }
-            total += t.byte_len as usize + RESIDENT_ALIGN;
+            total += packed_tensor_bytes(&t.name, t) + RESIDENT_ALIGN;
         }
         let idx = hp.indexer.map_or(0, |ip| (ip.kpool + ip.max_blocks(hp.max_ctx)) * ip.head_dim * 2);
         total += kv_pool_bytes_for(hp, kv_q8) + n_slots * idx;
@@ -1591,6 +1658,8 @@ mod imp {
                 for &info in infos {
                     let (bytes, eff_type) = if is_f32_vector_tensor(&info.name) {
                         (read_tensor_as_f32_bytes(files, info)?, GgmlType::F32)
+                    } else if is_hc_q8_candidate(&info.name, info) {
+                        (float16_to_q8_0_bytes(&read_raw_in(files, info)?, info.ggml_type)?, GgmlType::Q8_0)
                     } else if q8_to_f16 && info.ggml_type == GgmlType::Q8_0 && info.dims.len() == 2 {
                         (q8_0_to_f16_bytes(&read_raw_in(files, info)?)?, GgmlType::F16)
                     } else {
@@ -3417,16 +3486,18 @@ mod imp {
                             n_l,
                         )?;
                         let cand = logits_topk_cand_len(hp.n_vocab);
-                        for j in lb..lb + n_l {
-                            m.logits_topk(
-                                &row(&b.logits, j, d.n_vocab),
-                                hp.n_vocab,
-                                &row(&b.topk_cand_v, j, cand),
-                                &row(&b.topk_cand_i, j, cand),
-                                &row(&b.topk_v, j, LOGITS_TOPK),
-                                &row(&b.topk_i, j, LOGITS_TOPK),
-                            )?;
-                        }
+                        m.logits_topk_rows(
+                            &row(&b.logits, lb, d.n_vocab),
+                            hp.n_vocab,
+                            d.n_vocab as u64,
+                            &row(&b.topk_cand_v, lb, cand),
+                            &row(&b.topk_cand_i, lb, cand),
+                            cand as u64,
+                            &row(&b.topk_v, lb, LOGITS_TOPK),
+                            &row(&b.topk_i, lb, LOGITS_TOPK),
+                            LOGITS_TOPK as u64,
+                            n_l as u32,
+                        )?;
                     }
                     inner.gpus[cur].dev.capture_end_launch(stage_key(cur, n_l))
                 })();
@@ -3598,16 +3669,18 @@ mod imp {
                     n_l,
                 )?;
                 let cand = logits_topk_cand_len(hp.n_vocab);
-                for j in lb..lb + n_l {
-                    m.logits_topk(
-                        &row(&b.logits, j, d.n_vocab),
-                        hp.n_vocab,
-                        &row(&b.topk_cand_v, j, cand),
-                        &row(&b.topk_cand_i, j, cand),
-                        &row(&b.topk_v, j, LOGITS_TOPK),
-                        &row(&b.topk_i, j, LOGITS_TOPK),
-                    )?;
-                }
+                m.logits_topk_rows(
+                    &row(&b.logits, lb, d.n_vocab),
+                    hp.n_vocab,
+                    d.n_vocab as u64,
+                    &row(&b.topk_cand_v, lb, cand),
+                    &row(&b.topk_cand_i, lb, cand),
+                    cand as u64,
+                    &row(&b.topk_v, lb, LOGITS_TOPK),
+                    &row(&b.topk_i, lb, LOGITS_TOPK),
+                    LOGITS_TOPK as u64,
+                    n_l as u32,
+                )?;
                 Ok(())
             };
             if graphs_ok() && gdn_cached_graph_on() && nm <= graph_max_rows() && nm <= 16 {
@@ -3872,10 +3945,18 @@ mod imp {
                         d.embd, &row(&g.bufs.logits, lb, d.n_vocab), d.n_vocab, nl)?;
                     let cand = logits_topk_cand_len(hp.n_vocab);
                     let b = &g.bufs;
-                    for j in lb..lb + nl {
-                        m.logits_topk(&row(&b.logits, j, d.n_vocab), nv, &row(&b.topk_cand_v, j, cand),
-                            &row(&b.topk_cand_i, j, cand), &row(&b.topk_v, j, LOGITS_TOPK), &row(&b.topk_i, j, LOGITS_TOPK))?;
-                    }
+                    m.logits_topk_rows(
+                        &row(&b.logits, lb, d.n_vocab),
+                        nv,
+                        d.n_vocab as u64,
+                        &row(&b.topk_cand_v, lb, cand),
+                        &row(&b.topk_cand_i, lb, cand),
+                        cand as u64,
+                        &row(&b.topk_v, lb, LOGITS_TOPK),
+                        &row(&b.topk_i, lb, LOGITS_TOPK),
+                        LOGITS_TOPK as u64,
+                        nl as u32,
+                    )?;
                 }
                 Ok(())
             })();
