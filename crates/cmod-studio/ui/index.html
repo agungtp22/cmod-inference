@@ -265,19 +265,58 @@
     .assistant-body p { margin: 0 0 12px; }
     .assistant-body > :last-child { margin-bottom: 0; }
     .assistant-body h1, .assistant-body h2, .assistant-body h3, .assistant-body h4, .assistant-body h5, .assistant-body h6 {
-      margin: 20px 0 8px; line-height: 1.3; font-weight: 700; letter-spacing: -.01em;
+      margin: 22px 0 9px; line-height: 1.32; font-weight: 700; letter-spacing: -.015em;
     }
-    .assistant-body h1 { font-size: 20px; } .assistant-body h2 { font-size: 17.5px; }
+    .assistant-body h1 { font-size: 20.5px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+    .assistant-body h2 { font-size: 17.5px; padding-bottom: 5px; border-bottom: 1px solid var(--border); }
     .assistant-body h3 { font-size: 15.5px; } .assistant-body h4, .assistant-body h5, .assistant-body h6 { font-size: 14.5px; }
     .assistant-body ul, .assistant-body ol { margin: 4px 0 12px; padding-left: 22px; }
-    .assistant-body li { margin-bottom: 4px; }
-    .assistant-body li::marker { color: var(--muted); }
-    .assistant-body hr { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
+    .assistant-body li { margin-bottom: 5px; }
+    .assistant-body li::marker { color: var(--muted); font-weight: 600; }
+    .assistant-body hr { border: 0; border-top: 1px solid var(--border); margin: 20px 0; }
     .assistant-body a { color: var(--brand); text-decoration: underline; text-underline-offset: 2px; }
-    .assistant-body blockquote { margin: 8px 0 12px; padding: 2px 14px; border-left: 3px solid var(--border-strong); color: var(--text-2); }
+    .assistant-body blockquote {
+      margin: 10px 0 14px; padding: 8px 14px; border-left: 3px solid var(--brand);
+      background: color-mix(in srgb, var(--surface-2) 60%, transparent); border-radius: 0 9px 9px 0; color: var(--text-2);
+    }
+    .assistant-body blockquote > :last-child { margin-bottom: 0; }
     .assistant-body code.inline-code {
       background: var(--surface-2); border: 1px solid var(--border); padding: 1px 5px; border-radius: 5px; font-size: .86em;
     }
+
+    /* Native MathML typography for LaTeX formulas */
+    .math-block {
+      position: relative; margin: 12px 0 16px; padding: 14px 20px;
+      border-radius: 12px; border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+      overflow-x: auto; overflow-y: hidden; text-align: center;
+    }
+    .math-block math {
+      font-family: math, "Cambria Math", "STIX Two Math", "Latin Modern Math", "Times New Roman", serif;
+      font-size: 1.15em; line-height: 1.4; color: var(--text);
+    }
+    .math-block .math-copy {
+      position: absolute; top: 6px; right: 6px; opacity: 0; transition: opacity .15s;
+      background: var(--surface); border: 1px solid var(--border);
+    }
+    .math-block:hover .math-copy, .math-block .math-copy:focus-visible { opacity: 1; }
+    .math-inline {
+      display: inline-block; vertical-align: baseline; padding: 0 1.5px;
+    }
+    .math-inline math {
+      font-family: math, "Cambria Math", "STIX Two Math", "Latin Modern Math", "Times New Roman", serif;
+      font-size: 1.05em; color: var(--text);
+    }
+    math .math-boxed {
+      display: inline-block; padding: 5px 12px; margin: 2px 0; border-radius: 8px;
+      border: 1.5px solid color-mix(in srgb, var(--brand) 65%, var(--border-strong));
+      background: color-mix(in srgb, var(--brand-soft) 70%, var(--surface));
+    }
+    math .math-cancel { text-decoration: line-through; }
+    math mtable.math-cases mtd { text-align: left; padding: 2px 8px; }
+    math mtable.math-aligned mtd:nth-child(odd) { text-align: right; padding: 2px 4px; }
+    math mtable.math-aligned mtd:nth-child(even) { text-align: left; padding: 2px 4px; }
+    math mtable.math-matrix mtd { text-align: center; padding: 2px 7px; }
     .assistant-body.streaming > p:last-child::after,
     .assistant-body.streaming > ul:last-child > li:last-child::after,
     .assistant-body.streaming > ol:last-child > li:last-child::after,
@@ -918,6 +957,25 @@
     .key-reveal .endpoint { background: var(--surface); }
     .key-reveal .kr-note { font-size: 12px; color: var(--text-2); }
     .keys-empty { font-size: 13px; color: var(--muted); padding: 4px 0; }
+    /* Usage analytics */
+    .usage-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 980px) { .usage-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 520px) { .usage-tiles { grid-template-columns: 1fr; } }
+    .tile .t-value.ok { color: var(--ok); }
+    .usage-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 900px) { .usage-split { grid-template-columns: 1fr; } }
+    .usage-legend { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+    .usage-legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .usage-legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+    .usage-chart-wrap { position: relative; width: 100%; height: 210px; }
+    .usage-chart-wrap svg { width: 100%; height: 100%; overflow: visible; }
+    .u-pill { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; font-family: var(--mono); }
+    .u-pill.ok { color: var(--ok); background: var(--ok-soft); }
+    .u-pill.brand { color: var(--brand); background: var(--brand-soft); }
+    .u-pill.muted { color: var(--muted); background: var(--surface-2); }
+    .u-pill.err { color: var(--danger); background: var(--danger-soft); }
+    .u-cache-bar { display: flex; width: 100%; height: 10px; border-radius: 999px; overflow: hidden; background: var(--surface-2); gap: 2px; }
+    .u-cache-bar > div { height: 100%; transition: width .25s ease; }
 </style>
 </head>
 <body>
@@ -926,6 +984,7 @@
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8.5 8.5 0 0 1-12.4 7.6L4 20.5l1-4.4A8.5 8.5 0 1 1 21 12z"/></symbol>
   <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h16M7 16v-5M12 16V7M17 16v-8"/></symbol>
   <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8 12 3 3 8l9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/></symbol>
   <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6M16 6l6 6-6 6"/></symbol>
   <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9.5 4v16"/></symbol>
@@ -1000,6 +1059,7 @@
     <nav class="sb-nav" aria-label="Sections">
       <button class="nav-item active" data-tab="chat"><svg class="i"><use href="#i-chat"/></svg><span>Chat</span></button>
       <button class="nav-item" data-tab="playground"><svg class="i"><use href="#i-zap"/></svg><span>Playground</span></button>
+      <button class="nav-item" data-tab="usage"><svg class="i"><use href="#i-chart"/></svg><span>Usage</span></button>
       <button class="nav-item" data-tab="monitor"><svg class="i"><use href="#i-activity"/></svg><span>Live monitor</span><span id="sb-kv-pill" class="nav-aside"></span></button>
       <button class="nav-item" data-tab="models"><svg class="i"><use href="#i-box"/></svg><span>Models</span></button>
       <button class="nav-item" data-tab="setup"><svg class="i"><use href="#i-code"/></svg><span>IDE &amp; API setup</span></button>
@@ -1261,6 +1321,108 @@ Cara mengganti kata sandi akun saya</textarea>
               <button id="con-copy" class="btn sm" data-copy="con-output"><svg class="i sm"><use href="#i-copy"/></svg>Copy response</button>
             </div>
             <pre id="con-output" class="snippet tall"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───── USAGE ───── -->
+    <section id="tab-usage" class="view">
+      <div class="scroll-view">
+        <div class="container">
+          <div class="page-head">
+            <div>
+              <h2>Usage analytics</h2>
+              <p>Token consumption, prefix cache hits, and latency for your account <span id="usage-account" class="mono"></span>.</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <div class="seg" id="usage-range">
+                <button data-r="24h">24h</button>
+                <button data-r="7d">7d</button>
+                <button data-r="30d" class="active">30d</button>
+                <button data-r="all">All</button>
+              </div>
+              <button id="usage-refresh-btn" class="btn sm"><svg class="i sm"><use href="#i-refresh"/></svg>Refresh</button>
+              <button id="usage-csv-btn" class="btn sm"><svg class="i sm"><use href="#i-download"/></svg>CSV</button>
+            </div>
+          </div>
+
+          <div class="usage-tiles" id="usage-cards">
+            <div class="tile"><div class="t-label">Total tokens</div><div class="t-value">—</div><div class="t-sub">Loading…</div></div>
+            <div class="tile"><div class="t-label">Input tokens</div><div class="t-value">—</div><div class="t-sub"></div></div>
+            <div class="tile"><div class="t-label">Cache hits</div><div class="t-value ok">—</div><div class="t-sub"></div></div>
+            <div class="tile"><div class="t-label">Output tokens</div><div class="t-value">—</div><div class="t-sub"></div></div>
+            <div class="tile"><div class="t-label">Avg decode speed</div><div class="t-value">—</div><div class="t-sub"></div></div>
+            <div class="tile"><div class="t-label">Avg TTFT</div><div class="t-value">—</div><div class="t-sub"></div></div>
+          </div>
+
+          <div class="card" style="gap:12px">
+            <div class="toolbar">
+              <div class="card-h">Token breakdown &amp; activity</div>
+              <div class="usage-legend">
+                <span><i style="background:var(--brand)"></i>Uncached input</span>
+                <span><i style="background:var(--ok)"></i>Cached input (cache hit)</span>
+                <span><i style="background:var(--warn)"></i>Output</span>
+              </div>
+            </div>
+            <div class="u-cache-bar" id="usage-ratio-bar" title="Share of uncached input, cached input, and output tokens"></div>
+            <div class="usage-chart-wrap" id="usage-chart"></div>
+          </div>
+
+          <div class="usage-split">
+            <div class="card">
+              <div class="card-h">By source (Studio vs API keys)</div>
+              <div style="overflow-x:auto">
+                <table class="data">
+                  <thead>
+                    <tr>
+                      <th>Source</th><th class="num">Reqs</th><th class="num">Input</th>
+                      <th class="num">Cache</th><th class="num">Hit %</th><th class="num">Output</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usage-source-body">
+                    <tr><td colspan="6" class="muted">No data yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-h">By model</div>
+              <div style="overflow-x:auto">
+                <table class="data">
+                  <thead>
+                    <tr>
+                      <th>Model</th><th class="num">Reqs</th><th class="num">Input</th>
+                      <th class="num">Cache</th><th class="num">Output</th><th class="num">Tok/s</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usage-model-body">
+                    <tr><td colspan="6" class="muted">No data yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="toolbar">
+              <div class="card-h">Recent requests</div>
+              <span class="mono" style="font-size:11.5px;color:var(--muted)" id="usage-recent-meta"></span>
+            </div>
+            <div style="overflow-x:auto">
+              <table class="data">
+                <thead>
+                  <tr>
+                    <th>Time</th><th>Source</th><th>Model</th><th class="num">Input</th>
+                    <th class="num">Cache</th><th class="num">Output</th><th class="num">Tok/s</th>
+                    <th class="num">TTFT</th><th class="num">Duration</th>
+                  </tr>
+                </thead>
+                <tbody id="usage-recent-body">
+                  <tr><td colspan="9" class="muted">No requests recorded yet. Send a chat message or API call to start tracking.</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>
@@ -2317,6 +2479,7 @@ $('key-form').addEventListener('submit', async (e) => {
     if (store.info && store.info.db) reloadServerThreads();
     pollStatus();
     if ($('tab-models').classList.contains('active')) loadModels();
+    if ($('tab-usage').classList.contains('active')) loadUsage();
   } else if (res === 'invalid') {
     setKeyStatus('danger', key ? 'Key rejected. Check the value passed to --api-key.' : 'This server requires an API key.');
     $('key-input').focus();
@@ -2428,6 +2591,7 @@ $('login-form').addEventListener('submit', async (e) => {
     pollStatus();
     loadWebStatus();
     if ($('tab-models').classList.contains('active')) loadModels();
+    if ($('tab-usage').classList.contains('active')) loadUsage();
     return;
   }
   const msg = !r ? 'Server unreachable — is cmod serve running?' : (j && j.error && j.error.message) || 'Sign-in failed (HTTP ' + r.status + ')';
@@ -2545,13 +2709,14 @@ function setDrawer(open) {
 $('toggle-drawer-btn').addEventListener('click', () => setDrawer($('params-drawer').classList.contains('hidden')));
 $('close-drawer-btn').addEventListener('click', () => setDrawer(false));
 
-const TABS = ['chat', 'playground', 'monitor', 'models', 'setup', 'settings'];
+const TABS = ['chat', 'playground', 'usage', 'monitor', 'models', 'setup', 'settings'];
 function switchTab(tab) {
   if (ADMIN_TABS.includes(tab) && !isAdmin()) tab = 'chat';
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === 'tab-' + tab));
   const hash = tab === 'chat' ? '' : '#' + tab;
   if (location.hash !== hash) history.replaceState(null, '', location.pathname + location.search + hash);
+  if (tab === 'usage') loadUsage();
   if (tab === 'models') loadModels();
   if (tab === 'setup') { renderSnippets(); if (auth.login && auth.user) loadKeys(); }
   if (tab === 'monitor') { pollStatus(); loadHardware(); }
@@ -3304,8 +3469,521 @@ function highlight(code, lang) {
   return frag;
 }
 
+// ═════════════════════════════ LaTeX → Native MathML renderer (offline, zero innerHTML) ═════════════════════════════
+const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+function mel(tag, text, attrs) {
+  const n = document.createElementNS(MATH_NS, tag);
+  if (text != null) n.textContent = text;
+  if (attrs) for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  return n;
+}
+const TEX_GREEK = {
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ϵ', varepsilon: 'ε',
+  zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ',
+  lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', omicron: 'ο', pi: 'π', varpi: 'ϖ',
+  rho: 'ρ', varrho: 'ϱ', sigma: 'σ', varsigma: 'ς', tau: 'τ', upsilon: 'υ',
+  phi: 'ϕ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
+  Sigma: 'Σ', Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+};
+const TEX_SYMS = {
+  infty: '∞', partial: '∂', nabla: '∇', pm: '±', mp: '∓', times: '×', div: '÷',
+  cdot: '⋅', cdots: '⋯', ldots: '…', dots: '…', vdots: '⋮', ddots: '⋱',
+  ast: '∗', star: '⋆', circ: '∘', bullet: '•', oplus: '⊕', otimes: '⊗', odot: '⊙',
+  le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠', approx: '≈',
+  equiv: '≡', cong: '≅', sim: '∼', simeq: '≃', propto: '∝', ll: '≪', gg: '≫',
+  in: '∈', notin: '∉', ni: '∋', subset: '⊂', subseteq: '⊆', supset: '⊃', supseteq: '⊇',
+  cup: '∪', cap: '∩', setminus: '∖', emptyset: '∅', varnothing: '∅',
+  forall: '∀', exists: '∃', nexists: '∄', neg: '¬', lnot: '¬', land: '∧', wedge: '∧',
+  lor: '∨', vee: '∨', top: '⊤', bot: '⊥', perp: '⊥', parallel: '∥', mid: '∣', nmid: '∤',
+  to: '→', rightarrow: '→', gets: '←', leftarrow: '←', leftrightarrow: '↔',
+  Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔', implies: '⟹', iff: '⟺',
+  mapsto: '↦', longrightarrow: '⟶', longleftarrow: '⟵', uparrow: '↑', downarrow: '↓',
+  angle: '∠', triangle: '△', square: '□', degree: '°', prime: '′', hbar: 'ℏ',
+  ell: 'ℓ', Re: 'ℜ', Im: 'ℑ', aleph: 'ℵ', wp: '℘', therefore: '∴', because: '∵',
+  langle: '⟨', rangle: '⟩', lfloor: '⌊', rfloor: '⌋', lceil: '⌈', rceil: '⌉',
+  vert: '|', Vert: '‖', backslash: '\\',
+};
+const TEX_BIGOPS = {
+  sum: '∑', prod: '∏', coprod: '∐', int: '∫', iint: '∬', iiint: '∭', oint: '∮',
+  bigcup: '⋃', bigcap: '⋂', bigoplus: '⨁', bigotimes: '⨂', bigvee: '⋁', bigwedge: '⋀',
+};
+const TEX_FUNCS = new Set([
+  'sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'arcsin', 'arccos', 'arctan',
+  'sinh', 'cosh', 'tanh', 'coth', 'log', 'ln', 'lg', 'exp',
+  'lim', 'limsup', 'liminf', 'sup', 'inf', 'max', 'min',
+  'arg', 'det', 'dim', 'gcd', 'hom', 'ker', 'Pr', 'deg', 'mod', 'bmod',
+]);
+const TEX_LIMIT_OPS = new Set([
+  'sum', 'prod', 'coprod', 'bigcup', 'bigcap', 'bigoplus', 'bigotimes', 'bigvee', 'bigwedge',
+  'lim', 'limsup', 'liminf', 'sup', 'inf', 'max', 'min', 'det', 'gcd', 'Pr',
+]);
+const TEX_BB = {
+  A: '𝔸', B: '𝔹', C: 'ℂ', D: '𝔻', E: '𝔼', F: '𝔽', G: '𝔾', H: 'ℍ', I: '𝕀', J: '𝕁',
+  K: '𝕂', L: '𝕃', M: '𝕄', N: 'ℕ', O: '𝕆', P: 'ℙ', Q: 'ℚ', R: 'ℝ', S: '𝕊', T: '𝕋',
+  U: '𝕌', V: '𝕍', W: '𝕎', X: '𝕏', Y: '𝕐', Z: 'ℤ',
+};
+const TEX_CAL = {
+  A: '𝒜', B: 'ℬ', C: '𝒞', D: '𝒟', E: 'ℰ', F: 'ℱ', G: '𝒢', H: 'ℋ', I: 'ℐ', J: '𝒥',
+  K: '𝒦', L: 'ℒ', M: 'ℳ', N: '𝒩', O: '𝒪', P: '𝒫', Q: '𝒬', R: 'ℛ', S: '𝒮', T: '𝒯',
+  U: '𝒰', V: '𝒱', W: '𝒲', X: '𝒳', Y: '𝒴', Z: '𝒵',
+};
+const TEX_ACCENTS = {
+  hat: '^', widehat: '^', bar: '¯', overline: '¯', vec: '→', tilde: '~', widetilde: '~',
+  dot: '˙', ddot: '¨', check: 'ˇ', breve: '˘', acute: '´', grave: '`',
+};
+const TEX_DELIM = {
+  '(': '(', ')': ')', '[': '[', ']': ']', '{': '{', '}': '}', '|': '|', '/': '/',
+  '.': '', 'lbrace': '{', 'rbrace': '}', 'vert': '|', 'Vert': '‖', '|cmd': '‖',
+  'langle': '⟨', 'rangle': '⟩', 'lfloor': '⌊', 'rfloor': '⌋', 'lceil': '⌈', 'rceil': '⌉',
+  'backslash': '\\',
+};
+const TEX_SPACES = { ',': '0.167em', ';': '0.278em', ':': '0.222em', ' ': '0.25em', '!': '-0.167em', quad: '1em', qquad: '2em' };
+const TEX_ENV_FENCES = {
+  pmatrix: ['(', ')'], bmatrix: ['[', ']'], Bmatrix: ['{', '}'],
+  vmatrix: ['|', '|'], Vmatrix: ['‖', '‖'], cases: ['{', ''], dcases: ['{', ''],
+};
+
+function texReadRawGroup(src, pos) {
+  while (pos < src.length && /\s/.test(src[pos])) pos++;
+  if (src[pos] !== '{') {
+    if (pos >= src.length) return ['', pos];
+    return [src[pos], pos + 1];
+  }
+  pos++;
+  let depth = 1, out = '';
+  while (pos < src.length && depth > 0) {
+    const ch = src[pos];
+    if (ch === '\\' && pos + 1 < src.length) {
+      const nx = src[pos + 1];
+      if ('{}$%&_# '.includes(nx)) { out += nx; pos += 2; continue; }
+    }
+    if (ch === '{') { depth++; out += ch; }
+    else if (ch === '}') { depth--; if (depth > 0) out += ch; }
+    else out += ch;
+    pos++;
+  }
+  return [out, pos];
+}
+
+function texParseToMathML(src, display) {
+  const S = { src: (src || '').trim(), pos: 0, display: !!display, depth: 0 };
+  const skipWs = () => { while (S.pos < S.src.length && /\s/.test(S.src[S.pos])) S.pos++; };
+  const peek = () => S.src[S.pos];
+
+  function readCmd() {
+    S.pos++; // skip '\'
+    if (S.pos >= S.src.length) return '';
+    const ch = S.src[S.pos];
+    if (!/[A-Za-z]/.test(ch)) { S.pos++; return ch; }
+    let s = '';
+    while (S.pos < S.src.length && /[A-Za-z]/.test(S.src[S.pos])) s += S.src[S.pos++];
+    return s;
+  }
+
+  function readDelim() {
+    skipWs();
+    if (S.pos >= S.src.length) return '';
+    if (peek() === '\\') {
+      const c = readCmd();
+      if (c === '|') return '‖';
+      if (c === '{' || c === '}') return c;
+      return TEX_DELIM[c] ?? c;
+    }
+    const ch = S.src[S.pos++];
+    return TEX_DELIM[ch] ?? ch;
+  }
+
+  function readOptBracket() {
+    skipWs();
+    if (peek() !== '[') return null;
+    S.pos++;
+    const nodes = parseSeq((ch) => ch === ']');
+    if (peek() === ']') S.pos++;
+    return wrapRow(nodes);
+  }
+
+  function wrapRow(nodes) {
+    if (!nodes.length) return mel('mrow');
+    return nodes.length === 1 ? nodes[0] : (() => { const r = mel('mrow'); r.append(...nodes); return r; })();
+  }
+
+  function readArg() {
+    skipWs();
+    if (S.pos >= S.src.length) return mel('mrow');
+    if (peek() === '{') {
+      S.pos++;
+      const nodes = parseSeq((ch) => ch === '}');
+      if (peek() === '}') S.pos++;
+      return wrapRow(nodes);
+    }
+    return parseAtom(false) || mel('mrow');
+  }
+
+  function parseEnv(envName) {
+    const endTag = '\\end{' + envName + '}';
+    // Optional alignment spec like \begin{array}{ccc}
+    if (envName === 'array') {
+      skipWs();
+      if (peek() === '{') { const [, nextPos] = texReadRawGroup(S.src, S.pos); S.pos = nextPos; }
+    }
+    const rows = [[]];
+    let cell = [];
+    while (S.pos < S.src.length) {
+      skipWs();
+      if (S.src.startsWith(endTag, S.pos)) { S.pos += endTag.length; break; }
+      if (peek() === '&') {
+        S.pos++;
+        rows[rows.length - 1].push(wrapRow(cell));
+        cell = [];
+        continue;
+      }
+      if (S.src.startsWith('\\\\', S.pos)) {
+        S.pos += 2;
+        // Skip optional \\[4pt] spacing
+        skipWs();
+        if (peek() === '[') { while (S.pos < S.src.length && peek() !== ']') S.pos++; if (peek() === ']') S.pos++; }
+        rows[rows.length - 1].push(wrapRow(cell));
+        cell = [];
+        rows.push([]);
+        continue;
+      }
+      const node = parseScripted();
+      if (node) cell.push(node);
+      else S.pos++;
+    }
+    if (cell.length || rows[rows.length - 1].length) rows[rows.length - 1].push(wrapRow(cell));
+    const table = mel('mtable');
+    if (envName === 'cases' || envName === 'dcases') table.setAttribute('class', 'math-cases');
+    else if (envName.startsWith('align') || envName === 'split') table.setAttribute('class', 'math-aligned');
+    else if (envName.includes('matrix') || envName === 'array') table.setAttribute('class', 'math-matrix');
+    for (const r of rows) {
+      if (!r.length) continue;
+      const tr = mel('mtr');
+      for (const tdNode of r) { const td = mel('mtd'); td.append(tdNode); tr.append(td); }
+      table.append(tr);
+    }
+    const fences = TEX_ENV_FENCES[envName];
+    if (!fences) return table;
+    const row = mel('mrow');
+    if (fences[0]) row.append(mel('mo', fences[0], { stretchy: 'true', symmetric: 'true' }));
+    row.append(table);
+    if (fences[1]) row.append(mel('mo', fences[1], { stretchy: 'true', symmetric: 'true' }));
+    return row;
+  }
+
+  function parseAtom(allowControl) {
+    if (S.depth > 32) return null;
+    skipWs();
+    if (S.pos >= S.src.length) return null;
+    const ch = peek();
+    if (ch === '}' || ch === '&') return null;
+    if (ch === '{') {
+      S.depth++;
+      S.pos++;
+      const nodes = parseSeq((c) => c === '}');
+      if (peek() === '}') S.pos++;
+      S.depth--;
+      return wrapRow(nodes);
+    }
+    if (ch === '\\') {
+      if (S.src.startsWith('\\\\', S.pos)) return allowControl ? null : null;
+      const saved = S.pos;
+      const cmd = readCmd();
+      if (cmd === 'right' || cmd === 'end') { S.pos = saved; return null; }
+      if (cmd === 'limits' || cmd === 'nolimits' || cmd === 'displaystyle' || cmd === 'textstyle' || cmd === 'scriptstyle') {
+        return mel('mrow');
+      }
+      if (cmd === 'left') {
+        const l = readDelim();
+        S.depth++;
+        const inner = parseSeq(() => S.src.startsWith('\\right', S.pos));
+        S.depth--;
+        let r = '';
+        if (S.src.startsWith('\\right', S.pos)) { S.pos += 6; r = readDelim(); }
+        const row = mel('mrow');
+        if (l) row.append(mel('mo', l, { stretchy: 'true', symmetric: 'true' }));
+        if (inner.length) row.append(...inner);
+        if (r) row.append(mel('mo', r, { stretchy: 'true', symmetric: 'true' }));
+        return row;
+      }
+      if (/^(?:big|Big|bigg|Bigg)[lrm]?$/.test(cmd)) {
+        const d = readDelim();
+        return d ? mel('mo', d, { stretchy: 'true' }) : mel('mrow');
+      }
+      if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac' || cmd === 'cfrac') {
+        S.depth++;
+        const num = readArg(), den = readArg();
+        S.depth--;
+        const f = mel('mfrac');
+        f.append(num, den);
+        return f;
+      }
+      if (cmd === 'binom' || cmd === 'dbinom' || cmd === 'tbinom') {
+        S.depth++;
+        const a = readArg(), b = readArg();
+        S.depth--;
+        const f = mel('mfrac', null, { linethickness: '0' });
+        f.append(a, b);
+        const row = mel('mrow');
+        row.append(mel('mo', '(', { stretchy: 'true' }), f, mel('mo', ')', { stretchy: 'true' }));
+        return row;
+      }
+      if (cmd === 'sqrt') {
+        S.depth++;
+        const idx = readOptBracket();
+        const body = readArg();
+        S.depth--;
+        if (idx) { const r = mel('mroot'); r.append(body, idx); return r; }
+        const r = mel('msqrt'); r.append(body); return r;
+      }
+      if (cmd === 'boxed') {
+        S.depth++;
+        const inner = readArg();
+        S.depth--;
+        const box = mel('mrow', null, { class: 'math-boxed' });
+        box.append(inner);
+        return box;
+      }
+      if (cmd === 'cancel' || cmd === 'bcancel' || cmd === 'xcancel') {
+        S.depth++;
+        const inner = readArg();
+        S.depth--;
+        const box = mel('mrow', null, { class: 'math-cancel' });
+        box.append(inner);
+        return box;
+      }
+      if (cmd === 'text' || cmd === 'textrm' || cmd === 'textbf' || cmd === 'textit' || cmd === 'mbox' || cmd === 'operatorname') {
+        const [txt, nextPos] = texReadRawGroup(S.src, S.pos);
+        S.pos = nextPos;
+        const attrs = {};
+        if (cmd === 'textbf') attrs.style = 'font-weight:700';
+        else if (cmd === 'textit') attrs.style = 'font-style:italic';
+        const node = mel(cmd === 'operatorname' ? 'mo' : 'mtext', txt, attrs);
+        if (cmd === 'operatorname') node._movable = true;
+        return node;
+      }
+      if (cmd === 'mathbb' || cmd === 'mathcal') {
+        const [txt, nextPos] = texReadRawGroup(S.src, S.pos);
+        S.pos = nextPos;
+        const map = cmd === 'mathbb' ? TEX_BB : TEX_CAL;
+        const mapped = [...txt].map((c) => map[c] || c).join('');
+        return mel('mi', mapped, { mathvariant: 'normal' });
+      }
+      if (cmd === 'mathrm' || cmd === 'mathbf' || cmd === 'boldsymbol' || cmd === 'mathit' || cmd === 'mathsf' || cmd === 'mathtt' || cmd === 'bm') {
+        S.depth++;
+        const inner = readArg();
+        S.depth--;
+        const styleMap = {
+          mathrm: 'font-style:normal', mathbf: 'font-weight:700;font-style:normal',
+          boldsymbol: 'font-weight:700', bm: 'font-weight:700',
+          mathit: 'font-style:italic', mathsf: 'font-family:var(--sans);font-style:normal',
+          mathtt: 'font-family:var(--mono);font-style:normal',
+        };
+        const r = mel('mrow', null, { style: styleMap[cmd] });
+        r.append(inner);
+        return r;
+      }
+      if (cmd === 'color' || cmd === 'textcolor') {
+        const [col, nextPos] = texReadRawGroup(S.src, S.pos);
+        S.pos = nextPos;
+        S.depth++;
+        const inner = readArg();
+        S.depth--;
+        const r = mel('mrow');
+        if (/^(?:[a-zA-Z]{3,20}|#[0-9a-fA-F]{3,8})$/.test(col.trim())) r.setAttribute('style', 'color:' + col.trim());
+        r.append(inner);
+        return r;
+      }
+      if (cmd === 'overset' || cmd === 'stackrel') {
+        S.depth++;
+        const over = readArg(), base = readArg();
+        S.depth--;
+        const n = mel('mover'); n.append(base, over); return n;
+      }
+      if (cmd === 'underset') {
+        S.depth++;
+        const under = readArg(), base = readArg();
+        S.depth--;
+        const n = mel('munder'); n.append(base, under); return n;
+      }
+      if (cmd === 'underline') {
+        S.depth++;
+        const base = readArg();
+        S.depth--;
+        const n = mel('munder'); n.append(base, mel('mo', '_', { stretchy: 'true' })); return n;
+      }
+      if (TEX_ACCENTS[cmd]) {
+        S.depth++;
+        const base = readArg();
+        S.depth--;
+        const n = mel('mover', null, { accent: 'true' });
+        n.append(base, mel('mo', TEX_ACCENTS[cmd], { stretchy: cmd.startsWith('wide') || cmd === 'overline' ? 'true' : 'false' }));
+        return n;
+      }
+      if (cmd === 'begin') {
+        const [env, nextPos] = texReadRawGroup(S.src, S.pos);
+        S.pos = nextPos;
+        S.depth++;
+        const res = parseEnv(env.trim());
+        S.depth--;
+        return res;
+      }
+      if (cmd === 'pmod') {
+        S.depth++;
+        const inner = readArg();
+        S.depth--;
+        const r = mel('mrow');
+        r.append(mel('mspace', null, { width: '0.4em' }), mel('mo', '('), mel('mi', 'mod', { mathvariant: 'normal' }), mel('mspace', null, { width: '0.25em' }), inner, mel('mo', ')'));
+        return r;
+      }
+      if (cmd === 'not') {
+        skipWs();
+        if (peek() === '=') { S.pos++; return mel('mo', '≠'); }
+        if (peek() === '\\') {
+          const nx = readCmd();
+          const neg = { in: '∉', subset: '⊄', subseteq: '⊈', equiv: '≢', sim: '≁', approx: '≉' };
+          return mel('mo', neg[nx] || ('¬' + (TEX_SYMS[nx] || nx)));
+        }
+        return mel('mo', '¬');
+      }
+      if (TEX_SPACES[cmd]) return mel('mspace', null, { width: TEX_SPACES[cmd] });
+      if (TEX_GREEK[cmd]) return mel('mi', TEX_GREEK[cmd], /[A-Z]/.test(cmd[0]) ? { mathvariant: 'normal' } : null);
+      if (TEX_BIGOPS[cmd]) {
+        const op = mel('mo', TEX_BIGOPS[cmd], { largeop: 'true', movablelimits: 'true' });
+        op._movable = TEX_LIMIT_OPS.has(cmd);
+        return op;
+      }
+      if (TEX_FUNCS.has(cmd)) {
+        const fn = mel(TEX_LIMIT_OPS.has(cmd) ? 'mo' : 'mi', cmd, { mathvariant: 'normal', movablelimits: TEX_LIMIT_OPS.has(cmd) ? 'true' : 'false' });
+        if (TEX_LIMIT_OPS.has(cmd)) fn._movable = true;
+        return fn;
+      }
+      if (TEX_SYMS[cmd]) return mel('mo', TEX_SYMS[cmd]);
+      if ('{}$%&_#'.includes(cmd)) return mel('mo', cmd);
+      return mel('mi', cmd, { mathvariant: 'normal' });
+    }
+    if (/[0-9]/.test(ch)) {
+      let num = '';
+      while (S.pos < S.src.length && /[0-9.]/.test(S.src[S.pos])) num += S.src[S.pos++];
+      return mel('mn', num);
+    }
+    if (/[A-Za-z]/.test(ch)) {
+      S.pos++;
+      return mel('mi', ch);
+    }
+    S.pos++;
+    if (ch === '~') return mel('mspace', null, { width: '0.25em' });
+    if (ch === ',') return mel('mo', ',', { rspace: '0.18em' });
+    if (ch === '-') return mel('mo', '−');
+    return mel('mo', ch);
+  }
+
+  function parseScripted() {
+    let base = parseAtom(true);
+    if (!base) return null;
+    let sub = null, sup = null, forceLimits = null;
+    while (S.pos < S.src.length) {
+      skipWs();
+      if (S.src.startsWith('\\limits', S.pos)) { S.pos += 7; forceLimits = true; continue; }
+      if (S.src.startsWith('\\nolimits', S.pos)) { S.pos += 9; forceLimits = false; continue; }
+      if (peek() === "'") {
+        let primes = '';
+        while (peek() === "'") { primes += '′'; S.pos++; }
+        sup = sup ? (() => { const r = mel('mrow'); r.append(sup, mel('mo', primes)); return r; })() : mel('mo', primes);
+        continue;
+      }
+      if (peek() === '_' && !sub) { S.pos++; sub = readArg(); continue; }
+      if (peek() === '^' && !sup) { S.pos++; sup = readArg(); continue; }
+      break;
+    }
+    if (!sub && !sup) return base;
+    const underOver = forceLimits === true || (forceLimits !== false && S.display && base._movable);
+    if (sub && sup) {
+      const n = mel(underOver ? 'munderover' : 'msubsup');
+      n.append(base, sub, sup);
+      return n;
+    }
+    if (sub) {
+      const n = mel(underOver ? 'munder' : 'msub');
+      n.append(base, sub);
+      return n;
+    }
+    const n = mel(underOver ? 'mover' : 'msup');
+    n.append(base, sup);
+    return n;
+  }
+
+  function parseSeq(stopPred) {
+    const out = [];
+    while (S.pos < S.src.length) {
+      skipWs();
+      if (S.pos >= S.src.length) break;
+      if (stopPred && stopPred(peek())) break;
+      const before = S.pos;
+      const node = parseScripted();
+      if (node) out.push(node);
+      else if (S.pos === before) break;
+    }
+    return out;
+  }
+
+  const math = mel('math', null, { display: S.display ? 'block' : 'inline' });
+  const topRows = [];
+  while (S.pos < S.src.length) {
+    const rowNodes = parseSeq(() => S.src.startsWith('\\\\', S.pos));
+    topRows.push(rowNodes);
+    if (S.src.startsWith('\\\\', S.pos)) {
+      S.pos += 2;
+      skipWs();
+      if (peek() === '[') { while (S.pos < S.src.length && peek() !== ']') S.pos++; if (peek() === ']') S.pos++; }
+    } else break;
+  }
+  if (topRows.length > 1) {
+    const tbl = mel('mtable');
+    for (const r of topRows) {
+      if (!r.length) continue;
+      const tr = mel('mtr'), td = mel('mtd');
+      td.append(...r);
+      tr.append(td);
+      tbl.append(tr);
+    }
+    math.append(tbl);
+  } else if (topRows[0]?.length) {
+    math.append(...topRows[0]);
+  }
+  return math;
+}
+
+function renderMathInline(tex) {
+  const span = el('span', 'math-inline');
+  span.title = tex;
+  try {
+    span.append(texParseToMathML(tex, false));
+  } catch (_) {
+    span.append(el('code', 'inline-code', tex));
+  }
+  return span;
+}
+
+function renderMathBlock(tex) {
+  const clean = (tex || '').trim();
+  const wrap = el('div', 'math-block');
+  const copyBtn = el('button', 'code-copy math-copy');
+  copyBtn.title = 'Copy LaTeX';
+  copyBtn.append(icon('copy', 'i sm'), el('span', 'lbl', 'TeX'));
+  copyBtn.addEventListener('click', () => copyText(clean, copyBtn));
+  wrap.append(copyBtn);
+  try {
+    wrap.append(texParseToMathML(clean, true));
+  } catch (_) {
+    wrap.append(el('code', 'inline-code', clean));
+  }
+  return wrap;
+}
+
 // ═════════════════════════════ Markdown renderer (pure DOM, zero innerHTML) ═════════════════════════════
-const INLINE_RE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\[[^\]\n]+\]\([^)\s]+\))|(\*[^*\s][^*\n]*\*)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+const INLINE_RE = /(`[^`\n]+`)|(\$\$[^$\n]+?\$\$)|(\\\[[^\n]+?\\\])|(\\\([^\n]+?\\\))|((?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$(?!\d))|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\[[^\]\n]+\]\([^)\s]+\))|(\*[^*\s][^*\n]*\*)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
 function appendInline(parent, text) {
   const re = new RegExp(INLINE_RE.source, 'g');
   let last = 0;
@@ -3314,17 +3992,21 @@ function appendInline(parent, text) {
     if (m.index > last) parent.append(text.slice(last, m.index));
     const tok = m[0];
     if (m[1]) parent.append(el('code', 'inline-code', tok.slice(1, -1)));
-    else if (m[2]) { const s = el('strong'); appendInline(s, tok.slice(2, -2)); parent.append(s); }
-    else if (m[3]) { const s = el('del'); appendInline(s, tok.slice(2, -2)); parent.append(s); }
-    else if (m[4]) {
+    else if (m[2]) parent.append(renderMathBlock(tok.slice(2, -2)));
+    else if (m[3]) parent.append(renderMathBlock(tok.slice(2, -2)));
+    else if (m[4]) parent.append(renderMathInline(tok.slice(2, -2)));
+    else if (m[5]) parent.append(renderMathInline(tok.slice(1, -1)));
+    else if (m[6]) { const s = el('strong'); appendInline(s, tok.slice(2, -2)); parent.append(s); }
+    else if (m[7]) { const s = el('del'); appendInline(s, tok.slice(2, -2)); parent.append(s); }
+    else if (m[8]) {
       const mm = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
       if (mm && /^https?:\/\//i.test(mm[2])) {
         const a = el('a'); a.href = mm[2]; a.target = '_blank'; a.rel = 'noopener noreferrer';
         appendInline(a, mm[1]);
         parent.append(a);
       } else parent.append(tok);
-    } else if (m[5]) { const s = el('em'); appendInline(s, tok.slice(1, -1)); parent.append(s); }
-    else if (m[6]) { const a = el('a', null, tok); a.href = tok; a.target = '_blank'; a.rel = 'noopener noreferrer'; parent.append(a); }
+    } else if (m[9]) { const s = el('em'); appendInline(s, tok.slice(1, -1)); parent.append(s); }
+    else if (m[10]) { const a = el('a', null, tok); a.href = tok; a.target = '_blank'; a.rel = 'noopener noreferrer'; parent.append(a); }
     last = re.lastIndex;
   }
   if (last < text.length) parent.append(text.slice(last));
@@ -3397,6 +4079,79 @@ function renderMarkdown(container, text) {
       continue;
     }
     if (!t) { flushList(); para = null; i++; continue; }
+    // Display math blocks: $$...$$ (single or multi-line), \[...\], or top-level \begin{align|equation|...}
+    if (t.startsWith('$$')) {
+      flushList(); para = null;
+      const rest = t.slice(2);
+      const endIdx = rest.indexOf('$$');
+      if (endIdx !== -1) {
+        container.append(renderMathBlock(rest.slice(0, endIdx)));
+        const after = rest.slice(endIdx + 2).trim();
+        if (after) { const p = el('p'); appendInline(p, after); container.append(p); }
+        i++;
+      } else {
+        const buf = rest ? [rest] : [];
+        i++;
+        while (i < lines.length) {
+          const lt = lines[i];
+          const closeAt = lt.indexOf('$$');
+          if (closeAt !== -1) {
+            const before = lt.slice(0, closeAt);
+            if (before.trim()) buf.push(before);
+            i++;
+            break;
+          }
+          buf.push(lt);
+          i++;
+        }
+        container.append(renderMathBlock(buf.join('\n')));
+      }
+      continue;
+    }
+    if (t.startsWith('\\[')) {
+      flushList(); para = null;
+      const rest = t.slice(2);
+      const endIdx = rest.indexOf('\\]');
+      if (endIdx !== -1) {
+        container.append(renderMathBlock(rest.slice(0, endIdx)));
+        const after = rest.slice(endIdx + 2).trim();
+        if (after) { const p = el('p'); appendInline(p, after); container.append(p); }
+        i++;
+      } else {
+        const buf = rest ? [rest] : [];
+        i++;
+        while (i < lines.length) {
+          const lt = lines[i];
+          const closeAt = lt.indexOf('\\]');
+          if (closeAt !== -1) {
+            const before = lt.slice(0, closeAt);
+            if (before.trim()) buf.push(before);
+            i++;
+            break;
+          }
+          buf.push(lt);
+          i++;
+        }
+        container.append(renderMathBlock(buf.join('\n')));
+      }
+      continue;
+    }
+    const envOpen = t.match(/^\\begin\{(equation\*?|align\*?|aligned|gather\*?|gathered|cases|dcases|pmatrix|bmatrix|vmatrix|matrix)\}/);
+    if (envOpen) {
+      flushList(); para = null;
+      const endTag = '\\end{' + envOpen[1] + '}';
+      const buf = [line];
+      i++;
+      if (!t.includes(endTag)) {
+        while (i < lines.length) {
+          buf.push(lines[i]);
+          if (lines[i].includes(endTag)) { i++; break; }
+          i++;
+        }
+      }
+      container.append(renderMathBlock(buf.join('\n')));
+      continue;
+    }
     if (t.startsWith('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1].trim())) {
       flushList(); para = null;
       const rows = [t];
@@ -4214,6 +4969,353 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '/') { e.preventDefault(); switchTab('chat'); $('prompt-input').focus(); }
   else if (e.key === '?') { e.preventDefault(); openHelp(); }
 });
+
+// ═════════════════════════════ Usage analytics ═════════════════════════════
+const usageState = { range: '30d', data: null, loading: false };
+function fmtTok(n) {
+  n = Number(n) || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 1 : 2) + 'K';
+  return String(Math.round(n));
+}
+function fmtMs(ms) {
+  ms = Number(ms) || 0;
+  if (ms <= 0) return '—';
+  return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s';
+}
+function usageSourceNode(via, keyName) {
+  const wrap = el('span');
+  wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap';
+  if (via === 'api_key') {
+    wrap.append(el('span', 'u-pill brand', 'API key'));
+    if (keyName) wrap.append(el('span', null, keyName));
+  } else if (via === 'studio') {
+    wrap.append(el('span', 'u-pill ok', 'Studio'));
+  } else {
+    wrap.append(el('span', 'u-pill muted', via || 'API'));
+    if (keyName) wrap.append(el('span', null, keyName));
+  }
+  return wrap;
+}
+function fmtUsageTime(tsSec) {
+  if (!tsSec) return '—';
+  try {
+    return new Date(tsSec * 1000).toLocaleString([], {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+  } catch (_) {
+    return String(tsSec);
+  }
+}
+function usageTile(label, value, sub, valCls = '') {
+  const t = el('div', 'tile');
+  t.append(el('div', 't-label', label), el('div', 't-value' + (valCls ? ' ' + valCls : ''), value), el('div', 't-sub', sub || ''));
+  return t;
+}
+function renderUsageChart(series, hourly) {
+  const wrap = $('usage-chart');
+  wrap.replaceChildren();
+  if (!series || !series.length) {
+    const empty = el('div', 'empty-state', 'No token activity in this time range yet.');
+    empty.style.cssText = 'height:100%;display:flex;align-items:center;justify-content:center;padding:0';
+    wrap.append(empty);
+    return;
+  }
+  const W = 760, H = 210, padL = 52, padR = 12, padT = 14, padB = 30;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const maxVal = Math.max(1, ...series.map((b) => (b.uncached_input_tokens || 0) + (b.cached_tokens || 0) + (b.output_tokens || 0)));
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+
+  // Horizontal grid + Y ticks
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const y = padT + plotH * (1 - frac);
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', padL); line.setAttribute('x2', W - padR);
+    line.setAttribute('y1', y.toFixed(1)); line.setAttribute('y2', y.toFixed(1));
+    line.setAttribute('stroke', 'var(--border)');
+    line.setAttribute('stroke-width', i === 0 ? '1' : '0.8');
+    if (i > 0) line.setAttribute('stroke-dasharray', '3 3');
+    svg.append(line);
+    const lbl = document.createElementNS(SVG_NS, 'text');
+    lbl.setAttribute('x', String(padL - 8));
+    lbl.setAttribute('y', (y + 3.5).toFixed(1));
+    lbl.setAttribute('text-anchor', 'end');
+    lbl.setAttribute('fill', 'var(--muted)');
+    lbl.setAttribute('font-size', '10.5');
+    lbl.setAttribute('font-family', 'var(--mono)');
+    lbl.textContent = fmtTok(maxVal * frac);
+    svg.append(lbl);
+  }
+
+  const n = series.length;
+  const step = plotW / Math.max(n, 1);
+  const barW = Math.max(4, Math.min(34, step * 0.68));
+  const labelEvery = Math.max(1, Math.ceil(n / 8));
+  const tip = $('viz-tip');
+
+  series.forEach((b, idx) => {
+    const unc = Math.max(0, b.uncached_input_tokens || 0);
+    const cac = Math.max(0, b.cached_tokens || 0);
+    const out = Math.max(0, b.output_tokens || 0);
+    const tot = unc + cac + out;
+    const cx = padL + step * (idx + 0.5);
+    const x = cx - barW / 2;
+
+    const g = document.createElementNS(SVG_NS, 'g');
+    let curY = padT + plotH;
+    const segs = [
+      [unc, 'var(--brand)'],
+      [cac, 'var(--ok)'],
+      [out, 'var(--warn)'],
+    ];
+    for (const [val, color] of segs) {
+      if (val <= 0) continue;
+      const bh = Math.max(1.2, (val / maxVal) * plotH);
+      curY -= bh;
+      const rect = document.createElementNS(SVG_NS, 'rect');
+      rect.setAttribute('x', x.toFixed(1));
+      rect.setAttribute('y', curY.toFixed(1));
+      rect.setAttribute('width', barW.toFixed(1));
+      rect.setAttribute('height', bh.toFixed(1));
+      rect.setAttribute('rx', '1.5');
+      rect.setAttribute('fill', color);
+      g.append(rect);
+    }
+
+    // Invisible full-column hit target for easy hover
+    const hit = document.createElementNS(SVG_NS, 'rect');
+    hit.setAttribute('x', (padL + step * idx).toFixed(1));
+    hit.setAttribute('y', String(padT));
+    hit.setAttribute('width', step.toFixed(1));
+    hit.setAttribute('height', String(plotH));
+    hit.setAttribute('fill', 'transparent');
+    hit.style.cursor = 'crosshair';
+    const hitPct = (unc + cac) > 0 ? Math.round((cac / (unc + cac)) * 100) : 0;
+    hit.addEventListener('mousemove', (e) => {
+      tip.textContent = `${b.label} · ${fmtInt(b.requests)} reqs · in ${fmtTok(unc)} + cache ${fmtTok(cac)} (${hitPct}%) · out ${fmtTok(out)} · total ${fmtTok(tot)}`;
+      tip.style.left = e.clientX + 'px';
+      tip.style.top = (e.clientY - 12) + 'px';
+      tip.style.display = 'block';
+    });
+    hit.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+    g.append(hit);
+    svg.append(g);
+
+    if (idx % labelEvery === 0 || idx === n - 1) {
+      const t = document.createElementNS(SVG_NS, 'text');
+      t.setAttribute('x', cx.toFixed(1));
+      t.setAttribute('y', String(H - 8));
+      t.setAttribute('text-anchor', 'middle');
+      t.setAttribute('fill', 'var(--muted)');
+      t.setAttribute('font-size', '10.5');
+      t.setAttribute('font-family', 'var(--mono)');
+      t.textContent = hourly ? (b.label || '').slice(11, 16) : (b.label || '').slice(5);
+      svg.append(t);
+    }
+  });
+
+  wrap.append(svg);
+}
+function renderUsage(data) {
+  usageState.data = data;
+  const acct = data.user || (auth.user && auth.user.user) || '';
+  $('usage-account').textContent = acct ? `(${acct})` : '';
+
+  const t = data.totals || {};
+  const totalTok = t.total_tokens || 0;
+  const hitPct = ((t.cache_hit_rate || 0) * 100).toFixed(1);
+  $('usage-cards').replaceChildren(
+    usageTile('Total tokens', fmtTok(totalTok), `${fmtInt(t.requests)} reqs · ${fmtInt(totalTok)} tokens`),
+    usageTile('Input tokens', fmtTok(t.input_tokens), `${fmtInt(t.uncached_input_tokens)} uncached · ${fmtInt(t.input_tokens)} total`),
+    usageTile('Cache hits', hitPct + '%', `${fmtTok(t.cached_tokens)} cached (${fmtInt(t.cached_tokens)} tok)`, (t.cached_tokens || 0) > 0 ? 'ok' : ''),
+    usageTile('Output tokens', fmtTok(t.output_tokens), `${fmtInt(t.output_tokens)} generated`),
+    usageTile('Avg decode speed', t.avg_tps > 0 ? t.avg_tps.toFixed(1) + ' tok/s' : '—', t.avg_duration_ms > 0 ? `avg latency ${fmtMs(t.avg_duration_ms)}` : 'no completions yet'),
+    usageTile('Avg TTFT', fmtMs(t.avg_ttft_ms), 'time to first token'),
+  );
+
+  // Ratio bar
+  const bar = $('usage-ratio-bar');
+  bar.replaceChildren();
+  const unc = Math.max(0, t.uncached_input_tokens || 0);
+  const cac = Math.max(0, t.cached_tokens || 0);
+  const out = Math.max(0, t.output_tokens || 0);
+  const sum = unc + cac + out;
+  if (sum > 0) {
+    const segs = [
+      [unc, 'var(--brand)', `Uncached input: ${fmtInt(unc)} (${((unc / sum) * 100).toFixed(1)}%)`],
+      [cac, 'var(--ok)', `Cached input: ${fmtInt(cac)} (${((cac / sum) * 100).toFixed(1)}%)`],
+      [out, 'var(--warn)', `Output: ${fmtInt(out)} (${((out / sum) * 100).toFixed(1)}%)`],
+    ];
+    for (const [v, bg, title] of segs) {
+      if (v <= 0) continue;
+      const d = el('div');
+      d.style.width = ((v / sum) * 100).toFixed(2) + '%';
+      d.style.background = bg;
+      d.title = title;
+      bar.append(d);
+    }
+  }
+
+  renderUsageChart(data.series || [], !!data.hourly);
+
+  // By source
+  const srcBody = $('usage-source-body');
+  const sources = data.by_source || [];
+  srcBody.replaceChildren();
+  if (!sources.length) {
+    const tr = el('tr');
+    const td = el('td', 'muted', 'No data in this range.');
+    td.colSpan = 6;
+    tr.append(td);
+    srcBody.append(tr);
+  } else {
+    for (const s of sources) {
+      const tr = el('tr');
+      const tdSrc = el('td');
+      tdSrc.append(usageSourceNode(s.via, s.key_name));
+      tr.append(
+        tdSrc,
+        el('td', 'num', fmtInt(s.requests)),
+        el('td', 'num', fmtTok(s.input_tokens)),
+      );
+      const tdCac = el('td', 'num', fmtTok(s.cached_tokens));
+      if (s.cached_tokens > 0) tdCac.style.color = 'var(--ok)';
+      tr.append(
+        tdCac,
+        el('td', 'num', ((s.cache_hit_rate || 0) * 100).toFixed(0) + '%'),
+        el('td', 'num', fmtTok(s.output_tokens)),
+      );
+      srcBody.append(tr);
+    }
+  }
+
+  // By model
+  const modBody = $('usage-model-body');
+  const models = data.by_model || [];
+  modBody.replaceChildren();
+  if (!models.length) {
+    const tr = el('tr');
+    const td = el('td', 'muted', 'No data in this range.');
+    td.colSpan = 6;
+    tr.append(td);
+    modBody.append(tr);
+  } else {
+    for (const m of models) {
+      const tr = el('tr');
+      const tdMod = el('td', 'mono', m.model || 'unknown');
+      const tdCac = el('td', 'num', fmtTok(m.cached_tokens));
+      if (m.cached_tokens > 0) tdCac.style.color = 'var(--ok)';
+      tr.append(
+        tdMod,
+        el('td', 'num', fmtInt(m.requests)),
+        el('td', 'num', fmtTok(m.input_tokens)),
+        tdCac,
+        el('td', 'num', fmtTok(m.output_tokens)),
+        el('td', 'num', m.avg_tps > 0 ? m.avg_tps.toFixed(1) : '—'),
+      );
+      modBody.append(tr);
+    }
+  }
+
+  // Recent requests
+  const recBody = $('usage-recent-body');
+  const recent = data.recent || [];
+  $('usage-recent-meta').textContent = recent.length ? `showing latest ${recent.length} of ${fmtInt(t.requests)}` : '';
+  recBody.replaceChildren();
+  if (!recent.length) {
+    const tr = el('tr');
+    const td = el('td', 'muted', 'No requests recorded yet. Send a chat message or API call to start tracking.');
+    td.colSpan = 9;
+    tr.append(td);
+    recBody.append(tr);
+  } else {
+    for (const r of recent) {
+      const tr = el('tr');
+      const tdSrc = el('td');
+      tdSrc.append(usageSourceNode(r.via, r.key_name));
+      const tdMod = el('td', 'mono', r.model || '—');
+      if (r.endpoint && r.endpoint !== '/v1/chat/completions') {
+        tdMod.title = r.endpoint;
+      }
+      const tdCac = el('td', 'num', fmtInt(r.cached_tokens));
+      if (r.cached_tokens > 0) tdCac.style.color = 'var(--ok)';
+      const tdDur = el('td', 'num', fmtMs(r.duration_ms));
+      tdDur.style.color = 'var(--muted)';
+      tr.append(
+        el('td', 'mono', fmtUsageTime(r.ts)),
+        tdSrc,
+        tdMod,
+        el('td', 'num', fmtInt(r.input_tokens)),
+        tdCac,
+        el('td', 'num', fmtInt(r.output_tokens)),
+        el('td', 'num', r.tps > 0 ? r.tps.toFixed(1) : '—'),
+        el('td', 'num', fmtMs(r.ttft_ms)),
+        tdDur,
+      );
+      recBody.append(tr);
+    }
+  }
+}
+async function loadUsage() {
+  if (usageState.loading) return;
+  usageState.loading = true;
+  try {
+    const tz = -new Date().getTimezoneOffset();
+    const data = await studioFetch('GET', `/studio/v1/usage?range=${encodeURIComponent(usageState.range)}&tz=${tz}&limit=100`);
+    renderUsage(data);
+  } catch (e) {
+    if (e.status === 401) {
+      $('usage-cards').replaceChildren(usageTile('Sign in required', '—', 'Sign in or enter an API key to view your usage'));
+    } else if (e.status === 503) {
+      $('usage-cards').replaceChildren(usageTile('Usage DB disabled', '—', 'Start the server with Studio SQLite enabled (default) to record usage'));
+    } else {
+      toast('Usage analytics: ' + e.message, 'error');
+    }
+  } finally {
+    usageState.loading = false;
+  }
+}
+function exportUsageCsv() {
+  const rows = usageState.data?.recent || [];
+  if (!rows.length) { toast('No usage records to export'); return; }
+  const esc = (v) => {
+    const s = String(v ?? '');
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const header = ['timestamp_iso', 'via', 'key_name', 'endpoint', 'model', 'input_tokens', 'cached_tokens', 'uncached_input_tokens', 'output_tokens', 'tps', 'ttft_ms', 'duration_ms', 'status'];
+  const lines = [header.join(',')];
+  for (const r of rows) {
+    const unc = Math.max(0, (r.input_tokens || 0) - (r.cached_tokens || 0));
+    lines.push([
+      r.ts ? new Date(r.ts * 1000).toISOString() : '',
+      r.via || '',
+      r.key_name || '',
+      r.endpoint || '',
+      r.model || '',
+      r.input_tokens || 0,
+      r.cached_tokens || 0,
+      unc,
+      r.output_tokens || 0,
+      r.tps ? r.tps.toFixed(2) : '0',
+      r.ttft_ms || 0,
+      r.duration_ms || 0,
+      r.status || 200,
+    ].map(esc).join(','));
+  }
+  const acct = usageState.data?.user || 'account';
+  download(`cmod-usage-${safeName(acct)}-${usageState.range}.csv`, lines.join('\n') + '\n', 'text/csv;charset=utf-8');
+}
+segBind('usage-range', 'r', (r) => {
+  usageState.range = r;
+  segSet('usage-range', r, 'r');
+  loadUsage();
+});
+$('usage-refresh-btn').addEventListener('click', loadUsage);
+$('usage-csv-btn').addEventListener('click', exportUsageCsv);
 
 // ═════════════════════════════ Status polling & model dropdown ═════════════════════════════
 async function populateModelSelect(runningModel, detail) {

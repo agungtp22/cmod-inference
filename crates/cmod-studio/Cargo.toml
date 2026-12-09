@@ -31,6 +31,7 @@ standalone = [
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["json"] }
+futures = "0.3"
 cmod-auth = { path = "../cmod-auth" }
 # `bundled` compiles SQLite from source (FTS5 and JSON1 included); no system libsqlite3 needed.
 # 0.40 is the newest line without a rust-version above this workspace's MSRV (1.85).

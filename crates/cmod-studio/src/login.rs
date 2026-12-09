@@ -342,22 +342,23 @@ async fn trimmed_status(res: Response) -> Response {
     Response::from_parts(parts, Body::from(out.to_string()))
 }
 
-/// The user a request authenticates as, via a personal API key or a session cookie. `None`
-/// leaves the request as it is (an engine key, or nothing usable).
-fn request_user(s: &Studio, login: &Login, req: &Request) -> Option<(User, &'static str)> {
+/// The user a request authenticates as, via a personal API key or a session cookie, plus the
+/// auth mechanism (`"session"` or `"key"`) and personal key name (empty for sessions).
+/// `None` leaves the request as it is (an engine key, or nothing usable).
+fn request_user(s: &Studio, login: &Login, req: &Request) -> Option<(User, &'static str, String)> {
     if let Some(key) = cmod_auth::extract_api_key(req.headers()) {
         if !key.starts_with(KEY_PREFIX) || cmod_auth::authorize(req.headers(), &s.api_keys) {
             return None;
         }
-        let (name, display, role) = s.db.as_ref()?.key_owner(&hash_token(key), now_secs()).ok().flatten()?;
-        return Some((User { name, display, admin: role == "admin" }, "key"));
+        let (name, display, role, key_name) = s.db.as_ref()?.key_owner(&hash_token(key), now_secs()).ok().flatten()?;
+        return Some((User { name, display, admin: role == "admin" }, "key", key_name));
     }
     let token = cookie_token(req.headers())?;
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe && !same_origin(req.headers()) {
         return None;
     }
-    Some((login.sessions.lookup(&token)?, "session"))
+    Some((login.sessions.lookup(&token)?, "session", String::new()))
 }
 
 /// Middleware for the whole app (engine + studio routes). See the module docs.
@@ -365,34 +366,68 @@ pub async fn inject(State(s): State<Arc<Studio>>, mut req: Request, next: Next) 
     for h in [USER_HEADER, ROLE_HEADER, VIA_HEADER] {
         req.headers_mut().remove(h);
     }
-    let Some(login) = &s.login else { return next.run(req).await };
-    let Some((user, via)) = request_user(&s, login, &req) else { return next.run(req).await };
+    let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let trim_status = !user.admin && admin_only(&path);
-    if trim_status && !(path == "/cmod/v1/status" && *req.method() == Method::GET) {
-        return forbidden();
+    let track_usage = crate::usage::is_inference_request(&method, &path) && s.db.is_some();
+
+    let mut trim_status = false;
+    let mut usage_meta: Option<(String, String, &'static str, String)> = None;
+
+    if let Some(login) = &s.login {
+        if let Some((user, via, key_name)) = request_user(&s, login, &req) {
+            trim_status = !user.admin && admin_only(&path);
+            if trim_status && !(path == "/cmod/v1/status" && method == Method::GET) {
+                return forbidden();
+            }
+            let tenant = user_tenant(&user.name);
+            let h = req.headers_mut();
+            // The personal key (if any) is swapped for the engine key; x-api-key would take precedence.
+            h.remove("x-api-key");
+            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", login.engine_key)) {
+                h.insert(header::AUTHORIZATION, v);
+            }
+            // Replaces any tenant the client asked for: a user only ever reaches their own data.
+            if let Ok(v) = HeaderValue::from_str(&tenant) {
+                h.insert(TENANT_HEADER, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&user.name) {
+                h.insert(USER_HEADER, v);
+            }
+            h.insert(ROLE_HEADER, HeaderValue::from_static(if user.admin { "admin" } else { "user" }));
+            h.insert(VIA_HEADER, HeaderValue::from_static(via));
+            if track_usage {
+                let resolved_tenant = cmod_auth::resolve_tenant_id(req.headers(), &s.api_keys);
+                let via_label = if via == "key" { "api_key" } else { "studio" };
+                usage_meta = Some((resolved_tenant, user.name, via_label, key_name));
+            }
+        } else if track_usage && cmod_auth::authorize(req.headers(), &s.api_keys) {
+            let tenant = cmod_auth::resolve_tenant_id(req.headers(), &s.api_keys);
+            usage_meta = Some((tenant, String::new(), "direct", String::new()));
+        }
+    } else if track_usage && cmod_auth::authorize(req.headers(), &s.api_keys) {
+        let tenant = cmod_auth::resolve_tenant_id(req.headers(), &s.api_keys);
+        usage_meta = Some((tenant, String::new(), "studio", String::new()));
     }
-    let h = req.headers_mut();
-    // The personal key (if any) is swapped for the engine key; x-api-key would take precedence.
-    h.remove("x-api-key");
-    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", login.engine_key)) {
-        h.insert(header::AUTHORIZATION, v);
-    }
-    // Replaces any tenant the client asked for: a user only ever reaches their own data.
-    if let Ok(v) = HeaderValue::from_str(&user_tenant(&user.name)) {
-        h.insert(TENANT_HEADER, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&user.name) {
-        h.insert(USER_HEADER, v);
-    }
-    h.insert(ROLE_HEADER, HeaderValue::from_static(if user.admin { "admin" } else { "user" }));
-    h.insert(VIA_HEADER, HeaderValue::from_static(via));
+
+    let started = Instant::now();
     let res = next.run(req).await;
     if trim_status {
-        trimmed_status(res).await
-    } else {
-        res
+        return trimmed_status(res).await;
     }
+    if let (Some(db), Some((tenant, username, via, key_name))) = (s.db.clone(), usage_meta) {
+        let ctx = crate::usage::UsageCtx {
+            db,
+            tenant,
+            username,
+            via: via.to_string(),
+            key_name,
+            endpoint: path,
+            started,
+            status: res.status().as_u16() as i64,
+        };
+        return crate::usage::observe_response(ctx, res).await;
+    }
+    res
 }
 
 pub struct Login {

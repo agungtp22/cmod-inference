@@ -247,3 +247,51 @@ pub async fn put_prefs(State(s): State<Arc<Studio>>, headers: HeaderMap, body: B
     s.run(&headers, move |db, t| db.put_prefs(t, &prefs)).await?;
     Ok(Json(json!({ "ok": true })))
 }
+
+#[derive(Deserialize)]
+pub struct UsageQuery {
+    range: Option<String>,
+    /// Minutes east of UTC (e.g. 420 for WIB) for chart bucket grouping.
+    tz: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// GET /studio/v1/usage?range=24h|7d|30d|all&tz=420&limit=50
+/// Returns token & latency analytics strictly scoped to the caller's own account/tenant.
+pub async fn get_usage(
+    State(s): State<Arc<Studio>>,
+    headers: HeaderMap,
+    Query(q): Query<UsageQuery>,
+) -> ApiResult<Json<Value>> {
+    let range = q.range.as_deref().unwrap_or("30d").to_ascii_lowercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (since_ts, hourly, norm_range) = match range.as_str() {
+        "24h" | "1d" => (now - 86_400, true, "24h"),
+        "7d" => (now - 7 * 86_400, false, "7d"),
+        "all" => (0, false, "all"),
+        _ => (now - 30 * 86_400, false, "30d"),
+    };
+    let tz = q.tz.unwrap_or(0).clamp(-720, 840);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let user = headers
+        .get(crate::login::USER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let analytics = s
+        .run(&headers, move |db, t| db.usage_analytics(t, since_ts, tz, hourly, limit))
+        .await?;
+    Ok(Json(json!({
+        "range": norm_range,
+        "hourly": hourly,
+        "user": user,
+        "totals": analytics.totals,
+        "series": analytics.series,
+        "by_source": analytics.by_source,
+        "by_model": analytics.by_model,
+        "recent": analytics.recent,
+    })))
+}

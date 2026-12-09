@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 /// Upper bound on the text indexed per thread, so one huge paste can't bloat the FTS index.
 const MAX_INDEXED_CHARS: usize = 200_000;
 /// Markers around matched terms in search snippets; the UI turns them into <mark>.
@@ -53,6 +53,95 @@ pub struct SearchHit {
     pub id: String,
     pub title: String,
     pub snippet: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageEventInput {
+    pub ts: i64,
+    pub tenant: String,
+    pub username: String,
+    pub via: String,
+    pub key_name: String,
+    pub endpoint: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    pub duration_ms: i64,
+    pub ttft_ms: i64,
+    pub status: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct UsageTotals {
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub uncached_input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_hit_rate: f64,
+    pub avg_tps: f64,
+    pub avg_ttft_ms: f64,
+    pub avg_duration_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageBucket {
+    pub label: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub uncached_input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageSourceRow {
+    pub via: String,
+    pub key_name: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_hit_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageModelRow {
+    pub model: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_hit_rate: f64,
+    pub avg_tps: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageEventRow {
+    pub id: i64,
+    pub ts: i64,
+    pub via: String,
+    pub key_name: String,
+    pub endpoint: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    pub duration_ms: i64,
+    pub ttft_ms: i64,
+    pub status: i64,
+    pub tps: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageAnalytics {
+    pub totals: UsageTotals,
+    pub series: Vec<UsageBucket>,
+    pub by_source: Vec<UsageSourceRow>,
+    pub by_model: Vec<UsageModelRow>,
+    pub recent: Vec<UsageEventRow>,
 }
 
 pub struct Db {
@@ -156,6 +245,31 @@ impl Db {
                  COMMIT;",
             )?;
         }
+        if version < 5 {
+            // Per-account inference token & latency usage events (Studio web + personal API keys).
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS usage_events(
+                     id            INTEGER PRIMARY KEY,
+                     ts            INTEGER NOT NULL,
+                     tenant        TEXT    NOT NULL,
+                     username      TEXT    NOT NULL DEFAULT '',
+                     via           TEXT    NOT NULL DEFAULT 'studio',
+                     key_name      TEXT    NOT NULL DEFAULT '',
+                     endpoint      TEXT    NOT NULL DEFAULT '',
+                     model         TEXT    NOT NULL DEFAULT '',
+                     input_tokens  INTEGER NOT NULL DEFAULT 0,
+                     cached_tokens INTEGER NOT NULL DEFAULT 0,
+                     output_tokens INTEGER NOT NULL DEFAULT 0,
+                     duration_ms   INTEGER NOT NULL DEFAULT 0,
+                     ttft_ms       INTEGER NOT NULL DEFAULT 0,
+                     status        INTEGER NOT NULL DEFAULT 200
+                 );
+                 CREATE INDEX IF NOT EXISTS usage_by_tenant_ts ON usage_events(tenant, ts DESC);
+                 PRAGMA user_version = 5;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -249,22 +363,22 @@ impl Db {
         Ok(self.conn().execute("DELETE FROM api_keys WHERE username = ?1 AND id = ?2", params![username, id])? > 0)
     }
 
-    /// The owner `(username, display, role)` of a personal key, unless they are blocked. Marks the
-    /// key used (at most once a minute).
-    pub fn key_owner(&self, key_hash: &str, now: i64) -> Result<Option<(String, String, String)>> {
+    /// The owner `(username, display, role, key_name)` of a personal key, unless they are blocked.
+    /// Marks the key used (at most once a minute).
+    pub fn key_owner(&self, key_hash: &str, now: i64) -> Result<Option<(String, String, String, String)>> {
         let conn = self.conn();
-        let row: Option<(i64, String, String, String)> = conn
+        let row: Option<(i64, String, String, String, String)> = conn
             .query_row(
-                "SELECT k.id, k.username, COALESCE(u.display, k.username), COALESCE(u.role, 'user') FROM api_keys k
+                "SELECT k.id, k.username, COALESCE(u.display, k.username), COALESCE(u.role, 'user'), k.name FROM api_keys k
                  LEFT JOIN users u ON u.username = k.username
                  WHERE k.key_hash = ?1 AND COALESCE(u.blocked, 0) = 0",
                 [key_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((id, name, display, role)) = row else { return Ok(None) };
+        let Some((id, name, display, role, key_name)) = row else { return Ok(None) };
         conn.execute("UPDATE api_keys SET last_used = ?2 WHERE id = ?1 AND last_used < ?2 - 60", params![id, now])?;
-        Ok(Some((name, display, role)))
+        Ok(Some((name, display, role, key_name)))
     }
 
     pub fn session_put(&self, token_hash: &str, username: &str, display: &str, expires: i64) -> Result<()> {
@@ -423,6 +537,208 @@ impl Db {
             params![tenant, prefs.to_string(), now_ms()],
         )?;
         Ok(())
+    }
+
+    pub fn usage_record(&self, ev: &UsageEventInput) -> Result<()> {
+        let cached = ev.cached_tokens.max(0).min(ev.input_tokens.max(0));
+        self.conn().execute(
+            "INSERT INTO usage_events(
+                ts, tenant, username, via, key_name, endpoint, model,
+                input_tokens, cached_tokens, output_tokens, duration_ms, ttft_ms, status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                ev.ts,
+                ev.tenant,
+                ev.username,
+                ev.via,
+                ev.key_name,
+                ev.endpoint,
+                ev.model,
+                ev.input_tokens.max(0),
+                cached,
+                ev.output_tokens.max(0),
+                ev.duration_ms.max(0),
+                ev.ttft_ms.max(0),
+                ev.status,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Per-account usage analytics for `tenant` starting at `since_ts` (0 = all time).
+    /// `tz_offset_min` is minutes east of UTC (e.g. +420 for WIB) for grouping hourly/daily buckets;
+    /// `hourly = true` groups by hour (`YYYY-MM-DD HH:00`), else by day (`YYYY-MM-DD`).
+    pub fn usage_analytics(
+        &self,
+        tenant: &str,
+        since_ts: i64,
+        tz_offset_min: i64,
+        hourly: bool,
+        recent_limit: usize,
+    ) -> Result<UsageAnalytics> {
+        let conn = self.conn();
+        let tz_sec = tz_offset_min.clamp(-720, 840) * 60;
+
+        let (requests, input_tokens, cached_tokens, output_tokens, sum_ttft, n_ttft, sum_dur, sum_dec_ms, sum_dec_tok): (
+            i64, i64, i64, i64, i64, i64, i64, i64, i64,
+        ) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cached_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(CASE WHEN ttft_ms > 0 THEN ttft_ms ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(duration_ms), 0),
+                COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > ttft_ms THEN duration_ms - ttft_ms
+                                  WHEN output_tokens > 0 AND duration_ms > 0 THEN duration_ms ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > 0 THEN output_tokens ELSE 0 END), 0)
+             FROM usage_events
+             WHERE tenant = ?1 AND ts >= ?2",
+            params![tenant, since_ts],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+        )?;
+
+        let uncached = (input_tokens - cached_tokens).max(0);
+        let cache_hit_rate = if input_tokens > 0 { cached_tokens as f64 / input_tokens as f64 } else { 0.0 };
+        let avg_tps = if sum_dec_ms > 0 { (sum_dec_tok as f64) * 1000.0 / (sum_dec_ms as f64) } else { 0.0 };
+        let avg_ttft_ms = if n_ttft > 0 { sum_ttft as f64 / n_ttft as f64 } else { 0.0 };
+        let avg_duration_ms = if requests > 0 { sum_dur as f64 / requests as f64 } else { 0.0 };
+
+        let totals = UsageTotals {
+            requests,
+            input_tokens,
+            cached_tokens,
+            uncached_input_tokens: uncached,
+            output_tokens,
+            total_tokens: input_tokens + output_tokens,
+            cache_hit_rate,
+            avg_tps,
+            avg_ttft_ms,
+            avg_duration_ms,
+        };
+
+        let fmt = if hourly { "%Y-%m-%d %H:00" } else { "%Y-%m-%d" };
+        let mut st_series = conn.prepare_cached(
+            "SELECT
+                strftime(?3, ts + ?4, 'unixepoch') AS bucket,
+                COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cached_tokens), 0),
+                COALESCE(SUM(output_tokens), 0)
+             FROM usage_events
+             WHERE tenant = ?1 AND ts >= ?2
+             GROUP BY bucket
+             ORDER BY bucket ASC",
+        )?;
+        let series = st_series
+            .query_map(params![tenant, since_ts, fmt, tz_sec], |r| {
+                let inp: i64 = r.get(2)?;
+                let cac: i64 = r.get(3)?;
+                Ok(UsageBucket {
+                    label: r.get(0)?,
+                    requests: r.get(1)?,
+                    input_tokens: inp,
+                    cached_tokens: cac,
+                    uncached_input_tokens: (inp - cac).max(0),
+                    output_tokens: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut st_src = conn.prepare_cached(
+            "SELECT
+                via, key_name, COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cached_tokens), 0),
+                COALESCE(SUM(output_tokens), 0)
+             FROM usage_events
+             WHERE tenant = ?1 AND ts >= ?2
+             GROUP BY via, key_name
+             ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC",
+        )?;
+        let by_source = st_src
+            .query_map(params![tenant, since_ts], |r| {
+                let inp: i64 = r.get(3)?;
+                let cac: i64 = r.get(4)?;
+                Ok(UsageSourceRow {
+                    via: r.get(0)?,
+                    key_name: r.get(1)?,
+                    requests: r.get(2)?,
+                    input_tokens: inp,
+                    cached_tokens: cac,
+                    output_tokens: r.get(5)?,
+                    cache_hit_rate: if inp > 0 { cac as f64 / inp as f64 } else { 0.0 },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut st_mod = conn.prepare_cached(
+            "SELECT
+                CASE WHEN model = '' THEN 'unknown' ELSE model END AS m,
+                COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cached_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > ttft_ms THEN duration_ms - ttft_ms
+                                  WHEN output_tokens > 0 AND duration_ms > 0 THEN duration_ms ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > 0 THEN output_tokens ELSE 0 END), 0)
+             FROM usage_events
+             WHERE tenant = ?1 AND ts >= ?2
+             GROUP BY m
+             ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC",
+        )?;
+        let by_model = st_mod
+            .query_map(params![tenant, since_ts], |r| {
+                let inp: i64 = r.get(2)?;
+                let cac: i64 = r.get(3)?;
+                let dec_ms: i64 = r.get(5)?;
+                let dec_tok: i64 = r.get(6)?;
+                Ok(UsageModelRow {
+                    model: r.get(0)?,
+                    requests: r.get(1)?,
+                    input_tokens: inp,
+                    cached_tokens: cac,
+                    output_tokens: r.get(4)?,
+                    cache_hit_rate: if inp > 0 { cac as f64 / inp as f64 } else { 0.0 },
+                    avg_tps: if dec_ms > 0 { (dec_tok as f64) * 1000.0 / (dec_ms as f64) } else { 0.0 },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut st_rec = conn.prepare_cached(
+            "SELECT id, ts, via, key_name, endpoint, model, input_tokens, cached_tokens, output_tokens, duration_ms, ttft_ms, status
+             FROM usage_events
+             WHERE tenant = ?1 AND ts >= ?2
+             ORDER BY ts DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let recent = st_rec
+            .query_map(params![tenant, since_ts, recent_limit as i64], |r| {
+                let out_tok: i64 = r.get(8)?;
+                let dur: i64 = r.get(9)?;
+                let ttft: i64 = r.get(10)?;
+                let dec_ms = if dur > ttft && ttft > 0 { dur - ttft } else { dur };
+                let tps = if out_tok > 0 && dec_ms > 0 { (out_tok as f64) * 1000.0 / (dec_ms as f64) } else { 0.0 };
+                Ok(UsageEventRow {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    via: r.get(2)?,
+                    key_name: r.get(3)?,
+                    endpoint: r.get(4)?,
+                    model: r.get(5)?,
+                    input_tokens: r.get(6)?,
+                    cached_tokens: r.get(7)?,
+                    output_tokens: out_tok,
+                    duration_ms: dur,
+                    ttft_ms: ttft,
+                    status: r.get(11)?,
+                    tps,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(UsageAnalytics { totals, series, by_source, by_model, recent })
     }
 }
 
@@ -641,6 +957,84 @@ mod tests {
         assert!(db.search("a", "newer", 5).unwrap().is_empty(), "FTS row removed with the thread");
         assert_eq!(db.delete_all("a").unwrap(), 1);
         assert!(db.list("a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn usage_analytics_is_tenant_scoped_and_aggregates() {
+        let db = Db::open_in_memory().unwrap();
+        // Tenant A: 2 events (Studio + personal API key) across two days
+        db.usage_record(&UsageEventInput {
+            ts: 1_700_000_000,
+            tenant: "u_alice".into(),
+            username: "alice".into(),
+            via: "studio".into(),
+            key_name: "".into(),
+            endpoint: "/v1/chat/completions".into(),
+            model: "qwen4".into(),
+            input_tokens: 1000,
+            cached_tokens: 200,
+            output_tokens: 100,
+            duration_ms: 1000,
+            ttft_ms: 200,
+            status: 200,
+        })
+        .unwrap();
+        db.usage_record(&UsageEventInput {
+            ts: 1_700_090_000,
+            tenant: "u_alice".into(),
+            username: "alice".into(),
+            via: "api_key".into(),
+            key_name: "zed".into(),
+            endpoint: "/v1/messages".into(),
+            model: "qwen4".into(),
+            input_tokens: 2000,
+            cached_tokens: 1800,
+            output_tokens: 200,
+            duration_ms: 1100,
+            ttft_ms: 100,
+            status: 200,
+        })
+        .unwrap();
+        // Tenant B: should never leak into Tenant A's analytics
+        db.usage_record(&UsageEventInput {
+            ts: 1_700_090_100,
+            tenant: "u_bob".into(),
+            username: "bob".into(),
+            via: "studio".into(),
+            key_name: "".into(),
+            endpoint: "/v1/chat/completions".into(),
+            model: "other-model".into(),
+            input_tokens: 99_999,
+            cached_tokens: 0,
+            output_tokens: 55_555,
+            duration_ms: 500,
+            ttft_ms: 50,
+            status: 200,
+        })
+        .unwrap();
+
+        let a = db.usage_analytics("u_alice", 0, 0, false, 10).unwrap();
+        assert_eq!(a.totals.requests, 2);
+        assert_eq!(a.totals.input_tokens, 3000);
+        assert_eq!(a.totals.cached_tokens, 2000);
+        assert_eq!(a.totals.uncached_input_tokens, 1000);
+        assert_eq!(a.totals.output_tokens, 300);
+        assert_eq!(a.totals.total_tokens, 3300);
+        assert!((a.totals.cache_hit_rate - (2000.0 / 3000.0)).abs() < 1e-6);
+        assert!((a.totals.avg_ttft_ms - 150.0).abs() < 1e-6);
+        assert_eq!(a.series.len(), 2);
+        assert_eq!(a.by_source.len(), 2);
+        assert_eq!(a.by_source[0].via, "api_key");
+        assert_eq!(a.by_source[0].key_name, "zed");
+        assert_eq!(a.by_model.len(), 1);
+        assert_eq!(a.by_model[0].model, "qwen4");
+        assert_eq!(a.recent.len(), 2);
+        assert_eq!(a.recent[0].via, "api_key"); // newest first
+
+        let b = db.usage_analytics("u_bob", 0, 0, true, 10).unwrap();
+        assert_eq!(b.totals.requests, 1);
+        assert_eq!(b.totals.input_tokens, 99_999);
+        assert_eq!(b.by_model[0].model, "other-model");
     }
 
     #[test]

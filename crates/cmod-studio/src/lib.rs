@@ -14,6 +14,7 @@ pub mod docs;
 pub mod login;
 #[cfg(feature = "standalone")]
 pub mod proxy;
+pub mod usage;
 pub mod vendor;
 pub mod web;
 
@@ -144,6 +145,7 @@ fn routes(studio: Arc<Studio>) -> Router {
         )
         .route("/studio/v1/search", get(api::search))
         .route("/studio/v1/prefs", get(api::get_prefs).put(api::put_prefs))
+        .route("/studio/v1/usage", get(api::get_usage))
         .route("/studio/v1/web/status", get(web::status))
         .route("/studio/v1/web/search", post(web::search))
         .route("/studio/v1/web/fetch", post(web::fetch))
@@ -520,5 +522,175 @@ mod tests {
         });
         let (s, _) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
         assert_eq!(s, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn usage_middleware_records_openai_and_anthropic_per_account() {
+        let db = Arc::new(db::Db::open_in_memory().unwrap());
+        db.user_login("alice", "Alice", false, 1).unwrap();
+        db.user_login("bob", "Bob", false, 1).unwrap();
+        let sessions = login::Sessions::new(Some(db.clone()));
+        let studio = Arc::new(Studio {
+            db: Some(db.clone()),
+            db_error: None,
+            api_keys: vec!["engine-key".into()],
+            web: Default::default(),
+            login: Some(login::Login {
+                ldap: login::LdapConfig::new(vec![], "DC=x".into()),
+                engine_key: "engine-key".into(),
+                sessions,
+                local_admin: login::LocalAdmin::new("admin", "pw"),
+            }),
+        });
+
+        let engine = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|headers: axum::http::HeaderMap| async move {
+                    if headers.get("x-test-mode").and_then(|v| v.to_str().ok()) == Some("json") {
+                        axum::response::Response::builder()
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "id": "chatcmpl-1",
+                                    "model": "qwen4-q6k",
+                                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}],
+                                    "usage": {
+                                        "prompt_tokens": 500,
+                                        "completion_tokens": 40,
+                                        "prompt_tokens_details": {"cached_tokens": 350}
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap()
+                    } else {
+                        let sse = concat!(
+                            "data: {\"id\":\"1\",\"model\":\"qwen4-q6k\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                            "data: {\"id\":\"1\",\"model\":\"qwen4-q6k\",\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+                            "data: {\"id\":\"1\",\"model\":\"qwen4-q6k\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|| async {
+                    let sse = concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"qwen4-q6k\",\"usage\":{\"input_tokens\":600,\"cache_read_input_tokens\":500,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n",
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                }),
+            );
+
+        let app = engine
+            .merge(routes(studio.clone()))
+            .layer(axum::middleware::from_fn_with_state(studio.clone(), login::inject));
+
+        let alice_tok = studio_login_token(&studio, "alice");
+        let alice_cookie = format!("{}={alice_tok}", login::COOKIE);
+        let bob_tok = studio_login_token(&studio, "bob");
+        let bob_cookie = format!("{}={bob_tok}", login::COOKIE);
+
+        // Mint a personal API key for Alice ("zed")
+        let req = Request::builder()
+            .method("POST")
+            .uri("/studio/v1/keys")
+            .header("host", "gpu:8797")
+            .header("cookie", &alice_cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"zed"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let made: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let alice_key = made["key"].as_str().unwrap().to_string();
+
+        // 1. Alice via Studio (OpenAI SSE)
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "gpu:8797")
+            .header("cookie", &alice_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+
+        // 2. Alice via personal API key "zed" (Anthropic SSE)
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("host", "gpu:8797")
+            .header("x-api-key", &alice_key)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+
+        // 3. Bob via Studio (OpenAI JSON)
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "gpu:8797")
+            .header("cookie", &bob_cookie)
+            .header("x-test-mode", "json")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+
+        // Wait briefly for spawn_blocking DB writes to commit
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // Verify Alice's analytics (sees Studio + zed key, NOT Bob)
+        let req = Request::builder()
+            .method("GET")
+            .uri("/studio/v1/usage?range=24h&tz=420")
+            .header("host", "gpu:8797")
+            .header("cookie", &alice_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let alice_usage: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(alice_usage["user"], "alice");
+        assert_eq!(alice_usage["totals"]["requests"], 2);
+        assert_eq!(alice_usage["totals"]["input_tokens"], 1600);
+        assert_eq!(alice_usage["totals"]["cached_tokens"], 1300);
+        assert_eq!(alice_usage["totals"]["uncached_input_tokens"], 300);
+        assert_eq!(alice_usage["totals"]["output_tokens"], 40);
+        assert_eq!(alice_usage["by_source"].as_array().unwrap().len(), 2);
+
+        // Verify Bob's analytics (sees only his own JSON request)
+        let req = Request::builder()
+            .method("GET")
+            .uri("/studio/v1/usage?range=30d")
+            .header("host", "gpu:8797")
+            .header("cookie", &bob_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bob_usage: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(bob_usage["user"], "bob");
+        assert_eq!(bob_usage["totals"]["requests"], 1);
+        assert_eq!(bob_usage["totals"]["input_tokens"], 500);
+        assert_eq!(bob_usage["totals"]["cached_tokens"], 350);
+        assert_eq!(bob_usage["totals"]["output_tokens"], 40);
     }
 }
