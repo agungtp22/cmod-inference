@@ -214,6 +214,7 @@ pub async fn generate(
         .acquire()
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
+    s.audio.free_gpu_if_enabled().await;
 
     let t0 = Instant::now();
     let png = run_comfy_flux3(base, &s.images, prompt, width, height, steps, seed).await?;

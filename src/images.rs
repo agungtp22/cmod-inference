@@ -127,6 +127,7 @@ pub async fn generations(
     let Ok(_permit) = gen_gate().acquire().await else {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "image semaphore closed");
     };
+    crate::audio::free_tts_gpu_if_configured().await;
 
     let mut data_out = Vec::with_capacity(n as usize);
     let base_seed = req.seed.unwrap_or_else(rand_seed);

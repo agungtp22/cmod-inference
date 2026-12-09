@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod auth;
 pub mod backend;
 pub mod cache;
@@ -77,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(protocol::openai::chat_completions))
         .route("/v1/embeddings", post(protocol::openai::embeddings))
         .route("/v1/images/generations", post(images::generations))
+        .route("/v1/audio/speech", post(audio::speech))
         .route("/v1/models", get(protocol::openai::list_models))
         .route("/v1/models/{id}", get(protocol::openai::get_model))
         // Anthropic Messages API
