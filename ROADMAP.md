@@ -10,11 +10,11 @@ dulu sebelum dipercaya (lihat G5).
 
 ## Posisi sekarang (2026-12-09)
 
-| | Q6_K (yang di-serve) | Q4_K_M | llama.cpp Q4_K_M (pembanding) |
+| | Q6_K (yang di-serve) | UD-Q5_K_XL / UD-Q4_K_M | llama.cpp Q4_K_M (pembanding) |
 |---|---|---|---|
-| Decode, 1 user, MTP draft 1 | **~235–247 tok/s** (avg 242.4) | ~200 tok/s | 125–139 tok/s |
-| Prefill, prompt 6.2K | **1.35 s (~4,590 tok/s)** | belum diukur dengan kernel baru | ~5240 tok/s |
-| Prefill, prompt 13.7K | **2.93 s (~4,693 tok/s)** | belum diukur | — |
+| Decode, 1 user, MTP draft 1 | **~240–247 tok/s** | ~141–144 tok/s (tanpa MTP; ~240–255 dengan MTP) | 125–139 tok/s |
+| Prefill, prompt 6.2K | **1.32–1.34 s (~4,669 tok/s)** | 1.53–1.56 s (~4,000–4,048 tok/s) | ~5240 tok/s |
+| Prefill, prompt 13.7K | **2.84 s (~4,841 tok/s)** | 3.23–3.26 s (~4,211–4,253 tok/s) | — |
 | Context | 128K, KV pool dibagi 4 slot (hybrid Q8_0/F16) | sama | 16K (yang diuji) |
 
 Pembanding llama.cpp memuat seluruh model di VRAM dengan context 16K. cmod menyimpan semua expert di
@@ -22,7 +22,11 @@ VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara
 
 ### Sudah selesai
 
-- **Prefill +24–26% (`3,644 → 4,590 tok/s` di 6.2K, `3,794 → 4,693 tok/s` di 13.7K) & Decode +14% (`212.6 → 242.4 tok/s`, puncak `247.5 tok/s`):**
+- **Prefill +28% (`3,644 → 4,669 tok/s` di 6.2K, `3,794 → 4,841 tok/s` di 13.7K) & Decode +14% (`212.6 → 242–247 tok/s`) + dukungan penuh multi-kuantisasi (`Q6_K`, `Q8_0`, `Q5_K`, `Q4_K` + 23 tipe GGUF):**
+  - **Multi-quant Int8 MMQ (`Q6_K`, `Q8_0`, `Q4_K`, `Q5_K`) + Dynamic-Warp `128×32` + Shared `quant_q8_32`:** `quant_q8_32` kini menghasilkan exact FP32 sum (`Q8_1`) untuk `Q4_K`/`Q5_K` dengan zero-centering (`q - 8` / `q - 16`) sehingga galat kuantisasi SwiGLU turun ~2×; `mmgq8_*_128x32` memakai dynamic warp mapping saat `ntok <= 16` (0 warp terbuang); `mvr_segs` dan `routed_down` (`gate`+`up`) berbagi 1 `quant_q8_32` (memangkas >50% launch); mempercepat MTP `Q8_0` pada Q6_K (`60 → ~18 ms`) serta prefill `UD-Q5_K_XL` & `UD-Q4_K_M` ke **4,000–4,250 tok/s**.
+  - **Batched `depthwise_conv1d_rows` / `keep` (PLE), `mm_f32_simt_64x64` + `thin`, & Multi-Quant `embed_rows`:** memangkas ~9,700 launch `depthwise_conv1d_step` saat prefill 13.7K menjadi ~19 launch; GEMM FP32 eksak tile `64×64` + jalur `rows <= 8` (`shexp_gate_inp`); `embed_rows` kini mendukung seluruh 23 tipe GGUF (`embq_*_rows`).
+  - **Decode Multi-Quant & Pipeline Kernel:** pipelined `hc_up_mix_bf16` (4 stream paralel di `hc=4, cols=256`) + fused `hc_up_mix_q8_0_r{1..4}`; single-`x`-load pipelined `q6k_dd_gu_rows`; kernel tuned lengkap (`matvec`, `b2..32`, `seg_b2..4`, `multi_dd2/dd` + `_gu`/`_sh`) untuk **`Q5_K`** dan **`Q8_0`** (termasuk MTP `Q8_0`) serta `mvq_*_b2` generik untuk seluruh 23 tipe GGUF.
+  - **Zero-Syscall `mmap` PLE + Background Page-Cache Warmup (`CMOD_PLE_WARM=0`: off) & `CMOD_MTP_GRAPH` (default on):** `ple_ms` decode turun ke **1.4–2.5 ms** saat warm; 1-layer `mtp_pass` di-capture sebagai 1 CUDA graph (`mtp_catchup_ms` decode `124 → 117 ms`).
   - **NVRTC per arsitektur GPU** (`compile_ptx_for_device`, `CMOD_NVRTC_ARCH`): compile native `compute_86` (RTX 3090) dan `compute_120` (RTX 5080) dengan fallback ke `compute_80`.
   - **Native BF16 Tensor Core MMA** (`mma.sync ... f32.bf16.bf16.f32`) untuk `mm_bf16_tc`, `mm_bf16_tc_splitk`, dan `mm_hc_up_mix_bf16` (menghapus konversi BF16→F16 dan dynamic scale `Xsc`).
   - **Tile MMQ8 Q6_K lebih besar** (`mmq8_q6_k_128x64` dense, `mmgq8_q6_k_128x32` routed experts; `CMOD_MMQ8_BIG=0` mematikan).

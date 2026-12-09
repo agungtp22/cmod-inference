@@ -619,6 +619,136 @@ mod imp {
         zero_h: CudaSlice<f32>,
     }
 
+    /// Read-only `mmap` of a large lazy host tensor (e.g. `per_layer_token_embd.weight`), backed
+    /// by the OS page cache (0 anonymous RAM, zero `pread` syscalls per row).
+    struct LazyTableMmap {
+        #[cfg(target_os = "linux")]
+        base: *mut libc::c_void,
+        #[cfg(target_os = "linux")]
+        map_len: usize,
+        #[cfg(target_os = "linux")]
+        data_off: usize,
+        #[cfg(target_os = "linux")]
+        data_len: usize,
+        #[cfg(not(target_os = "linux"))]
+        _unused: (),
+    }
+    // SAFETY: read-only MAP_SHARED mapping is immutable and safe to share across threads.
+    unsafe impl Send for LazyTableMmap {}
+    unsafe impl Sync for LazyTableMmap {}
+
+    impl LazyTableMmap {
+        #[cfg(target_os = "linux")]
+        fn open(file: &File, abs_offset: u64, byte_len: u64) -> Option<Self> {
+            use std::os::unix::io::AsRawFd;
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+            if page == 0 || byte_len == 0 {
+                return None;
+            }
+            let aligned_off = (abs_offset / page) * page;
+            let data_off = (abs_offset - aligned_off) as usize;
+            let data_len = usize::try_from(byte_len).ok()?;
+            let map_len = data_off.checked_add(data_len)?;
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    aligned_off as libc::off_t,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return None;
+            }
+            unsafe {
+                libc::madvise(base, map_len, libc::MADV_RANDOM);
+            }
+            Some(Self { base, map_len, data_off, data_len })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn open(_file: &File, _abs_offset: u64, _byte_len: u64) -> Option<Self> {
+            None
+        }
+
+        #[inline]
+        fn as_slice(&self) -> &[u8] {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                std::slice::from_raw_parts((self.base as *const u8).add(self.data_off), self.data_len)
+            }
+            #[cfg(not(target_os = "linux"))]
+            &[]
+        }
+    }
+
+    impl Drop for LazyTableMmap {
+        fn drop(&mut self) {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::munmap(self.base, self.map_len);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mem_available_bytes() -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+
+    /// Gently warms the lazy PLE tensor into the OS page cache in the background when the host
+    /// has abundant free RAM (`MemAvailable >= byte_len + 8 GiB`, `CMOD_PLE_WARM=0`: off).
+    /// Uses `posix_fadvise(WILLNEED)` on a separate fd so the OS can evict it freely under pressure.
+    fn spawn_ple_pagecache_warmup(
+        path: std::path::PathBuf,
+        abs_offset: u64,
+        byte_len: u64,
+        done: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            if std::env::var("CMOD_PLE_WARM").is_ok_and(|v| v == "0") || byte_len == 0 {
+                return;
+            }
+            let headroom = 8u64 << 30;
+            let Some(avail) = mem_available_bytes() else { return };
+            if avail < byte_len.saturating_add(headroom) {
+                return;
+            }
+            let _ = std::thread::Builder::new().name("cmod-ple-warm".into()).spawn(move || {
+                let Ok(f) = File::open(&path) else { return };
+                const CHUNK: u64 = 16 << 20;
+                let mut off = 0u64;
+                while off < byte_len {
+                    let len = (byte_len - off).min(CHUNK);
+                    unsafe {
+                        libc::posix_fadvise(
+                            f.as_raw_fd(),
+                            (abs_offset + off) as libc::off_t,
+                            len as libc::off_t,
+                            libc::POSIX_FADV_WILLNEED,
+                        );
+                    }
+                    off += len;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (path, abs_offset, byte_len, done);
+    }
+
     struct Qwen4EngineInner {
         /// Sequences decoded concurrently (one KV/recurrent state set each).
         n_slots: usize,
@@ -645,6 +775,8 @@ mod imp {
         hc_head_buf: CudaSlice<u8>,
         hc_head: HcRefs,
         ple_table_info: Option<GgufTensorInfo>,
+        ple_mmap: Option<LazyTableMmap>,
+        ple_warmed: Arc<std::sync::atomic::AtomicBool>,
         /// GPUs hosting at least one PLE layer (they need `ple_emb` refreshed each token).
         ple_gpus: Vec<usize>,
         layers: Vec<Qwen4LayerResident>,
@@ -1512,6 +1644,18 @@ mod imp {
             };
 
             let ple_table_info = plan.tensors.get("per_layer_token_embd.weight").cloned();
+            let ple_warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ple_mmap = ple_table_info.as_ref().and_then(|t| {
+                let f = shard_files.get(t.shard_idx as usize)?;
+                let mm = LazyTableMmap::open(f, t.abs_offset, t.byte_len)?;
+                let shard_path = if plan.shard_paths.is_empty() {
+                    plan.path.clone()
+                } else {
+                    plan.shard_paths.get(t.shard_idx as usize).cloned().unwrap_or_else(|| plan.path.clone())
+                };
+                spawn_ple_pagecache_warmup(shard_path, t.abs_offset, t.byte_len, Arc::clone(&ple_warmed));
+                Some(mm)
+            });
 
             // One block `blk.{l}` of `tensors` (read from `files`) onto `gpu`. `extra` = more tensor
             // suffixes of the block to pack into the same buffer; their refs are returned too.
@@ -1926,6 +2070,8 @@ mod imp {
                 hc_head_buf,
                 hc_head,
                 ple_table_info,
+                ple_mmap,
+                ple_warmed,
                 ple_gpus,
                 layers,
                 kv_pool,
@@ -2215,7 +2361,47 @@ mod imp {
         let hp = &inner.hparams;
         let (n_gram, head_dim) = (hp.ple_ngram_size, hp.ple_head_dim);
         let row_bytes_len = table.ggml_type.byte_size_for_shape(&[head_dim as u64])? as usize;
-        // Every cache shares the same plan/files; any of them can serve the lazy-row read.
+        // Fast path: read directly from MAP_SHARED page-cache mapping (zero syscalls once warm;
+        // while still cold, issue parallel posix_fadvise hints before faulting rows).
+        if let Some(mm) = inner.ple_mmap.as_ref() {
+            let data = mm.as_slice();
+            let warm = inner.ple_warmed.load(std::sync::atomic::Ordering::Acquire);
+            if warm {
+                let mut r = Vec::with_capacity((n_gram - 1) * hp.ple_heads_per_ngram);
+                for t in 0..n {
+                    r.clear();
+                    ple_rows_for(hp, &wins[t * n_gram..(t + 1) * n_gram], &mut r);
+                    let dst_row = &mut out[t * embd..(t + 1) * embd];
+                    for &(h_i, row) in &r {
+                        let start = (row as usize).checked_mul(row_bytes_len).ok_or_else(|| anyhow!("PLE row overflow"))?;
+                        let end = start.checked_add(row_bytes_len).ok_or_else(|| anyhow!("PLE row overflow"))?;
+                        let raw_row = data.get(start..end).ok_or_else(|| anyhow!("PLE row {row} di luar batas mmap"))?;
+                        dequant_ple_row(table.ggml_type, raw_row, &mut dst_row[h_i * head_dim..(h_i + 1) * head_dim])?;
+                    }
+                }
+            } else {
+                let reader = &inner.gpus[inner.first_gpu].cache;
+                let mut all_rows: Vec<(usize, usize, u64)> = Vec::with_capacity(n * (n_gram - 1) * hp.ple_heads_per_ngram);
+                let mut tmp = Vec::with_capacity((n_gram - 1) * hp.ple_heads_per_ngram);
+                for t in 0..n {
+                    tmp.clear();
+                    ple_rows_for(hp, &wins[t * n_gram..(t + 1) * n_gram], &mut tmp);
+                    for &(h_i, row) in &tmp {
+                        reader.prefetch_lazy_row(table, row, row_bytes_len as u64);
+                        all_rows.push((t, h_i, row));
+                    }
+                }
+                for (t, h_i, row) in all_rows {
+                    let start = (row as usize).checked_mul(row_bytes_len).ok_or_else(|| anyhow!("PLE row overflow"))?;
+                    let end = start.checked_add(row_bytes_len).ok_or_else(|| anyhow!("PLE row overflow"))?;
+                    let raw_row = data.get(start..end).ok_or_else(|| anyhow!("PLE row {row} di luar batas mmap"))?;
+                    let dst_row = &mut out[t * embd..(t + 1) * embd];
+                    dequant_ple_row(table.ggml_type, raw_row, &mut dst_row[h_i * head_dim..(h_i + 1) * head_dim])?;
+                }
+            }
+            return Ok(());
+        }
+        // Fallback when mmap is unavailable: issue posix_fadvise + pread.
         let reader = &inner.gpus[inner.first_gpu].cache;
         let mut rows: Vec<Vec<(usize, u64)>> = Vec::with_capacity(n);
         for t in 0..n {
@@ -2595,14 +2781,72 @@ mod imp {
         // 0. PLE n-gram injection
         if let Some(ple) = &layer.ple {
             let hc_dim = d.hc_dim as u32;
-            mvr(m, w, &ple.key, &b.ple_emb, d.embd, &b.ple_key, d.hc_dim, n)?;
-            mvr(m, w, &ple.value, &b.ple_emb, d.embd, &b.ple_val, d.embd, n)?;
+            mvr_segs(m, w, &[(&ple.key, &b.ple_key, d.hc_dim), (&ple.value, &b.ple_val, d.embd)], &b.ple_emb, d.embd, n)?;
             m.rmsnorm_rows(&b.ple_key, w, ple.norm_key.offset, &b.ple_key_n, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
             m.rmsnorm_rows(&b.res_hc, w, ple.norm_query.offset, &b.ple_q_n, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
             m.ple_gated_rows(&b.ple_key_n, &b.ple_q_n, &b.ple_val, &b.ple_gated, hp.n_embd, hp.hc, nn)?;
             m.rmsnorm_rows(&b.ple_gated, w, ple.norm_conv.offset, &b.ple_normed, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
             let hist = hp.ple_conv_kernel.saturating_sub(1) * (hp.ple_ngram_size as u32);
+            let mut ple_done = [false; STEP_ROWS];
+            let mut t0 = 0usize;
+            while t0 < n {
+                let slot = rows[t0].slot;
+                let mut t1 = t0 + 1;
+                while t1 < n && rows[t1].slot == slot && ri[t1] == ri[t1 - 1] + 1 {
+                    t1 += 1;
+                }
+                let run = t1 - t0;
+                if run >= GDN_MULTI_MIN && qsa_rows_on() {
+                    let state = slots[slot].ple[l].as_ref().ok_or_else(|| anyhow!("layer {l}: state PLE hilang"))?;
+                    let cur = slots[slot].cur;
+                    let s_in = st_io(state, se.ple, t0, cur).0;
+                    let s_last = at(state, (cur + ri[t0] + run) % nc * se.ple);
+                    m.depthwise_conv1d_rows(
+                        &row(&b.ple_normed, t0, d.hc_dim),
+                        d.hc_dim as u64,
+                        &s_in,
+                        &s_last,
+                        w,
+                        ple.conv1d.offset,
+                        &row(&b.ple_conv_out, t0, d.hc_dim),
+                        d.hc_dim as u64,
+                        hc_dim,
+                        hp.ple_conv_kernel,
+                        hp.ple_ngram_size as u32,
+                        hist,
+                        true,
+                        run as u32,
+                    )?;
+                    ple_done[t0..t1].iter_mut().for_each(|x| *x = true);
+                } else if (2..=4).contains(&run) {
+                    let state = slots[slot].ple[l].as_ref().ok_or_else(|| anyhow!("layer {l}: state PLE hilang"))?;
+                    let cur = slots[slot].cur;
+                    let s_in = st_io(state, se.ple, t0, cur).0;
+                    let outs: Vec<u64> = (t0..t1).map(|t| st_io(state, se.ple, t, cur).1.addr()).collect();
+                    if m.depthwise_conv1d_keep(
+                        &row(&b.ple_normed, t0, d.hc_dim),
+                        d.hc_dim as u64,
+                        &s_in,
+                        &outs,
+                        w,
+                        ple.conv1d.offset,
+                        &row(&b.ple_conv_out, t0, d.hc_dim),
+                        d.hc_dim as u64,
+                        hc_dim,
+                        hp.ple_conv_kernel,
+                        hp.ple_ngram_size as u32,
+                        hist,
+                        true,
+                    )? {
+                        ple_done[t0..t1].iter_mut().for_each(|x| *x = true);
+                    }
+                }
+                t0 = t1;
+            }
             for (t, r) in rows.iter().enumerate() {
+                if ple_done[t] {
+                    continue;
+                }
                 let state = slots[r.slot].ple[l].as_ref().ok_or_else(|| anyhow!("layer {l}: state PLE hilang"))?;
                 let (s_in, s_out) = st_io(state, se.ple, t, slots[r.slot].cur);
                 m.depthwise_conv1d_step(
@@ -3099,7 +3343,7 @@ mod imp {
             // Embed every token -> repeat across the hyper-connection streams
             let g0 = &inner.gpus[inner.first_gpu];
             let v0 = g0.bufs.view(r0);
-            let use_batched_emb = nm >= 4 && matches!(inner.tok_embd_type, GgmlType::Q8_0 | GgmlType::Q6K);
+            let use_batched_emb = nm >= 4 && CudaMoeDevice::supports_embed_rows(inner.tok_embd_type, hp.n_embd);
             if use_batched_emb {
                 let ids: Vec<u32> = mrows.iter().map(|r| r.tok).collect();
                 // SAFETY: group regions `r0..r0+nm` are disjoint across in-flight groups and
@@ -3297,6 +3541,12 @@ mod imp {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("CMOD_STAGE_GRAPH").is_ok_and(|v| v == "1"))
     }
+    /// Captures the 1-layer `mtp_pass` (prep + MTP block + head + topk) as one CUDA graph
+    /// (`CMOD_MTP_GRAPH=0`: off; default on).
+    fn mtp_graph_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_MTP_GRAPH").map_or(true, |v| v != "0"))
+    }
 
     /// Queues one layer for `rows` (see `encode_layer_rows`). A layer with GPU expert routing
     /// queues only kernels: it is captured as a CUDA graph and that is replayed (the stored graph
@@ -3387,14 +3637,14 @@ mod imp {
             if !lsel.is_empty() && n_keep + lsel.len() > STEP_ROWS.min(inner.logit_rows) {
                 bail!("MTP: {} baris draft > kapasitas", n_keep + lsel.len());
             }
-            let use_batched_emb = n >= 4 && matches!(inner.tok_embd_type, GgmlType::Q8_0 | GgmlType::Q6K);
+            let use_batched_emb = n >= 4 && CudaMoeDevice::supports_embed_rows(inner.tok_embd_type, hp.n_embd);
             if use_batched_emb {
                 let ids: Vec<u32> = chunk.iter().map(|r| r.tok).collect();
                 // SAFETY: group region `r0..r0+n` is owned by this group on `worker_loop`.
                 unsafe { g.tok_ids_pin.write_region(r0, &ids) };
                 m.htod_pinned_async(&g.tok_ids_pin, r0, n, &at(&g.tok_ids_dev, r0))?;
             }
-            let capture_mtp = stage_graph_on()
+            let capture_mtp = mtp_graph_on()
                 && graphs_ok()
                 && n <= graph_max_rows()
                 && g.routed.as_ref().is_some_and(|r| r.has_layer(mt.layer.layer_idx));

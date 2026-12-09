@@ -24,6 +24,34 @@ __device__ __forceinline__ void mvq_body(const uchar* __restrict__ w, const floa
     if (lane == 0) y[row] = acc;
 }
 
+// 2-token batched generic matvec: reads each weight row once for 2 tokens (MTP draft-1 decode).
+template <int QT>
+__device__ __forceinline__ void mvq_body_b2(const uchar* __restrict__ w, const float* __restrict__ x, ulong xs,
+        float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off) {
+    const uint row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const uchar* rp = w + off + (ulong)row * qt_row_bytes<QT>(cols);
+    const uint nc = cols >> 3;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint c = lane; c < nc; c += 32) {
+        float v[8];
+        deq8<QT>(rp, c << 3, v);
+        const float* x0 = x + (c << 3);
+        const float* x1 = x0 + xs;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            a0 = fmaf(v[j], x0[j], a0);
+            a1 = fmaf(v[j], x1[j], a1);
+        }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+        a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+    }
+    if (lane == 0) { y[row] = a0; y[ys + row] = a1; }
+}
+
 // Row tok_id of an embedding matrix, times `scale`: one thread per 8 values.
 template <int QT>
 __device__ __forceinline__ void embq_body(const uchar* __restrict__ e, float* __restrict__ out, uint tok_id,
@@ -61,6 +89,10 @@ __device__ __forceinline__ void deqq_body(const uchar* __restrict__ w, float* __
             const float* __restrict__ x, float* __restrict__ y, uint rows, uint cols, ulong off) { \
         mvq_body<QT>(w_raw, x, y, rows, cols, off); \
     } \
+    extern "C" __global__ void __launch_bounds__(128) mvq_##name##_b2(const uchar* __restrict__ w_raw, \
+            const float* __restrict__ x, ulong xs, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off) { \
+        mvq_body_b2<QT>(w_raw, x, xs, y, ys, rows, cols, off); \
+    } \
     extern "C" __global__ void __launch_bounds__(128) mvq_##name##_multi(QMV_MULTI_ARGS) { \
         const uint j = blockIdx.y; \
         const uchar* w = (const uchar*)table[table_base + sel[j]]; \
@@ -75,6 +107,10 @@ __device__ __forceinline__ void deqq_body(const uchar* __restrict__ w, float* __
     extern "C" __global__ void embq_##name(const uchar* __restrict__ e, float* __restrict__ out, uint tok_id, \
             uint cols, float scale) { \
         embq_body<QT>(e, out, tok_id, cols, scale); \
+    } \
+    extern "C" __global__ void embq_##name##_rows(const uchar* __restrict__ e, float* __restrict__ out, \
+            const uint* __restrict__ tok_ids, uint cols, float scale) { \
+        embq_body<QT>(e, out + (ulong)blockIdx.y * cols, tok_ids[blockIdx.y], cols, scale); \
     } \
     extern "C" __global__ void deqq_##name(const uchar* __restrict__ w, float* __restrict__ out, uint cols, \
             uint nrows) { \

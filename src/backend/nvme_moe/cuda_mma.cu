@@ -407,9 +407,10 @@ extern "C" __global__ void __launch_bounds__(256) mmg_q6_k_tc(const ulong* __res
 // multiplied with mma.sync m16n8k16 s8; each 16-weight Q6_K scale is applied in int32, the x scale
 // per 32 and the block scale d in f32. Same tiles and launch shapes as mm_q6_k_tc / mmg_q6_k_tc.
 
-// One warp per block of 32 values of row r (stride xs floats): xd = amax / 127, xq = round(x / xd).
+// One warp per block of 32 values of row r (stride xs floats): xd = amax / 127, xq = round(x / xd),
+// and (when xsum != 0) xsum = xd * sum(xq) (Q8_1 sum for asymmetric K-quants Q4_K / Q5_K).
 extern "C" __global__ void quant_q8_32(const float* __restrict__ x, ulong xs, signed char* __restrict__ xq,
-                                       float* __restrict__ xd, uint nrows, uint cols) {
+                                       float* __restrict__ xd, float* __restrict__ xsum, uint nrows, uint cols) {
     const ulong gw = ((ulong)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const uint lane = threadIdx.x & 31, nb = cols >> 5;
     if (gw >= (ulong)nrows * nb) return;
@@ -419,8 +420,19 @@ extern "C" __global__ void quant_q8_32(const float* __restrict__ x, ulong xs, si
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float id = am > 0.0f ? 127.0f / am : 0.0f;
-    xq[(ulong)r * cols + b * 32 + lane] = (signed char)__float2int_rn(v * id);
-    if (lane == 0) xd[(ulong)r * nb + b] = am * (1.0f / 127.0f);
+    const int q = __float2int_rn(v * id);
+    xq[(ulong)r * cols + b * 32 + lane] = (signed char)q;
+    if (xsum) {
+        float vs = v;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) vs += __shfl_xor_sync(0xffffffffu, vs, o);
+        if (lane == 0) {
+            xd[(ulong)r * nb + b] = am * (1.0f / 127.0f);
+            xsum[(ulong)r * nb + b] = vs;
+        }
+    } else if (lane == 0) {
+        xd[(ulong)r * nb + b] = am * (1.0f / 127.0f);
+    }
 }
 
 __device__ __forceinline__ void mmq_mma(int* c, uint a0, uint a1, uint b0) {
@@ -428,6 +440,13 @@ __device__ __forceinline__ void mmq_mma(int* c, uint a0, uint a1, uint b0) {
         "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+}
+
+__device__ __forceinline__ void mmq_mma_acc(int* c, uint a0, uint a1, uint b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0));
 }
 
 // The 32 weights (l0..l0+7) + 32g, g = 0..3, of a thread's row in one Q6_K half block as int8 words:
@@ -583,7 +602,10 @@ __device__ __forceinline__ void mmq_q6_body_128(const uchar* __restrict__ w, con
     __shared__ __align__(16) float Xd[BN][4];
 
     const uint tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const uint wm = warp >> 1, wn = warp & 1, g4 = lane >> 2, t4 = lane & 3;
+    const bool narrow = (BN == 32 && ntok <= 16);
+    const uint wm = narrow ? warp : (warp >> 1);
+    const uint wn = narrow ? 0u : (warp & 1);
+    const uint g4 = lane >> 2, t4 = lane & 3;
     const uint lr0 = tid >> 2, lr1 = lr0 + 64, p = tid & 3;
     const uint grow0 = min(blockIdx.x * 128 + lr0, rows - 1);
     const uint grow1 = min(blockIdx.x * 128 + lr1, rows - 1);
@@ -642,52 +664,88 @@ __device__ __forceinline__ void mmq_q6_body_128(const uchar* __restrict__ w, con
             xd4 = xdl ? *(const float4*)(xdrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 
-        float d0[2], d1[2];
-        #pragma unroll
-        for (uint mt = 0; mt < 2; mt++) {
-            const uint ra = wm * 32 + mt * 16 + g4;
-            d0[mt] = Wd[ra];
-            d1[mt] = Wd[ra + 8];
-        }
-
-        #pragma unroll
-        for (uint kp = 0; kp < 4; kp++) {
-            int is[2][NT][4];
+        if (narrow) {
+            const uint ra = wm * 16 + g4;
+            const float d0 = Wd[ra], d1 = Wd[ra + 8];
             #pragma unroll
-            for (uint h = 0; h < 2; h++) {
-                const uint kk = 2 * kp + h, kw = kk * 4 + t4;
-                uint b[NT];
+            for (uint kp = 0; kp < 4; kp++) {
+                int is[NT][4];
                 #pragma unroll
-                for (uint nt = 0; nt < NT; nt++) b[nt] = Xq[wn * (BN / 2) + nt * 8 + g4][kw];
-                #pragma unroll
-                for (uint mt = 0; mt < 2; mt++) {
-                    const uint ra = wm * 32 + mt * 16 + g4;
+                for (uint h = 0; h < 2; h++) {
+                    const uint kk = 2 * kp + h, kw = kk * 4 + t4;
                     const uint a0 = Wq[ra][kw], a1 = Wq[ra + 8][kw];
                     const int s0 = (int)Wsc[ra][kk], s1 = (int)Wsc[ra + 8][kk];
                     #pragma unroll
                     for (uint nt = 0; nt < NT; nt++) {
                         int d4[4];
-                        mmq_mma(d4, a0, a1, b[nt]);
+                        mmq_mma(d4, a0, a1, Xq[nt * 8 + g4][kw]);
                         if (h == 0) {
-                            is[mt][nt][0] = d4[0] * s0; is[mt][nt][1] = d4[1] * s0;
-                            is[mt][nt][2] = d4[2] * s1; is[mt][nt][3] = d4[3] * s1;
+                            is[nt][0] = d4[0] * s0; is[nt][1] = d4[1] * s0;
+                            is[nt][2] = d4[2] * s1; is[nt][3] = d4[3] * s1;
                         } else {
-                            is[mt][nt][0] += d4[0] * s0; is[mt][nt][1] += d4[1] * s0;
-                            is[mt][nt][2] += d4[2] * s1; is[mt][nt][3] += d4[3] * s1;
+                            is[nt][0] += d4[0] * s0; is[nt][1] += d4[1] * s0;
+                            is[nt][2] += d4[2] * s1; is[nt][3] += d4[3] * s1;
                         }
                     }
                 }
-            }
-            #pragma unroll
-            for (uint nt = 0; nt < NT; nt++) {
-                const uint tc = wn * (BN / 2) + nt * 8 + 2 * t4;
-                const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
                 #pragma unroll
-                for (uint mt = 0; mt < 2; mt++) {
-                    c[mt][nt][0] = fmaf((float)is[mt][nt][0], d0[mt] * x0, c[mt][nt][0]);
-                    c[mt][nt][1] = fmaf((float)is[mt][nt][1], d0[mt] * x1, c[mt][nt][1]);
-                    c[mt][nt][2] = fmaf((float)is[mt][nt][2], d1[mt] * x0, c[mt][nt][2]);
-                    c[mt][nt][3] = fmaf((float)is[mt][nt][3], d1[mt] * x1, c[mt][nt][3]);
+                for (uint nt = 0; nt < NT; nt++) {
+                    const uint tc = nt * 8 + 2 * t4;
+                    const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                    c[0][nt][0] = fmaf((float)is[nt][0], d0 * x0, c[0][nt][0]);
+                    c[0][nt][1] = fmaf((float)is[nt][1], d0 * x1, c[0][nt][1]);
+                    c[0][nt][2] = fmaf((float)is[nt][2], d1 * x0, c[0][nt][2]);
+                    c[0][nt][3] = fmaf((float)is[nt][3], d1 * x1, c[0][nt][3]);
+                }
+            }
+        } else {
+            float d0[2], d1[2];
+            #pragma unroll
+            for (uint mt = 0; mt < 2; mt++) {
+                const uint ra = wm * 32 + mt * 16 + g4;
+                d0[mt] = Wd[ra];
+                d1[mt] = Wd[ra + 8];
+            }
+
+            #pragma unroll
+            for (uint kp = 0; kp < 4; kp++) {
+                int is[2][NT][4];
+                #pragma unroll
+                for (uint h = 0; h < 2; h++) {
+                    const uint kk = 2 * kp + h, kw = kk * 4 + t4;
+                    uint b[NT];
+                    #pragma unroll
+                    for (uint nt = 0; nt < NT; nt++) b[nt] = Xq[wn * (BN / 2) + nt * 8 + g4][kw];
+                    #pragma unroll
+                    for (uint mt = 0; mt < 2; mt++) {
+                        const uint ra = wm * 32 + mt * 16 + g4;
+                        const uint a0 = Wq[ra][kw], a1 = Wq[ra + 8][kw];
+                        const int s0 = (int)Wsc[ra][kk], s1 = (int)Wsc[ra + 8][kk];
+                        #pragma unroll
+                        for (uint nt = 0; nt < NT; nt++) {
+                            int d4[4];
+                            mmq_mma(d4, a0, a1, b[nt]);
+                            if (h == 0) {
+                                is[mt][nt][0] = d4[0] * s0; is[mt][nt][1] = d4[1] * s0;
+                                is[mt][nt][2] = d4[2] * s1; is[mt][nt][3] = d4[3] * s1;
+                            } else {
+                                is[mt][nt][0] += d4[0] * s0; is[mt][nt][1] += d4[1] * s0;
+                                is[mt][nt][2] += d4[2] * s1; is[mt][nt][3] += d4[3] * s1;
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    const uint tc = wn * (BN / 2) + nt * 8 + 2 * t4;
+                    const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                    #pragma unroll
+                    for (uint mt = 0; mt < 2; mt++) {
+                        c[mt][nt][0] = fmaf((float)is[mt][nt][0], d0[mt] * x0, c[mt][nt][0]);
+                        c[mt][nt][1] = fmaf((float)is[mt][nt][1], d0[mt] * x1, c[mt][nt][1]);
+                        c[mt][nt][2] = fmaf((float)is[mt][nt][2], d1[mt] * x0, c[mt][nt][2]);
+                        c[mt][nt][3] = fmaf((float)is[mt][nt][3], d1[mt] * x1, c[mt][nt][3]);
+                    }
                 }
             }
         }
@@ -695,13 +753,14 @@ __device__ __forceinline__ void mmq_q6_body_128(const uchar* __restrict__ w, con
     }
 
     const uint r0 = blockIdx.x * 128;
-    #pragma unroll
-    for (uint mt = 0; mt < 2; mt++) {
+    const uint nmt = narrow ? 1u : 2u;
+    const uint r_base = narrow ? (wm * 16) : (wm * 32);
+    for (uint mt = 0; mt < nmt; mt++) {
         #pragma unroll
         for (uint nt = 0; nt < NT; nt++) {
             #pragma unroll
             for (uint q = 0; q < 4; q++) {
-                const uint row = r0 + wm * 32 + mt * 16 + g4 + (q >> 1) * 8;
+                const uint row = r0 + r_base + mt * 16 + g4 + (q >> 1) * 8;
                 const uint tk = t0 + wn * (BN / 2) + nt * 8 + 2 * t4 + (q & 1);
                 if (row < rows && tk < ntok) {
                     const ulong yr = idx ? (ulong)idx[tk] : (ulong)tk;
@@ -737,6 +796,468 @@ extern "C" __global__ void __launch_bounds__(256) mmgq8_q6_k_128x32(const ulong*
     }
     mmq_q6_body_128<32>(w + off, xq, xd, y, ys, rows, cols, tl.z, 0, idx, x_group);
 }
+
+// ---- Multi-quant int8 MMQ (Q8_0, Q4_K, Q5_K): 128x64 dense & 128x32 dynamic-warp grouped ------
+// Q8_0: block of 32 int8 + f16 scale (34 B). One 128-elem K-step = 4 blocks; thread (lr, p) loads
+// block p directly into Wq[lr][8p..8p+7] and Wd[lr][p]. Zero bit unpacking, direct s8 MMA accum.
+struct Q8Raw {
+    uint q[8];
+    ushort d;
+};
+__device__ __forceinline__ void mmq_load_q8(Q8Raw& r, const uchar* wrow, uint kb, uint p) {
+    const uchar* blk = wrow + (ulong)((kb >> 5) + p) * 34;
+    r.d = *(const ushort*)blk;
+    const uchar* qs = blk + 2;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) r.q[i] = mm_ld32(qs + 4 * i);
+}
+
+template <uint BN>
+__device__ __forceinline__ void mmq_q8_body_128(const uchar* __restrict__ w, const signed char* __restrict__ xq,
+        const float* __restrict__ xd, float* __restrict__ y, ulong ys, uint rows, uint cols, uint ntok, uint t0,
+        const uint* __restrict__ idx, uint x_group) {
+    constexpr uint NT = BN / 16;
+    __shared__ __align__(16) uint Wq[128][36];
+    __shared__ __align__(16) uint Xq[BN][36];
+    __shared__ __align__(16) float Wd[128][4];
+    __shared__ __align__(16) float Xd[BN][4];
+
+    const uint tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const bool narrow = (BN == 32 && ntok <= 16);
+    const uint wm = narrow ? warp : (warp >> 1);
+    const uint wn = narrow ? 0u : (warp & 1);
+    const uint g4 = lane >> 2, t4 = lane & 3;
+    const uint lr0 = tid >> 2, lr1 = lr0 + 64, p = tid & 3;
+    const uint grow0 = min(blockIdx.x * 128 + lr0, rows - 1);
+    const uint grow1 = min(blockIdx.x * 128 + lr1, rows - 1);
+    const ulong row_bytes = (ulong)(cols >> 5) * 34;
+    const uchar* wrow0 = w + (ulong)grow0 * row_bytes;
+    const uchar* wrow1 = w + (ulong)grow1 * row_bytes;
+    const uint nb32 = cols >> 5;
+
+    const uint xt = BN == 64 ? (tid >> 2) : (tid >> 3);
+    const uint xc = BN == 64 ? ((tid & 3) * 32) : ((tid & 7) * 16);
+    const bool xv = t0 + xt < ntok;
+    const ulong xr = xv ? (idx ? (ulong)(idx[t0 + xt] / x_group) : (ulong)(t0 + xt)) : 0;
+    const signed char* xqrow = xq + xr * cols + xc;
+    const float* xdrow = xd + xr * nb32;
+    const bool xdl = xv && (BN == 64 ? ((tid & 3) == 0) : ((tid & 7) == 0));
+
+    float c[2][NT][4];
+    #pragma unroll
+    for (uint mt = 0; mt < 2; mt++)
+        #pragma unroll
+        for (uint nt = 0; nt < NT; nt++) { c[mt][nt][0] = c[mt][nt][1] = c[mt][nt][2] = c[mt][nt][3] = 0.0f; }
+
+    Q8Raw raw0, raw1;
+    mmq_load_q8(raw0, wrow0, 0, p);
+    mmq_load_q8(raw1, wrow1, 0, p);
+    uint4 xv0 = xv ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
+    uint4 xv1 = (BN == 64 && xv) ? *(const uint4*)(xqrow + 16) : make_uint4(0, 0, 0, 0);
+    float4 xd4 = xdl ? *(const float4*)xdrow : make_float4(0.f, 0.f, 0.f, 0.f);
+
+    for (uint kb = 0; kb < cols; kb += MM_BK) {
+        *(uint4*)&Wq[lr0][p * 8] = make_uint4(raw0.q[0], raw0.q[1], raw0.q[2], raw0.q[3]);
+        *(uint4*)&Wq[lr0][p * 8 + 4] = make_uint4(raw0.q[4], raw0.q[5], raw0.q[6], raw0.q[7]);
+        *(uint4*)&Wq[lr1][p * 8] = make_uint4(raw1.q[0], raw1.q[1], raw1.q[2], raw1.q[3]);
+        *(uint4*)&Wq[lr1][p * 8 + 4] = make_uint4(raw1.q[4], raw1.q[5], raw1.q[6], raw1.q[7]);
+        Wd[lr0][p] = mm_h2f(raw0.d);
+        Wd[lr1][p] = mm_h2f(raw1.d);
+        *(uint4*)&Xq[xt][xc >> 2] = xv0;
+        if (BN == 64) *(uint4*)&Xq[xt][(xc >> 2) + 4] = xv1;
+        if (BN == 64 ? ((tid & 3) == 0) : ((tid & 7) == 0)) *(float4*)&Xd[xt][0] = xd4;
+        __syncthreads();
+
+        if (kb + MM_BK < cols) {
+            mmq_load_q8(raw0, wrow0, kb + MM_BK, p);
+            mmq_load_q8(raw1, wrow1, kb + MM_BK, p);
+            xv0 = xv ? *(const uint4*)(xqrow + kb + MM_BK) : make_uint4(0, 0, 0, 0);
+            if (BN == 64) xv1 = xv ? *(const uint4*)(xqrow + kb + MM_BK + 16) : make_uint4(0, 0, 0, 0);
+            xd4 = xdl ? *(const float4*)(xdrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+
+        if (narrow) {
+            const uint ra = wm * 16 + g4;
+            #pragma unroll
+            for (uint kp = 0; kp < 4; kp++) {
+                int acc[NT][4];
+                const uint kw0 = kp * 8 + t4, kw1 = kw0 + 4;
+                const uint a00 = Wq[ra][kw0], a10 = Wq[ra + 8][kw0];
+                const uint a01 = Wq[ra][kw1], a11 = Wq[ra + 8][kw1];
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    mmq_mma(acc[nt], a00, a10, Xq[nt * 8 + g4][kw0]);
+                    mmq_mma_acc(acc[nt], a01, a11, Xq[nt * 8 + g4][kw1]);
+                }
+                const float d0 = Wd[ra][kp], d1 = Wd[ra + 8][kp];
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    const uint tc = nt * 8 + 2 * t4;
+                    const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                    c[0][nt][0] = fmaf((float)acc[nt][0], d0 * x0, c[0][nt][0]);
+                    c[0][nt][1] = fmaf((float)acc[nt][1], d0 * x1, c[0][nt][1]);
+                    c[0][nt][2] = fmaf((float)acc[nt][2], d1 * x0, c[0][nt][2]);
+                    c[0][nt][3] = fmaf((float)acc[nt][3], d1 * x1, c[0][nt][3]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint kp = 0; kp < 4; kp++) {
+                int acc[2][NT][4];
+                const uint kw0 = kp * 8 + t4, kw1 = kw0 + 4;
+                uint b0[NT], b1[NT];
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    b0[nt] = Xq[wn * (BN / 2) + nt * 8 + g4][kw0];
+                    b1[nt] = Xq[wn * (BN / 2) + nt * 8 + g4][kw1];
+                }
+                #pragma unroll
+                for (uint mt = 0; mt < 2; mt++) {
+                    const uint ra = wm * 32 + mt * 16 + g4;
+                    const uint a00 = Wq[ra][kw0], a10 = Wq[ra + 8][kw0];
+                    const uint a01 = Wq[ra][kw1], a11 = Wq[ra + 8][kw1];
+                    #pragma unroll
+                    for (uint nt = 0; nt < NT; nt++) {
+                        mmq_mma(acc[mt][nt], a00, a10, b0[nt]);
+                        mmq_mma_acc(acc[mt][nt], a01, a11, b1[nt]);
+                    }
+                }
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    const uint tc = wn * (BN / 2) + nt * 8 + 2 * t4;
+                    const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                    #pragma unroll
+                    for (uint mt = 0; mt < 2; mt++) {
+                        const uint ra = wm * 32 + mt * 16 + g4;
+                        const float d0 = Wd[ra][kp], d1 = Wd[ra + 8][kp];
+                        c[mt][nt][0] = fmaf((float)acc[mt][nt][0], d0 * x0, c[mt][nt][0]);
+                        c[mt][nt][1] = fmaf((float)acc[mt][nt][1], d0 * x1, c[mt][nt][1]);
+                        c[mt][nt][2] = fmaf((float)acc[mt][nt][2], d1 * x0, c[mt][nt][2]);
+                        c[mt][nt][3] = fmaf((float)acc[mt][nt][3], d1 * x1, c[mt][nt][3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint r0 = blockIdx.x * 128;
+    const uint nmt = narrow ? 1u : 2u;
+    const uint r_base = narrow ? (wm * 16) : (wm * 32);
+    for (uint mt = 0; mt < nmt; mt++) {
+        #pragma unroll
+        for (uint nt = 0; nt < NT; nt++) {
+            #pragma unroll
+            for (uint q = 0; q < 4; q++) {
+                const uint row = r0 + r_base + mt * 16 + g4 + (q >> 1) * 8;
+                const uint tk = t0 + wn * (BN / 2) + nt * 8 + 2 * t4 + (q & 1);
+                if (row < rows && tk < ntok) {
+                    const ulong yr = idx ? (ulong)idx[tk] : (ulong)tk;
+                    y[yr * ys + row] = c[mt][nt][q];
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) mmq8_q8_0_128x64(const uchar* __restrict__ w_raw,
+        const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, ulong ys, uint rows,
+        uint cols, ulong off, uint ntok) {
+    mmq_q8_body_128<64>(w_raw + off, xq, xd, y, ys, rows, cols, ntok, blockIdx.y * 64, 0, 1);
+}
+extern "C" __global__ void __launch_bounds__(256) mmq8_q8_0_128x32(const uchar* __restrict__ w_raw,
+        const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, ulong ys, uint rows,
+        uint cols, ulong off, uint ntok) {
+    mmq_q8_body_128<32>(w_raw + off, xq, xd, y, ys, rows, cols, ntok, blockIdx.y * 32, 0, 1);
+}
+extern "C" __global__ void __launch_bounds__(256) mmgq8_q8_0_128x32(const ulong* __restrict__ table, uint table_base,
+        const uint4* __restrict__ tiles, const uint* __restrict__ perm, const signed char* __restrict__ xq,
+        const float* __restrict__ xd, uint x_group, float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off) {
+    const uint4 tl = tiles[blockIdx.y];
+    if (tl.z == 0) return;
+    const uchar* w = (const uchar*)table[table_base + tl.x];
+    const uint* idx = perm + tl.y;
+    if (w == 0) {
+        const uint r0 = blockIdx.x * 128;
+        for (uint i = threadIdx.x; i < 128 * tl.z; i += blockDim.x) {
+            const uint r = r0 + i % 128, t = i / 128;
+            if (r < rows) y[(ulong)idx[t] * ys + r] = 0.0f;
+        }
+        return;
+    }
+    mmq_q8_body_128<32>(w + off, xq, xd, y, ys, rows, cols, tl.z, 0, idx, x_group);
+}
+
+// Q4_K (144 B / 256) & Q5_K (176 B / 256) int8 MMQ: unsigned q in [0..15] or [0..31] fits in s8.
+// Uses Q8_1 activations (xd = scale, xsum = scale * sum(xq)) for the asymmetric -dmin*m*sum(x) term.
+template <bool IS_Q5>
+struct K45Raw {
+    uint q[4];
+    uint qh[4];  // only used when IS_Q5
+    ushort d, dmin;
+    uint sc0, sc1, sc2;
+};
+template <bool IS_Q5>
+__device__ __forceinline__ void mmq_load_k45(K45Raw<IS_Q5>& r, const uchar* wrow, uint kb, uint p) {
+    constexpr ulong BS = IS_Q5 ? 176 : 144;
+    constexpr uint QS_OFF = IS_Q5 ? 48 : 16;
+    const uchar* blk = wrow + (ulong)(kb >> 8) * BS;
+    const uint half = (kb >> 7) & 1;
+    const uint sub2 = p >> 1, o16 = (p & 1) * 16;
+    const uchar* qs = blk + QS_OFF + half * 64 + sub2 * 32 + o16;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) r.q[i] = mm_ld32(qs + 4 * i);
+    if (IS_Q5) {
+        const uchar* qh = blk + 16 + o16;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) r.qh[i] = mm_ld32(qh + 4 * i);
+    }
+    if (p == 0) {
+        r.d = *(const ushort*)blk;
+        r.dmin = *(const ushort*)(blk + 2);
+        r.sc0 = mm_ld32(blk + 4);
+        r.sc1 = mm_ld32(blk + 8);
+        r.sc2 = mm_ld32(blk + 12);
+    }
+}
+template <bool IS_Q5>
+__device__ __forceinline__ void mmq_store_k45(const K45Raw<IS_Q5>& r, uint* wq_row, float* wd_row, float* wm_row, uint kb, uint p) {
+    const uint half = (kb >> 7) & 1;
+    const uint sub2 = p >> 1, o4 = (p & 1) * 4;
+    const uint j_lo = half * 4 + sub2 * 2;
+    const uint j_hi = j_lo + 1;
+    constexpr uint BIAS4 = IS_Q5 ? 0x10101010u : 0x08080808u;
+    constexpr float BIAS_F = IS_Q5 ? 16.0f : 8.0f;
+    uint lo[4], hi[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint v_lo = r.q[i] & 0x0F0F0F0Fu;
+        uint v_hi = (r.q[i] >> 4) & 0x0F0F0F0Fu;
+        if (IS_Q5) {
+            v_lo |= ((r.qh[i] >> j_lo) & 0x01010101u) << 4;
+            v_hi |= ((r.qh[i] >> j_hi) & 0x01010101u) << 4;
+        }
+        // Center q around 0 (-8..7 for Q4_K, -16..15 for Q5_K) and fold BIAS_F*d*sc into the
+        // exact FP32 xsum term: cuts int8 activation quantization noise ~2x on heavy-tailed SwiGLU.
+        lo[i] = __vsub4(v_lo, BIAS4);
+        hi[i] = __vsub4(v_hi, BIAS4);
+    }
+    *(uint4*)(wq_row + sub2 * 16 + o4) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+    *(uint4*)(wq_row + sub2 * 16 + 8 + o4) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    if (p == 0) {
+        const float d = mm_h2f(r.d), dmin = mm_h2f(r.dmin);
+        const uint s0 = r.sc0, s1 = r.sc1, s2 = r.sc2;
+        if (half == 0) {
+            #pragma unroll
+            for (uint j = 0; j < 4; j++) {
+                const uint sc = (s0 >> (8 * j)) & 63u;
+                const uint m = (s1 >> (8 * j)) & 63u;
+                const float dsc = d * (float)sc;
+                wd_row[j] = dsc;
+                wm_row[j] = dmin * (float)m - BIAS_F * dsc;
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < 4; j++) {
+                const uint b2 = (s2 >> (8 * j)) & 0xffu;
+                const uint sc = (b2 & 0xfu) | ((((s0 >> (8 * j)) >> 6) & 3u) << 4);
+                const uint m = (b2 >> 4) | ((((s1 >> (8 * j)) >> 6) & 3u) << 4);
+                const float dsc = d * (float)sc;
+                wd_row[j] = dsc;
+                wm_row[j] = dmin * (float)m - BIAS_F * dsc;
+            }
+        }
+    }
+}
+
+template <bool IS_Q5, uint BN>
+__device__ __forceinline__ void mmq_k45_body_128(const uchar* __restrict__ w, const signed char* __restrict__ xq,
+        const float* __restrict__ xd, const float* __restrict__ xsum, float* __restrict__ y, ulong ys, uint rows,
+        uint cols, uint ntok, uint t0, const uint* __restrict__ idx, uint x_group) {
+    constexpr uint NT = BN / 16;
+    constexpr ulong BS = IS_Q5 ? 176 : 144;
+    __shared__ __align__(16) uint Wq[128][36];
+    __shared__ __align__(16) uint Xq[BN][36];
+    __shared__ __align__(16) float Wd[128][4];
+    __shared__ __align__(16) float Wm[128][4];
+    __shared__ __align__(16) float Xd[BN][4];
+    __shared__ __align__(16) float Xs[BN][4];
+
+    const uint tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const bool narrow = (BN == 32 && ntok <= 16);
+    const uint wm = narrow ? warp : (warp >> 1);
+    const uint wn = narrow ? 0u : (warp & 1);
+    const uint g4 = lane >> 2, t4 = lane & 3;
+    const uint lr0 = tid >> 2, lr1 = lr0 + 64, p = tid & 3;
+    const uint grow0 = min(blockIdx.x * 128 + lr0, rows - 1);
+    const uint grow1 = min(blockIdx.x * 128 + lr1, rows - 1);
+    const ulong row_bytes = (ulong)(cols >> 8) * BS;
+    const uchar* wrow0 = w + (ulong)grow0 * row_bytes;
+    const uchar* wrow1 = w + (ulong)grow1 * row_bytes;
+    const uint nb32 = cols >> 5;
+
+    const uint xt = BN == 64 ? (tid >> 2) : (tid >> 3);
+    const uint xc = BN == 64 ? ((tid & 3) * 32) : ((tid & 7) * 16);
+    const bool xv = t0 + xt < ntok;
+    const ulong xr = xv ? (idx ? (ulong)(idx[t0 + xt] / x_group) : (ulong)(t0 + xt)) : 0;
+    const signed char* xqrow = xq + xr * cols + xc;
+    const float* xdrow = xd + xr * nb32;
+    const float* xsrow = xsum + xr * nb32;
+    const bool xdl = xv && (BN == 64 ? ((tid & 3) == 0) : ((tid & 7) == 0));
+
+    float c[2][NT][4];
+    #pragma unroll
+    for (uint mt = 0; mt < 2; mt++)
+        #pragma unroll
+        for (uint nt = 0; nt < NT; nt++) { c[mt][nt][0] = c[mt][nt][1] = c[mt][nt][2] = c[mt][nt][3] = 0.0f; }
+
+    K45Raw<IS_Q5> raw0, raw1;
+    mmq_load_k45<IS_Q5>(raw0, wrow0, 0, p);
+    mmq_load_k45<IS_Q5>(raw1, wrow1, 0, p);
+    uint4 xv0 = xv ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
+    uint4 xv1 = (BN == 64 && xv) ? *(const uint4*)(xqrow + 16) : make_uint4(0, 0, 0, 0);
+    float4 xd4 = xdl ? *(const float4*)xdrow : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 xs4 = xdl ? *(const float4*)xsrow : make_float4(0.f, 0.f, 0.f, 0.f);
+
+    for (uint kb = 0; kb < cols; kb += MM_BK) {
+        mmq_store_k45<IS_Q5>(raw0, &Wq[lr0][0], &Wd[lr0][0], &Wm[lr0][0], kb, p);
+        mmq_store_k45<IS_Q5>(raw1, &Wq[lr1][0], &Wd[lr1][0], &Wm[lr1][0], kb, p);
+        *(uint4*)&Xq[xt][xc >> 2] = xv0;
+        if (BN == 64) *(uint4*)&Xq[xt][(xc >> 2) + 4] = xv1;
+        if (BN == 64 ? ((tid & 3) == 0) : ((tid & 7) == 0)) {
+            *(float4*)&Xd[xt][0] = xd4;
+            *(float4*)&Xs[xt][0] = xs4;
+        }
+        __syncthreads();
+
+        if (kb + MM_BK < cols) {
+            mmq_load_k45<IS_Q5>(raw0, wrow0, kb + MM_BK, p);
+            mmq_load_k45<IS_Q5>(raw1, wrow1, kb + MM_BK, p);
+            xv0 = xv ? *(const uint4*)(xqrow + kb + MM_BK) : make_uint4(0, 0, 0, 0);
+            if (BN == 64) xv1 = xv ? *(const uint4*)(xqrow + kb + MM_BK + 16) : make_uint4(0, 0, 0, 0);
+            xd4 = xdl ? *(const float4*)(xdrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
+            xs4 = xdl ? *(const float4*)(xsrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+
+        if (narrow) {
+            const uint ra = wm * 16 + g4;
+            #pragma unroll
+            for (uint kp = 0; kp < 4; kp++) {
+                int acc[NT][4];
+                const uint kw0 = kp * 8 + t4, kw1 = kw0 + 4;
+                const uint a00 = Wq[ra][kw0], a10 = Wq[ra + 8][kw0];
+                const uint a01 = Wq[ra][kw1], a11 = Wq[ra + 8][kw1];
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    mmq_mma(acc[nt], a00, a10, Xq[nt * 8 + g4][kw0]);
+                    mmq_mma_acc(acc[nt], a01, a11, Xq[nt * 8 + g4][kw1]);
+                }
+                const float d0 = Wd[ra][kp], d1 = Wd[ra + 8][kp];
+                const float m0 = Wm[ra][kp], m1 = Wm[ra + 8][kp];
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    const uint tc = nt * 8 + 2 * t4;
+                    const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                    const float s0 = Xs[tc][kp], s1 = Xs[tc + 1][kp];
+                    c[0][nt][0] = fmaf((float)acc[nt][0], d0 * x0, fmaf(-m0, s0, c[0][nt][0]));
+                    c[0][nt][1] = fmaf((float)acc[nt][1], d0 * x1, fmaf(-m0, s1, c[0][nt][1]));
+                    c[0][nt][2] = fmaf((float)acc[nt][2], d1 * x0, fmaf(-m1, s0, c[0][nt][2]));
+                    c[0][nt][3] = fmaf((float)acc[nt][3], d1 * x1, fmaf(-m1, s1, c[0][nt][3]));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint kp = 0; kp < 4; kp++) {
+                int acc[2][NT][4];
+                const uint kw0 = kp * 8 + t4, kw1 = kw0 + 4;
+                uint b0[NT], b1[NT];
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    b0[nt] = Xq[wn * (BN / 2) + nt * 8 + g4][kw0];
+                    b1[nt] = Xq[wn * (BN / 2) + nt * 8 + g4][kw1];
+                }
+                #pragma unroll
+                for (uint mt = 0; mt < 2; mt++) {
+                    const uint ra = wm * 32 + mt * 16 + g4;
+                    const uint a00 = Wq[ra][kw0], a10 = Wq[ra + 8][kw0];
+                    const uint a01 = Wq[ra][kw1], a11 = Wq[ra + 8][kw1];
+                    #pragma unroll
+                    for (uint nt = 0; nt < NT; nt++) {
+                        mmq_mma(acc[mt][nt], a00, a10, b0[nt]);
+                        mmq_mma_acc(acc[mt][nt], a01, a11, b1[nt]);
+                    }
+                }
+                #pragma unroll
+                for (uint nt = 0; nt < NT; nt++) {
+                    const uint tc = wn * (BN / 2) + nt * 8 + 2 * t4;
+                    const float x0 = Xd[tc][kp], x1 = Xd[tc + 1][kp];
+                    const float s0 = Xs[tc][kp], s1 = Xs[tc + 1][kp];
+                    #pragma unroll
+                    for (uint mt = 0; mt < 2; mt++) {
+                        const uint ra = wm * 32 + mt * 16 + g4;
+                        const float d0 = Wd[ra][kp], d1 = Wd[ra + 8][kp];
+                        const float m0 = Wm[ra][kp], m1 = Wm[ra + 8][kp];
+                        c[mt][nt][0] = fmaf((float)acc[mt][nt][0], d0 * x0, fmaf(-m0, s0, c[mt][nt][0]));
+                        c[mt][nt][1] = fmaf((float)acc[mt][nt][1], d0 * x1, fmaf(-m0, s1, c[mt][nt][1]));
+                        c[mt][nt][2] = fmaf((float)acc[mt][nt][2], d1 * x0, fmaf(-m1, s0, c[mt][nt][2]));
+                        c[mt][nt][3] = fmaf((float)acc[mt][nt][3], d1 * x1, fmaf(-m1, s1, c[mt][nt][3]));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint r0 = blockIdx.x * 128;
+    const uint nmt = narrow ? 1u : 2u;
+    const uint r_base = narrow ? (wm * 16) : (wm * 32);
+    for (uint mt = 0; mt < nmt; mt++) {
+        #pragma unroll
+        for (uint nt = 0; nt < NT; nt++) {
+            #pragma unroll
+            for (uint q = 0; q < 4; q++) {
+                const uint row = r0 + r_base + mt * 16 + g4 + (q >> 1) * 8;
+                const uint tk = t0 + wn * (BN / 2) + nt * 8 + 2 * t4 + (q & 1);
+                if (row < rows && tk < ntok) {
+                    const ulong yr = idx ? (ulong)idx[tk] : (ulong)tk;
+                    y[yr * ys + row] = c[mt][nt][q];
+                }
+            }
+        }
+    }
+}
+
+#define MMQ8_K45_KERNELS(NAME, IS_Q5) \
+extern "C" __global__ void __launch_bounds__(256) mmq8_##NAME##_128x64(const uchar* __restrict__ w_raw, \
+        const signed char* __restrict__ xq, const float* __restrict__ xd, const float* __restrict__ xsum, \
+        float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off, uint ntok) { \
+    mmq_k45_body_128<IS_Q5, 64>(w_raw + off, xq, xd, xsum, y, ys, rows, cols, ntok, blockIdx.y * 64, 0, 1); \
+} \
+extern "C" __global__ void __launch_bounds__(256) mmq8_##NAME##_128x32(const uchar* __restrict__ w_raw, \
+        const signed char* __restrict__ xq, const float* __restrict__ xd, const float* __restrict__ xsum, \
+        float* __restrict__ y, ulong ys, uint rows, uint cols, ulong off, uint ntok) { \
+    mmq_k45_body_128<IS_Q5, 32>(w_raw + off, xq, xd, xsum, y, ys, rows, cols, ntok, blockIdx.y * 32, 0, 1); \
+} \
+extern "C" __global__ void __launch_bounds__(256) mmgq8_##NAME##_128x32(const ulong* __restrict__ table, uint table_base, \
+        const uint4* __restrict__ tiles, const uint* __restrict__ perm, const signed char* __restrict__ xq, \
+        const float* __restrict__ xd, const float* __restrict__ xsum, uint x_group, float* __restrict__ y, \
+        ulong ys, uint rows, uint cols, ulong off) { \
+    const uint4 tl = tiles[blockIdx.y]; \
+    if (tl.z == 0) return; \
+    const uchar* w = (const uchar*)table[table_base + tl.x]; \
+    const uint* idx = perm + tl.y; \
+    if (w == 0) { \
+        const uint r0 = blockIdx.x * 128; \
+        for (uint i = threadIdx.x; i < 128 * tl.z; i += blockDim.x) { \
+            const uint r = r0 + i % 128, t = i / 128; \
+            if (r < rows) y[(ulong)idx[t] * ys + r] = 0.0f; \
+        } \
+        return; \
+    } \
+    mmq_k45_body_128<IS_Q5, 32>(w + off, xq, xd, xsum, y, ys, rows, cols, tl.z, 0, idx, x_group); \
+}
+MMQ8_K45_KERNELS(q4_k, false)
+MMQ8_K45_KERNELS(q5_k, true)
 
 // ---- Prompt attention on tensor cores (GQA groups of 8 heads, head_dim 256) --------------------
 // Same work and partial layout as attn_gqa8_rows_partial (cuda_kernels.cu), merged by

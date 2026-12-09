@@ -570,9 +570,11 @@ fn rand_weights(ty: crate::backend::nvme_moe::gguf::GgmlType, rows: usize, cols:
         _ => {
             // (block elems, block bytes, f16 scale byte offsets)
             let (be, bb, scales): (usize, usize, &[usize]) = match ty {
+                T::Q4_0 => (32, 18, &[0]),
                 T::Q8_0 => (32, 34, &[0]),
                 T::Q5_1 => (32, 24, &[0, 2]),
                 T::IQ4NL => (32, 18, &[0]),
+                T::IQ4XS => (256, 136, &[0]),
                 T::Q4K => (256, 144, &[0, 2]),
                 T::Q5K => (256, 176, &[0, 2]),
                 T::Q6K => (256, 210, &[208]),
@@ -806,7 +808,7 @@ fn gpu_routed_experts_match_host_dispatch() {
             let name = format!("routed {ty:?} fused={fused} rows={n_rows}");
             let (g, h) = (down(&d, &gpu_out, embd * n_rows), down(&d, &host_out, embd * n_rows));
             if n_rows >= 16 {
-                let tol = if ty == T::Q6K && n_rows >= 32 { 8e-2 } else { 1e-2 };
+                let tol = if matches!(ty, T::Q6K | T::Q8_0 | T::Q4K | T::Q5K) && n_rows >= 32 { 8e-2 } else { 1e-2 };
                 for t in 0..n_rows {
                     close_rms(&format!("{name} row {t}"), &g[t * embd..(t + 1) * embd], &h[t * embd..(t + 1) * embd], tol);
                 }
@@ -2591,4 +2593,191 @@ fn kv_q8_attention_close_to_f16() {
     d.gqa_attention_q8(&at(&q, (rows - 1) * qd), &kq8, &kqs, &vq8, &vqs, &d_q8_last, nh as u32, nkv as u32, hd as u32, max_seq as u32, 0, rows as u32, scale, None).unwrap();
     let dl = down(&d, &d_q8_last, qd);
     close_rms("kv_q8_tc_vs_decode", &b[(rows - 1) * qd..rows * qd], &dl, 2e-3);
+}
+
+/// Int8 MMQ for Q8_0, Q4_K, and Q5_K (128x64 dense & 128x32 dynamic-warp narrow/wide) matches
+/// f32 matvec on q8-representable inputs, and shared quant_q8_32 across segments matches separate.
+#[test]
+fn mmq8_multi_quant_exact_on_q8_inputs() {
+    use super::cuda::DevAddr;
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for ty in [T::Q8_0, T::Q4K, T::Q5K, T::Q6K] {
+        for (rows, cols) in [(300usize, 512usize), (130, 1024)] {
+            let w = d.upload_u8(&rand_weights(ty, rows, cols, 41)).unwrap();
+            for n in [16usize, 45, 96] {
+                let (xs, ys) = (cols + 4, rows + 1);
+                let r = rnd(n * xs, 17 + n as u64);
+                let mut x = vec![0.0f32; n * xs];
+                for t in 0..n {
+                    for b in 0..cols / 32 {
+                        let scale = (2.0f32).powi(-(((t + b) % 7) as i32));
+                        for i in 0..32 {
+                            let q = if i == (b % 32) { 127.0 } else { (r[t * xs + b * 32 + i] * 127.0).round() };
+                            x[t * xs + b * 32 + i] = q * scale;
+                        }
+                    }
+                }
+                let gx = up(&d, &x);
+                let yb = d.alloc_f32(n * ys).unwrap();
+                let yr = d.alloc_f32(n * ys).unwrap();
+                d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &gx, xs, &yb, ys, n).unwrap();
+                for t in 0..n {
+                    d.launch_matvec(&w, 0, ty, rows as u32, cols as u32, &at(&gx, t * xs), &at(&yr, t * ys)).unwrap();
+                }
+                let (gb, gr) = (down(&d, &yb, n * ys), down(&d, &yr, n * ys));
+                for t in 0..n {
+                    close_rms(&format!("mmq8 {ty:?} {rows}x{cols} n={n} row {t}"), &gb[t * ys..t * ys + rows], &gr[t * ys..t * ys + rows], 2e-4);
+                }
+            }
+        }
+        // Segmented prefill path (shared quant_q8_32 across two non-contiguous matrices)
+        let cols = 512usize;
+        let (r0, r1) = (160usize, 140usize);
+        let (e, bb) = ty.block_geometry().unwrap();
+        let rb = cols / e as usize * bb as usize;
+        let w = d.upload_u8(&rand_weights(ty, r0 + r1 + 5, cols, 55)).unwrap();
+        let n = 64usize;
+        let gx = up(&d, &rnd(n * cols, 56));
+        let y0 = d.alloc_f32(n * r0).unwrap();
+        let y1 = d.alloc_f32(n * r1).unwrap();
+        let segs = [(0usize, r0 as u32, y0.addr(), r0), ((r0 + 5) * rb, r1 as u32, y1.addr(), r1)];
+        assert!(d.launch_matvec_segs_rows(&w, ty, cols as u32, &segs, &gx, cols, n).unwrap());
+        let yr0 = d.alloc_f32(n * r0).unwrap();
+        let yr1 = d.alloc_f32(n * r1).unwrap();
+        d.launch_matvec_rows(&w, 0, ty, r0 as u32, cols as u32, &gx, cols, &yr0, r0, n).unwrap();
+        d.launch_matvec_rows(&w, (r0 + 5) * rb, ty, r1 as u32, cols as u32, &gx, cols, &yr1, r1, n).unwrap();
+        assert_bits(&format!("seg_mmq8 {ty:?} 0"), &down(&d, &y0, n * r0), &down(&d, &yr0, n * r0));
+        assert_bits(&format!("seg_mmq8 {ty:?} 1"), &down(&d, &y1, n * r1), &down(&d, &yr1, n * r1));
+    }
+}
+
+/// Batched `depthwise_conv1d_rows` and `depthwise_conv1d_keep` match sequential `depthwise_conv1d_step`.
+#[test]
+fn depthwise_conv1d_rows_and_keep_match_step() {
+    use super::cuda::DevAddr;
+    let Some(d) = dev() else { return };
+    let (ch, kern, dil) = (512usize, 4u32, 3u32);
+    let hist = ((kern - 1) * dil) as usize;
+    let w_f32 = rnd(ch * kern as usize, 701);
+    let w_bytes: Vec<u8> = w_f32.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let gw = d.upload_u8(&w_bytes).unwrap();
+    let init_st = rnd(ch * hist, 702);
+
+    // 1. Prompt run (n = 40)
+    let n = 40usize;
+    let x = up(&d, &rnd(n * ch, 703));
+    let st_ref0 = up(&d, &init_st);
+    let st_ref1 = d.alloc_f32(ch * hist).unwrap();
+    let out_ref = d.alloc_f32(n * ch).unwrap();
+    for t in 0..n {
+        let (si, so) = if t % 2 == 0 { (&st_ref0, &st_ref1) } else { (&st_ref1, &st_ref0) };
+        d.depthwise_conv1d_step(&at(&x, t * ch), si, so, &gw, 0, &at(&out_ref, t * ch), ch as u32, kern, dil, hist as u32, true).unwrap();
+    }
+    let st_ref_final = if n % 2 == 0 { &st_ref0 } else { &st_ref1 };
+    let st_bat_in = up(&d, &init_st);
+    let st_bat_out = d.alloc_f32(ch * hist).unwrap();
+    let out_bat = d.alloc_f32(n * ch).unwrap();
+    d.depthwise_conv1d_rows(&x, ch as u64, &st_bat_in, &st_bat_out, &gw, 0, &out_bat, ch as u64, ch as u32, kern, dil, hist as u32, true, n as u32).unwrap();
+    close("conv1d_rows out", &down(&d, &out_bat, n * ch), &down(&d, &out_ref, n * ch), 1e-5);
+    assert_bits("conv1d_rows state", &down(&d, &st_bat_out, ch * hist), &down(&d, st_ref_final, ch * hist));
+
+    // 2. Keep run (n = 2, 3, 4)
+    for nk in 2..=4usize {
+        let xk = up(&d, &rnd(nk * ch, 710 + nk as u64));
+        let st_in = up(&d, &init_st);
+        let st_outs: Vec<_> = (0..nk).map(|_| d.alloc_f32(ch * hist).unwrap()).collect();
+        let out_k = d.alloc_f32(nk * ch).unwrap();
+        let addrs: Vec<u64> = st_outs.iter().map(|s| s.addr()).collect();
+        assert!(d.depthwise_conv1d_keep(&xk, ch as u64, &st_in, &addrs, &gw, 0, &out_k, ch as u64, ch as u32, kern, dil, hist as u32, true).unwrap());
+        let st_r0 = up(&d, &init_st);
+        let st_r: Vec<_> = (0..nk).map(|_| d.alloc_f32(ch * hist).unwrap()).collect();
+        let out_r = d.alloc_f32(nk * ch).unwrap();
+        for t in 0..nk {
+            let si = if t == 0 { &st_r0 } else { &st_r[t - 1] };
+            d.depthwise_conv1d_step(&at(&xk, t * ch), si, &st_r[t], &gw, 0, &at(&out_r, t * ch), ch as u32, kern, dil, hist as u32, true).unwrap();
+        }
+        close(&format!("conv1d_keep n={nk} out"), &down(&d, &out_k, nk * ch), &down(&d, &out_r, nk * ch), 1e-5);
+        for t in 0..nk {
+            assert_bits(&format!("conv1d_keep n={nk} st[{t}]"), &down(&d, &st_outs[t], ch * hist), &down(&d, &st_r[t], ch * hist));
+        }
+    }
+}
+
+/// Pipelined BF16 hc_up_mix (hc=4, cols=256) and Q8_0 hc_up_mix match separate ops; tuned Q5_K/Q8_0
+/// and generic IQ4_XS/MXFP4 batched matvec & batched embed_rows match single-row reference.
+#[test]
+fn multi_quant_decode_and_hc_match_ref() {
+    use super::cuda::DevAddr;
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    // 1. hc_up_mix BF16 (pipelined hc=4, cols=256) & Q8_0
+    let (embd, hc, cols) = (512usize, 4usize, 256usize);
+    for ty in [T::BF16, T::Q8_0] {
+        let w = d.upload_u8(&rand_weights(ty, hc * embd, cols, 801)).unwrap();
+        for nr in [1usize, 2, 3, 4] {
+            let lo_h = rnd(nr * cols, 802 + nr as u64);
+            let xn_h = rnd(nr * hc * embd, 810 + nr as u64);
+            let lo = up(&d, &lo_h);
+            let xn = up(&d, &xn_h);
+            let out_f = d.alloc_f32(nr * embd).unwrap();
+            assert!(d.hc_up_mix_rows(&w, 0, ty, cols as u32, &lo, 0.25, &xn, &out_f, embd as u32, hc as u32, nr as u32).unwrap());
+            let lo_r = up(&d, &lo_h);
+            d.silu_scale_inplace(&lo_r, (nr * cols) as u32, 0.25).unwrap();
+            let gate = d.alloc_f32(nr * hc * embd).unwrap();
+            for t in 0..nr {
+                d.launch_matvec(&w, 0, ty, (hc * embd) as u32, cols as u32, &at(&lo_r, t * cols), &at(&gate, t * hc * embd)).unwrap();
+            }
+            let out_r = d.alloc_f32(nr * embd).unwrap();
+            d.hc_mix_rows(&xn, &gate, &out_r, embd as u32, hc as u32, nr as u32).unwrap();
+            close(&format!("hc_up_mix {ty:?} nr={nr}"), &down(&d, &out_f, nr * embd), &down(&d, &out_r, nr * embd), 1e-4);
+        }
+    }
+    // 2. Q5_K, Q8_0, IQ4_XS, IQ4_NL batched decode matvec + Q5_K/Q8_0 seg_b2 + Q5_K/Q4_K embed_rows
+    for (ty, rows, cols) in [(T::Q5K, 260usize, 512usize), (T::Q8_0, 260, 512), (T::IQ4XS, 128, 256), (T::IQ4NL, 128, 256)] {
+        let w = d.upload_u8(&rand_weights(ty, rows, cols, 820)).unwrap();
+        let x = up(&d, &rnd(3 * cols, 821));
+        for n in [2usize, 3] {
+            let yb = d.alloc_f32(n * rows).unwrap();
+            let yr = d.alloc_f32(n * rows).unwrap();
+            d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &x, cols, &yb, rows, n).unwrap();
+            for t in 0..n {
+                d.launch_matvec(&w, 0, ty, rows as u32, cols as u32, &at(&x, t * cols), &at(&yr, t * rows)).unwrap();
+            }
+            close(&format!("decode {ty:?} n={n}"), &down(&d, &yb, n * rows), &down(&d, &yr, n * rows), 1e-4);
+        }
+    }
+    for ty in [T::Q4K, T::Q5K, T::Q8_0] {
+        let cols = 512usize;
+        let (r0, r1) = (64usize, 48usize);
+        let (e, bb) = ty.block_geometry().unwrap();
+        let rb = cols / e as usize * bb as usize;
+        let w = d.upload_u8(&rand_weights(ty, r0 + r1, cols, 830)).unwrap();
+        let x = up(&d, &rnd(2 * cols, 831));
+        let y0 = d.alloc_f32(2 * r0).unwrap();
+        let y1 = d.alloc_f32(2 * r1).unwrap();
+        let segs = [(0usize, r0 as u32, y0.addr(), r0), (r0 * rb, r1 as u32, y1.addr(), r1)];
+        assert!(d.launch_matvec_segs_rows(&w, ty, cols as u32, &segs, &x, cols, 2).unwrap());
+        let yr0 = d.alloc_f32(2 * r0).unwrap();
+        let yr1 = d.alloc_f32(2 * r1).unwrap();
+        d.launch_matvec_rows(&w, 0, ty, r0 as u32, cols as u32, &x, cols, &yr0, r0, 2).unwrap();
+        d.launch_matvec_rows(&w, r0 * rb, ty, r1 as u32, cols as u32, &x, cols, &yr1, r1, 2).unwrap();
+        close(&format!("seg_b2 {ty:?} 0"), &down(&d, &y0, 2 * r0), &down(&d, &yr0, 2 * r0), 1e-4);
+        close(&format!("seg_b2 {ty:?} 1"), &down(&d, &y1, 2 * r1), &down(&d, &yr1, 2 * r1), 1e-4);
+    }
+    // 3. Multi-quant batched embed_rows (Q4_K & Q5_K)
+    for ty in [T::Q4K, T::Q5K] {
+        let (vocab, cols, n) = (32usize, 512usize, 8usize);
+        let w = d.upload_u8(&rand_weights(ty, vocab, cols, 840)).unwrap();
+        let ids: Vec<u32> = (0..n as u32).map(|i| (i * 5) % vocab as u32).collect();
+        let id_bytes: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let gids = d.upload_u8(&id_bytes).unwrap();
+        let ob = d.alloc_f32(n * cols).unwrap();
+        let or = d.alloc_f32(n * cols).unwrap();
+        assert!(d.embed_rows(ty, &w, &ob, &gids, cols as u32, 1.0, n as u32).unwrap());
+        for (t, &id) in ids.iter().enumerate() {
+            d.embed_row(ty, &w, &at(&or, t * cols), id, cols as u32, 1.0).unwrap();
+        }
+        assert_bits(&format!("embed_rows {ty:?}"), &down(&d, &ob, n * cols), &down(&d, &or, n * cols));
+    }
 }

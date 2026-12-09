@@ -30,8 +30,10 @@ const CUDA_QUANT_SOURCE: &str =
 struct GenQuant {
     t: GgmlType,
     mv: &'static str,
+    mv_b2: &'static str,
     multi: &'static str,
     embed: &'static str,
+    embed_rows: &'static str,
     deq: &'static str,
     /// Dense / expert-grouped tensor-core GEMMs (cols % 128 == 0).
     mma: Option<(&'static str, &'static str)>,
@@ -42,8 +44,10 @@ macro_rules! gen_quant {
         GenQuant {
             t: GgmlType::$t,
             mv: concat!("mvq_", $n),
+            mv_b2: concat!("mvq_", $n, "_b2"),
             multi: concat!("mvq_", $n, "_multi"),
             embed: concat!("embq_", $n),
+            embed_rows: concat!("embq_", $n, "_rows"),
             deq: concat!("deqq_", $n),
             mma: Some((concat!("mmq_", $n, "_tc"), concat!("mmgq_", $n, "_tc"))),
         }
@@ -52,8 +56,10 @@ macro_rules! gen_quant {
         GenQuant {
             t: GgmlType::$t,
             mv: concat!("mvq_", $n),
+            mv_b2: concat!("mvq_", $n, "_b2"),
             multi: concat!("mvq_", $n, "_multi"),
             embed: concat!("embq_", $n),
+            embed_rows: concat!("embq_", $n, "_rows"),
             deq: concat!("deqq_", $n),
             mma: None,
         }
@@ -124,14 +130,23 @@ fn hc_rows_off() -> bool {
 }
 
 /// Types with the tuned v3-layout kernels (dense, batched, segmented, few-row routed experts).
-/// `CMOD_Q4K_TUNED=0` sends Q4_K back to the generic kernels (A/B checks).
+/// `CMOD_Q4K_TUNED=0` / `CMOD_Q5K_TUNED=0` / `CMOD_Q8_0_TUNED=0` disable each type for A/B checks.
 fn tuned_kq(t: GgmlType) -> Option<&'static str> {
     static Q4K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static Q5K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static Q8_0: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match t {
         GgmlType::Q6K => Some("q6_k"),
         GgmlType::Q4K if *Q4K.get_or_init(|| std::env::var("CMOD_Q4K_TUNED").map_or(true, |v| v != "0")) => Some("q4_k"),
+        GgmlType::Q5K if *Q5K.get_or_init(|| std::env::var("CMOD_Q5K_TUNED").map_or(true, |v| v != "0")) => Some("q5_k"),
+        GgmlType::Q8_0 if *Q8_0.get_or_init(|| std::env::var("CMOD_Q8_0_TUNED").map_or(true, |v| v != "0")) => Some("q8_0"),
         _ => None,
     }
+}
+
+/// Column alignment required by `tuned_kq(t)`'s tuned decode kernels.
+fn tuned_kq_col_align(t: GgmlType) -> u32 {
+    if t == GgmlType::Q8_0 { 128 } else { 256 }
 }
 
 /// Q4_K matrices whose shape the warp-per-row kernels serve badly: one 256-block per row
@@ -168,6 +183,9 @@ const MMA_KERNELS: &[&str] = &["mm_q6_k_tc", "mmg_q6_k_tc", "moe_group_pairs", "
     "mm_f16_tc", "mm_hc_up_mix_f16",
     "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "mmq8_q6_k", "mmgq8_q6_k",
     "mmq8_q6_k_128x64", "mmgq8_q6_k_128x32",
+    "mmq8_q8_0_128x64", "mmq8_q8_0_128x32", "mmgq8_q8_0_128x32",
+    "mmq8_q4_k_128x64", "mmq8_q4_k_128x32", "mmgq8_q4_k_128x32",
+    "mmq8_q5_k_128x64", "mmq8_q5_k_128x32", "mmgq8_q5_k_128x32",
     "attn_gqa8_tc_rows_partial", "attn_gqa8_tc_q8_rows_partial"];
 /// BF16 matrices with fewer rows (e.g. the MoE router) keep the exact f32 matvec.
 /// (Prefill batches only, >= MMA_MIN_TOK tokens.) `CMOD_MMA_MIN_BF16_ROWS` overrides it; the
@@ -524,6 +542,10 @@ const KERNELS: &[&str] = &[
     "hc_up_mix_f32_r2",
     "hc_up_mix_f32_r3",
     "hc_up_mix_f32_r4",
+    "hc_up_mix_q8_0",
+    "hc_up_mix_q8_0_r2",
+    "hc_up_mix_q8_0_r3",
+    "hc_up_mix_q8_0_r4",
     "matvec_f32",
     "matvec_f16",
     "matvec_bf16",
@@ -580,6 +602,9 @@ const KERNELS: &[&str] = &[
     "matvec_q4_k_b8",
     "matvec_q4_k_b16",
     "matvec_q4_k_b32",
+    "matvec_q4_k_seg_b2",
+    "matvec_q4_k_seg_b3",
+    "matvec_q4_k_seg_b4",
     "matvec_q4_k_multi_dd",
     "matvec_q4_k_multi_dd2",
     "matvec_q4_k_multi_dd_gu",
@@ -588,6 +613,49 @@ const KERNELS: &[&str] = &[
     "matvec_q4_k_multi_dd2_gu_sh",
     "matvec_q4_k_multi_dd_sh",
     "matvec_q4_k_multi_dd2_sh",
+    "matvec_q5_k",
+    "matvec_q5_k_seg",
+    "matvec_q5_k_b2",
+    "matvec_q5_k_b3",
+    "matvec_q5_k_b4",
+    "matvec_q5_k_b5",
+    "matvec_q5_k_b6",
+    "matvec_q5_k_b7",
+    "matvec_q5_k_b8",
+    "matvec_q5_k_b16",
+    "matvec_q5_k_b32",
+    "matvec_q5_k_seg_b2",
+    "matvec_q5_k_seg_b3",
+    "matvec_q5_k_seg_b4",
+    "matvec_q5_k_multi_dd",
+    "matvec_q5_k_multi_dd2",
+    "matvec_q5_k_multi_dd_gu",
+    "matvec_q5_k_multi_dd2_gu",
+    "matvec_q5_k_multi_dd_gu_sh",
+    "matvec_q5_k_multi_dd2_gu_sh",
+    "matvec_q5_k_multi_dd_sh",
+    "matvec_q5_k_multi_dd2_sh",
+    "matvec_q8_0_seg",
+    "matvec_q8_0_b2",
+    "matvec_q8_0_b3",
+    "matvec_q8_0_b4",
+    "matvec_q8_0_b5",
+    "matvec_q8_0_b6",
+    "matvec_q8_0_b7",
+    "matvec_q8_0_b8",
+    "matvec_q8_0_b16",
+    "matvec_q8_0_b32",
+    "matvec_q8_0_seg_b2",
+    "matvec_q8_0_seg_b3",
+    "matvec_q8_0_seg_b4",
+    "matvec_q8_0_multi_dd",
+    "matvec_q8_0_multi_dd2",
+    "matvec_q8_0_multi_dd_gu",
+    "matvec_q8_0_multi_dd2_gu",
+    "matvec_q8_0_multi_dd_gu_sh",
+    "matvec_q8_0_multi_dd2_gu_sh",
+    "matvec_q8_0_multi_dd_sh",
+    "matvec_q8_0_multi_dd2_sh",
     "router_topk_softmax",
     "topk_pass",
     "swiglu_fused_multi",
@@ -609,6 +677,8 @@ const KERNELS: &[&str] = &[
     "hc_mix_reduce",
     "hc_combine_add",
     "depthwise_conv1d_step",
+    "depthwise_conv1d_rows",
+    "depthwise_conv1d_keep",
     "gdn_l2_norm_heads",
     "gdn_beta_gate_prep",
     "gdn_recurrent_step",
@@ -754,6 +824,8 @@ const BATCH_KERNELS: &[&str] = &[
     "matvec_q6_k_b32",
     "matvec_f32_wide_b32",
     "mm_f32_simt",
+    "mm_f32_simt_64x64",
+    "mm_f32_simt_thin",
     "matvec_f16_wide_b32",
     "matvec_bf16_wide_b32",
     "matvec_f32_tall_b32",
@@ -962,7 +1034,7 @@ impl CudaMoeDevice {
             .map_err(|e| anyhow!("NVRTC gagal compile kernel kuantisasi: {e}"))?;
         let qmodule = load_ptx(&ctx, qptx, "kuantisasi")?;
         for g in GEN_QUANT {
-            for k in [g.mv, g.multi, g.embed, g.deq] {
+            for k in [g.mv, g.mv_b2, g.multi, g.embed, g.embed_rows, g.deq] {
                 let f = qmodule
                     .load_function(k)
                     .map_err(|e| anyhow!("kernel '{k}' tidak ditemukan: {e:?}"))?;
@@ -1267,8 +1339,70 @@ impl CudaMoeDevice {
         self.stream.clone_htod(data).map_err(|e| anyhow!("upload tabel expert gagal: {e:?}"))
     }
 
+    /// Whether `t` has an int8 MMQ kernel for `(cols, off)`: returns `(quant_name, needs_xsum)`.
+    fn mmq8_kind(t: GgmlType, cols: u32, off: usize) -> Option<(&'static str, bool)> {
+        if !mmq8_on() || off % 2 != 0 {
+            return None;
+        }
+        match t {
+            GgmlType::Q6K if cols % 256 == 0 => Some(("q6_k", false)),
+            GgmlType::Q8_0 if cols % 128 == 0 => Some(("q8_0", false)),
+            GgmlType::Q4K if cols % 256 == 0 => Some(("q4_k", true)),
+            GgmlType::Q5K if cols % 256 == 0 => Some(("q5_k", true)),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mmq8_dense(
+        &self,
+        w: &CudaSlice<u8>,
+        off: usize,
+        t: GgmlType,
+        rows: u32,
+        cols: u32,
+        qa: u64,
+        da: u64,
+        sa: u64,
+        ya: u64,
+        y_stride: usize,
+        nt: u32,
+    ) -> Result<()> {
+        let (qname, needs_sum) = Self::mmq8_kind(t, cols, off)
+            .ok_or_else(|| anyhow!("mmq8 dense tidak didukung untuk {t:?}"))?;
+        let (ys, offu) = (y_stride as u64, off as u64);
+        let big = mmq8_big_on() && rows >= 128 && nt >= 48;
+        let (kname, bm, bn) = match (qname, big) {
+            ("q6_k", true) => ("mmq8_q6_k_128x64", 128u32, 64u32),
+            ("q6_k", false) => ("mmq8_q6_k", 64u32, MMA_TILE_TOK as u32),
+            ("q8_0", true) => ("mmq8_q8_0_128x64", 128u32, 64u32),
+            ("q8_0", false) => ("mmq8_q8_0_128x32", 128u32, 32u32),
+            ("q4_k", true) => ("mmq8_q4_k_128x64", 128u32, 64u32),
+            ("q4_k", false) => ("mmq8_q4_k_128x32", 128u32, 32u32),
+            ("q5_k", true) => ("mmq8_q5_k_128x64", 128u32, 64u32),
+            ("q5_k", false) => ("mmq8_q5_k_128x32", 128u32, 32u32),
+            _ => unreachable!(),
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (rows.div_ceil(bm), nt.div_ceil(bn), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        if needs_sum {
+            launch_k!(self, kname, cfg, |b| {
+                b.arg(w).arg(&qa).arg(&da).arg(&sa).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
+            });
+        } else {
+            launch_k!(self, kname, cfg, |b| {
+                b.arg(w).arg(&qa).arg(&da).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
+            });
+        }
+        Ok(())
+    }
+
     /// One matvec per (row, expert) pair j < n_rows*k: weights at `table[base + sel[j]]`,
     /// x advances by `x_stride` every `x_group` pairs, y by `y_stride` per pair.
+    /// When `pre_q8` is given, reuses already-quantized `(qa, da, sa)` activations.
     #[allow(clippy::too_many_arguments)]
     fn launch_matvec_multi(
         &self,
@@ -1285,6 +1419,7 @@ impl CudaMoeDevice {
         y_stride: u64,
         n_rows: u32,
         grouped: bool,
+        pre_q8: Option<(u64, u64, u64)>,
     ) -> Result<()> {
         let mmg = match t {
             GgmlType::Q6K if cols % 256 == 0 => Some("mmg_q6_k_tc"),
@@ -1293,25 +1428,41 @@ impl CudaMoeDevice {
         };
         // Not below MMA_MIN_TOK rows: decode-sized steps are captured as CUDA graphs, and the q8
         // scratch may be (re)allocated here.
-        if mmg == Some("mmg_q6_k_tc") && grouped && mmq8_on() && off % 2 == 0 && x_group > 0
-            && n_rows as usize >= MMA_MIN_TOK
+        if let Some((qname, needs_sum)) = Self::mmq8_kind(t, cols, off)
+            .filter(|_| grouped && x_group > 0 && n_rows as usize >= MMA_MIN_TOK)
         {
-            // one x row per x_group pairs
-            let nx = (n_rows * r.k).div_ceil(x_group);
-            let (qa, da) = self.quant_q8_rows(x.addr(), x_stride, nx, cols)?;
-            let big = mmq8_big_on() && rows >= 128;
-            let bm = if big { 128 } else { 64 };
-            let kname = if big { "mmgq8_q6_k_128x32" } else { "mmgq8_q6_k" };
+            let (qa, da, sa) = match pre_q8 {
+                Some(q) if !needs_sum || q.2 != 0 => q,
+                _ => {
+                    let nx = (n_rows * r.k).div_ceil(x_group);
+                    self.quant_q8_rows(x.addr(), x_stride, nx, cols, needs_sum)?
+                }
+            };
+            let (kname, bm) = match qname {
+                "q6_k" if mmq8_big_on() && rows >= 128 => ("mmgq8_q6_k_128x32", 128u32),
+                "q6_k" => ("mmgq8_q6_k", 64u32),
+                "q8_0" => ("mmgq8_q8_0_128x32", 128u32),
+                "q4_k" => ("mmgq8_q4_k_128x32", 128u32),
+                "q5_k" => ("mmgq8_q5_k_128x32", 128u32),
+                _ => unreachable!(),
+            };
             let cfg = LaunchConfig {
                 grid_dim: (rows.div_ceil(bm), r.max_tiles, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
             let (offu, ya) = (off as u64, y.addr());
-            launch_k!(self, kname, cfg, |b| {
-                b.arg(&r.table).arg(&table_base).arg(&r.tiles).arg(&r.perm).arg(&qa).arg(&da).arg(&x_group)
-                    .arg(&ya).arg(&y_stride).arg(&rows).arg(&cols).arg(&offu);
-            });
+            if needs_sum {
+                launch_k!(self, kname, cfg, |b| {
+                    b.arg(&r.table).arg(&table_base).arg(&r.tiles).arg(&r.perm).arg(&qa).arg(&da).arg(&sa).arg(&x_group)
+                        .arg(&ya).arg(&y_stride).arg(&rows).arg(&cols).arg(&offu);
+                });
+            } else {
+                launch_k!(self, kname, cfg, |b| {
+                    b.arg(&r.table).arg(&table_base).arg(&r.tiles).arg(&r.perm).arg(&qa).arg(&da).arg(&x_group)
+                        .arg(&ya).arg(&y_stride).arg(&rows).arg(&cols).arg(&offu);
+                });
+            }
             return Ok(());
         }
         if let Some(kname) = mmg.filter(|_| grouped && x.addr() % 16 == 0 && x_stride % 4 == 0) {
@@ -1329,16 +1480,18 @@ impl CudaMoeDevice {
             return unsafe { b.launch(cfg) }.map(|_| ()).map_err(|e| anyhow!("launch {kname} gagal: {e:?}"));
         }
         // A few rows (MTP verify, small batches) share many experts: read each one once.
-        let q4_dd = t == GgmlType::Q4K && tuned_kq(t).is_some() && cols % 256 == 0 && off % 2 == 0
-            && x.addr() % 16 == 0 && x_stride % 4 == 0;
-        let name = if t == GgmlType::Q6K && (2..=4).contains(&n_rows) && r.k * n_rows <= 32 {
-            if n_rows == 2 { "matvec_q6_k_multi_dd2" } else { "matvec_q6_k_multi_dd" }
-        } else if q4_dd && (1..=4).contains(&n_rows) && r.k * n_rows <= 32 {
-            if n_rows <= 2 { "matvec_q4_k_multi_dd2" } else { "matvec_q4_k_multi_dd" }
+        let kq_dd = tuned_kq(t).filter(|_| {
+            t != GgmlType::Q6K && cols % tuned_kq_col_align(t) == 0 && off % 2 == 0
+                && x.addr() % 16 == 0 && x_stride % 4 == 0
+        });
+        let name: String = if t == GgmlType::Q6K && (2..=4).contains(&n_rows) && r.k * n_rows <= 32 {
+            (if n_rows == 2 { "matvec_q6_k_multi_dd2" } else { "matvec_q6_k_multi_dd" }).to_string()
+        } else if let Some(q) = kq_dd.filter(|_| (1..=4).contains(&n_rows) && r.k * n_rows <= 32) {
+            format!("matvec_{q}_multi_{}", if n_rows <= 2 { "dd2" } else { "dd" })
         } else {
-            Self::matvec_multi_kernel(t)?
+            Self::matvec_multi_kernel(t)?.to_string()
         };
-        let f = self.func(name)?;
+        let f = self.func(&name)?;
         let cfg = LaunchConfig {
             grid_dim: (rows.div_ceil(ROWS_PER_BLOCK), r.k * n_rows, 1),
             block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
@@ -1456,8 +1609,9 @@ impl CudaMoeDevice {
         let min_rows = if gate.ggml_type == GgmlType::Q6K && down.ggml_type == GgmlType::Q6K { 2 } else { 1 };
         let ok = use_swiglu && !grouped && !dd_gu_off() && tuned_kq(gate.ggml_type).is_some()
             && up.ggml_type == gate.ggml_type && tuned_kq(down.ggml_type).is_some() && up.rows == gate.rows
-            && gate.cols == up.cols && gate.cols == embd && gate.cols % 256 == 0 && down.cols == gate.rows
-            && down.cols % 256 == 0 && down.rows == embd && gate.rows <= r.max_ff
+            && gate.cols == up.cols && gate.cols == embd && gate.cols % tuned_kq_col_align(gate.ggml_type) == 0
+            && down.cols == gate.rows && down.cols % tuned_kq_col_align(down.ggml_type) == 0 && down.rows == embd
+            && gate.rows <= r.max_ff
             && (min_rows..=4).contains(&n_rows) && n_rows <= r.max_rows && r.k * n_rows <= 32
             && x % 16 == 0 && embd % 4 == 0 && gate_offset % 2 == 0 && up_offset % 2 == 0 && down_offset % 2 == 0;
         ok.then_some((gate_offset, up_offset, down_offset, gate.ggml_type, down))
@@ -1563,7 +1717,7 @@ impl CudaMoeDevice {
                     bail!("routing GPU: GeGLU fused belum didukung");
                 }
                 self.launch_matvec_multi(r, base, gate_up_offset, gate_up.ggml_type, gate_up.rows,
-                    gate_up.cols, moe_in, embd as u64, k, &r.gate, 2 * ff as u64, n_rows, grouped)?;
+                    gate_up.cols, moe_in, embd as u64, k, &r.gate, 2 * ff as u64, n_rows, grouped, None)?;
                 let len = ff * pairs;
                 launch_elem!(self, "swiglu_fused_multi", len, |b| {
                     b.arg(&r.gate).arg(&r.hidden).arg(&ff).arg(&pairs).arg(&clamp_limit);
@@ -1572,10 +1726,23 @@ impl CudaMoeDevice {
             }
             SlotTensorOffsets::SplitGateUp { gate_offset, gate, up_offset, up, down_offset, down } => {
                 let ff = gate.rows;
+                // Quantize moe_in once when both gate & up take the grouped int8 MMQ path.
+                let pre_q8 = if grouped && n_rows as usize >= MMA_MIN_TOK && gate.cols == up.cols {
+                    match (Self::mmq8_kind(gate.ggml_type, gate.cols, gate_offset),
+                           Self::mmq8_kind(up.ggml_type, up.cols, up_offset)) {
+                        (Some((_, sg)), Some((_, su))) => {
+                            let nx = (n_rows * k).div_ceil(k);
+                            Some(self.quant_q8_rows(moe_in.addr(), embd as u64, nx, gate.cols, sg || su)?)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 self.launch_matvec_multi(r, base, gate_offset, gate.ggml_type, gate.rows, gate.cols,
-                    moe_in, embd as u64, k, &r.gate, ff as u64, n_rows, grouped)?;
+                    moe_in, embd as u64, k, &r.gate, ff as u64, n_rows, grouped, pre_q8)?;
                 self.launch_matvec_multi(r, base, up_offset, up.ggml_type, up.rows, up.cols,
-                    moe_in, embd as u64, k, &r.up, ff as u64, n_rows, grouped)?;
+                    moe_in, embd as u64, k, &r.up, ff as u64, n_rows, grouped, pre_q8)?;
                 let len = ff * pairs;
                 if use_swiglu {
                     launch_elem!(self, "swiglu_separate", len, |b| {
@@ -1593,7 +1760,7 @@ impl CudaMoeDevice {
             bail!("routing GPU: dimensi expert tidak cocok (ff {ff}, down rows {})", down.rows);
         }
         self.launch_matvec_multi(r, base, down_off, down.ggml_type, down.rows, down.cols,
-            &r.hidden, ff as u64, 1, &r.down, embd as u64, n_rows, grouped)
+            &r.hidden, ff as u64, 1, &r.down, embd as u64, n_rows, grouped, None)
     }
 
     fn matvec_kernel(t: GgmlType) -> Result<&'static str> {
@@ -1629,6 +1796,7 @@ impl CudaMoeDevice {
         y: &impl DevAddr,
     ) -> Result<()> {
         let q4 = t == GgmlType::Q4K && tuned_kq(t).is_some() && cols % 256 == 0 && off % 2 == 0 && x.addr() % 16 == 0;
+        let q5 = t == GgmlType::Q5K && tuned_kq(t).is_some() && cols % 256 == 0 && off % 2 == 0 && x.addr() % 16 == 0;
         if let Some((k, cfg)) = q4k_shape(rows, cols).filter(|_| q4) {
             let name = format!("matvec_{k}_b1");
             let (xa, ya, z, offu) = (x.addr(), y.addr(), 0u64, off as u64);
@@ -1639,8 +1807,8 @@ impl CudaMoeDevice {
         }
         let (name, cfg) = match Self::dense_vec_kernel(t, rows, cols, off) {
             Some(v) => v,
-            None if q4 => (
-                "matvec_q4_k",
+            None if q4 || q5 => (
+                if q4 { "matvec_q4_k" } else { "matvec_q5_k" },
                 LaunchConfig {
                     grid_dim: (rows.div_ceil(ROWS_PER_BLOCK), 1, 1),
                     block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
@@ -1691,11 +1859,17 @@ impl CudaMoeDevice {
         let kernel = if !(2..=4).contains(&segs.len()) || !contiguous || segs.iter().any(|s| s.1 == 0) {
             None
         } else if (t == GgmlType::Q6K
-            || (tuned_kq(t).is_some() && segs[0].0 % 2 == 0 && xa % 16 == 0 && segs.iter().all(|s| q4k_shape(s.1, cols).is_none())))
-            && cols % 256 == 0
+            || (tuned_kq(t).is_some() && segs[0].0 % 2 == 0 && xa % 16 == 0
+                && (t != GgmlType::Q4K || segs.iter().all(|s| q4k_shape(s.1, cols).is_none()))))
+            && cols % tuned_kq_col_align(t) == 0
         {
             Some((
-                if t == GgmlType::Q6K { "matvec_q6_k_seg" } else { "matvec_q4_k_seg" },
+                match t {
+                    GgmlType::Q6K => "matvec_q6_k_seg",
+                    GgmlType::Q4K => "matvec_q4_k_seg",
+                    GgmlType::Q5K => "matvec_q5_k_seg",
+                    _ => "matvec_q8_0_seg",
+                },
                 LaunchConfig {
                     grid_dim: (total.div_ceil(ROWS_PER_BLOCK), 1, 1),
                     block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
@@ -1772,6 +1946,19 @@ impl CudaMoeDevice {
         n: usize,
     ) -> Result<bool> {
         let xa = x.addr();
+        // Prefill batches: quantize `x` once and share it across every MMQ8-supported segment
+        // (segments do not need to be contiguous for separate GEMM launches).
+        if n >= MMA_MIN_TOK && self.has_mma && (2..=4).contains(&segs.len())
+            && segs.iter().all(|s| s.1 > 0 && Self::mmq8_kind(t, cols, s.0).is_some())
+        {
+            let needs_sum = Self::mmq8_kind(t, cols, segs[0].0).is_some_and(|k| k.1);
+            let nt = n as u32;
+            let (qa, da, sa) = self.quant_q8_rows(xa, x_stride as u64, nt, cols, needs_sum)?;
+            for &(off, rows, ya, ys) in segs {
+                self.launch_mmq8_dense(w, off, t, rows, cols, qa, da, sa, ya, ys, nt)?;
+            }
+            return Ok(true);
+        }
         if !seg_rows_on() || !(2..=4).contains(&n) || n > MAX_MV_BATCH || n >= MMA_MIN_TOK || !(2..=4).contains(&segs.len())
             || segs.iter().any(|s| s.1 == 0 || s.3 > u32::MAX as usize)
         {
@@ -1793,6 +1980,19 @@ impl CudaMoeDevice {
         } else if t == GgmlType::Q6K && cols % 256 == 0 {
             (
                 format!("matvec_q6_k_seg_b{n}"),
+                LaunchConfig {
+                    grid_dim: (total.div_ceil(ROWS_PER_BLOCK), 1, 1),
+                    block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
+        } else if let Some(q) = tuned_kq(t).filter(|_| {
+            t != GgmlType::Q6K && cols % tuned_kq_col_align(t) == 0 && segs[0].0 % 2 == 0
+                && xa % 16 == 0 && x_stride % 4 == 0
+                && (t != GgmlType::Q4K || segs.iter().all(|s| q4k_shape(s.1, cols).is_none()))
+        }) {
+            (
+                format!("matvec_{q}_seg_b{n}"),
                 LaunchConfig {
                     grid_dim: (total.div_ceil(ROWS_PER_BLOCK), 1, 1),
                     block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
@@ -1827,23 +2027,26 @@ impl CudaMoeDevice {
     }
 
     /// Quantizes `nrows` rows of x (row r at `xa + r*x_stride` floats, `cols % 32 == 0`) for the
-    /// int8 GEMMs: device addresses of xq (`nrows × cols` int8) and xd (`nrows × cols/32` f32
-    /// scales). The scratch is shared: valid until the next call (all on this stream).
-    fn quant_q8_rows(&self, xa: u64, x_stride: u64, nrows: u32, cols: u32) -> Result<(u64, u64)> {
+    /// int8 GEMMs: device addresses `(xq, xd, xsum)`. When `need_sum` is true, `xsum` holds
+    /// `xd * sum(xq)` per 32-element block (Q8_1 sum for Q4_K / Q5_K); otherwise `xsum == 0`.
+    /// The scratch is shared: valid until the next call (all on this stream).
+    fn quant_q8_rows(&self, xa: u64, x_stride: u64, nrows: u32, cols: u32, need_sum: bool) -> Result<(u64, u64, u64)> {
         let nq = (nrows as usize * cols as usize).div_ceil(4);
         let nd = nrows as usize * (cols as usize / 32);
+        let need_d = if need_sum { nd * 2 } else { nd };
         let mut g = self.q8_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_none_or(|(q, d)| q.len() < nq || d.len() < nd) {
-            *g = Some((self.alloc_u32(nq.max(1 << 20))?, self.alloc_f32(nd.max(1 << 17))?));
+        if g.as_ref().is_none_or(|(q, d)| q.len() < nq || d.len() < need_d) {
+            *g = Some((self.alloc_u32(nq.max(1 << 20))?, self.alloc_f32(need_d.max(1 << 18))?));
         }
         let (q, d) = g.as_ref().expect("allocated above");
         let (qa, da) = (q.addr(), d.addr());
+        let sa = if need_sum { da + (nd * 4) as u64 } else { 0u64 };
         let warps = nrows as u64 * (cols / 32) as u64;
         let blocks = u32::try_from(warps.div_ceil(8)).map_err(|_| anyhow!("quant_q8: terlalu besar"))?;
         launch_k!(self, "quant_q8_32", cfg1(blocks, 256), |b| {
-            b.arg(&xa).arg(&x_stride).arg(&qa).arg(&da).arg(&nrows).arg(&cols);
+            b.arg(&xa).arg(&x_stride).arg(&qa).arg(&da).arg(&sa).arg(&nrows).arg(&cols);
         });
-        Ok((qa, da))
+        Ok((qa, da, sa))
     }
 
     /// `y_t = W x_t` for `n` tokens: x_t at `x + t*x_stride`, y_t at `y + t*y_stride` (floats).
@@ -1903,25 +2106,10 @@ impl CudaMoeDevice {
             });
             return Ok(());
         }
-        if mma == Some("mm_q6_k_tc") && mmq8_on() && self.has_mma && n >= MMA_MIN_TOK && off % 2 == 0 {
+        if let Some((_, needs_sum)) = Self::mmq8_kind(t, cols, off).filter(|_| self.has_mma && n >= MMA_MIN_TOK) {
             let nt = n as u32;
-            let (qa, da) = self.quant_q8_rows(xa, x_stride as u64, nt, cols)?;
-            let (ys, offu) = (y_stride as u64, off as u64);
-            let big = mmq8_big_on() && rows >= 128 && nt >= 48;
-            let (kname, bm, bn) = if big {
-                ("mmq8_q6_k_128x64", 128u32, 64u32)
-            } else {
-                ("mmq8_q6_k", 64u32, MMA_TILE_TOK as u32)
-            };
-            let cfg = LaunchConfig {
-                grid_dim: (rows.div_ceil(bm), nt.div_ceil(bn), 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            launch_k!(self, kname, cfg, |b| {
-                b.arg(w).arg(&qa).arg(&da).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
-            });
-            return Ok(());
+            let (qa, da, sa) = self.quant_q8_rows(xa, x_stride as u64, nt, cols, needs_sum)?;
+            return self.launch_mmq8_dense(w, off, t, rows, cols, qa, da, sa, ya, y_stride, nt);
         }
         if let Some(kname) = mma.filter(|_| self.has_mma && n >= MMA_MIN_TOK && xa % 16 == 0 && x_stride % 4 == 0) {
             let f = self.func(kname)?;
@@ -1940,23 +2128,45 @@ impl CudaMoeDevice {
             && x_stride % 4 == 0 && f32_gemm_on()
         {
             let (xs, ys, offu, nt) = (x_stride as u64, y_stride as u64, off as u64, n as u32);
-            let cfg = LaunchConfig {
-                grid_dim: (rows.div_ceil(32), nt.div_ceil(32), 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            launch_k!(self, "mm_f32_simt", cfg, |b| {
-                b.arg(w).arg(&xa).arg(&xs).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
-            });
+            if rows <= 8 {
+                let cfg = LaunchConfig {
+                    grid_dim: (nt.div_ceil(4), rows, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                launch_k!(self, "mm_f32_simt_thin", cfg, |b| {
+                    b.arg(w).arg(&xa).arg(&xs).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
+                });
+            } else if rows >= 64 && nt >= 64 && cols % 16 == 0 {
+                let cfg = LaunchConfig {
+                    grid_dim: (rows.div_ceil(64), nt.div_ceil(64), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                launch_k!(self, "mm_f32_simt_64x64", cfg, |b| {
+                    b.arg(w).arg(&xa).arg(&xs).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
+                });
+            } else {
+                let cfg = LaunchConfig {
+                    grid_dim: (rows.div_ceil(32), nt.div_ceil(32), 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                launch_k!(self, "mm_f32_simt", cfg, |b| {
+                    b.arg(w).arg(&xa).arg(&xs).arg(&ya).arg(&ys).arg(&rows).arg(&cols).arg(&offu).arg(&nt);
+                });
+            }
             return Ok(());
         }
-        let q4 = t == GgmlType::Q4K && tuned_kq(t).is_some() && cols % 256 == 0 && off % 2 == 0
-            && xa % 16 == 0 && x_stride % 4 == 0;
-        let kind: Option<(&str, LaunchConfig)> = if let Some(sh) = q4k_shape(rows, cols).filter(|_| q4) {
+        let tuned_q = tuned_kq(t).filter(|_| {
+            t != GgmlType::Q6K && cols % tuned_kq_col_align(t) == 0 && off % 2 == 0
+                && xa % 16 == 0 && x_stride % 4 == 0
+        });
+        let kind: Option<(&str, LaunchConfig)> = if let Some(sh) = q4k_shape(rows, cols).filter(|_| t == GgmlType::Q4K && tuned_q.is_some()) {
             Some(sh)
-        } else if t == GgmlType::Q6K || q4 {
+        } else if t == GgmlType::Q6K || tuned_q.is_some() {
             Some((
-                if q4 { "q4_k" } else { "q6_k" },
+                tuned_q.unwrap_or("q6_k"),
                 LaunchConfig {
                     grid_dim: (rows.div_ceil(ROWS_PER_BLOCK).max(1), 1, 1),
                     block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
@@ -1990,10 +2200,28 @@ impl CudaMoeDevice {
                     unsafe { b.launch(cfg) }.map(|_| ()).map_err(|e| anyhow!("launch {name} gagal: {e:?}"))?;
                 }
                 _ => {
-                    for i in 0..nb {
-                        let xi = At(xt + (i * x_stride * 4) as u64);
-                        let yi = At(yt + (i * y_stride * 4) as u64);
-                        self.launch_matvec(w, off, t, rows, cols, &xi, &yi)?;
+                    // Generic 2-token batched fallback for every other GGML quant type (IQ4_XS, MXFP4, ...).
+                    let g2 = gen_quant(t).filter(|_| cols % 8 == 0);
+                    let mut i = 0usize;
+                    while i < nb {
+                        if let Some(g) = g2.filter(|_| i + 2 <= nb) {
+                            let (x2, y2) = (xt + (i * x_stride * 4) as u64, yt + (i * y_stride * 4) as u64);
+                            let (xs, ys, offu) = (x_stride as u64, y_stride as u64, off as u64);
+                            let cfg = LaunchConfig {
+                                grid_dim: (rows.div_ceil(ROWS_PER_BLOCK).max(1), 1, 1),
+                                block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
+                                shared_mem_bytes: 0,
+                            };
+                            launch_k!(self, g.mv_b2, cfg, |b| {
+                                b.arg(w).arg(&x2).arg(&xs).arg(&y2).arg(&ys).arg(&rows).arg(&cols).arg(&offu);
+                            });
+                            i += 2;
+                        } else {
+                            let xi = At(xt + (i * x_stride * 4) as u64);
+                            let yi = At(yt + (i * y_stride * 4) as u64);
+                            self.launch_matvec(w, off, t, rows, cols, &xi, &yi)?;
+                            i += 1;
+                        }
                     }
                 }
             }
@@ -2410,8 +2638,13 @@ impl CudaMoeDevice {
         }
     }
 
+    /// Whether `embed_rows` has a batched kernel for `(ty, cols)`.
+    pub fn supports_embed_rows(ty: GgmlType, cols: u32) -> bool {
+        matches!(ty, GgmlType::Q8_0 | GgmlType::Q6K) || (cols % 8 == 0 && gen_quant(ty).is_some())
+    }
+
     /// Batched `embed_row` for `rows` tokens whose ids live in `tok_ids`: 1 launch instead of `rows`.
-    /// Returns `false` if `ty` has no batched kernel (caller falls back to per-row `embed_row`).
+    /// Supports Q8_0, Q6_K (tuned) and every GGML type in `GEN_QUANT` (Q4_K, Q5_K, F16, BF16, ...).
     pub fn embed_rows(
         &self,
         ty: GgmlType,
@@ -2422,16 +2655,24 @@ impl CudaMoeDevice {
         scale: f32,
         rows: u32,
     ) -> Result<bool> {
-        let kname = match ty {
-            GgmlType::Q8_0 => "embed_q8_0_rows",
-            GgmlType::Q6K => "embed_q6_k_rows",
-            _ => return Ok(false),
-        };
         let (oa, ta) = (out.addr(), tok_ids.addr());
-        launch_k!(self, kname, cfg2(cols.div_ceil(ELEM_BLOCK), rows, ELEM_BLOCK), |b| {
-            b.arg(embd).arg(&oa).arg(&ta).arg(&cols).arg(&scale);
-        });
-        Ok(true)
+        match ty {
+            GgmlType::Q8_0 | GgmlType::Q6K => {
+                let kname = if ty == GgmlType::Q8_0 { "embed_q8_0_rows" } else { "embed_q6_k_rows" };
+                launch_k!(self, kname, cfg2(cols.div_ceil(ELEM_BLOCK), rows, ELEM_BLOCK), |b| {
+                    b.arg(embd).arg(&oa).arg(&ta).arg(&cols).arg(&scale);
+                });
+                Ok(true)
+            }
+            other if cols % 8 == 0 => {
+                let Some(g) = gen_quant(other) else { return Ok(false) };
+                launch_k!(self, g.embed_rows, cfg2((cols / 8).div_ceil(ELEM_BLOCK), rows, ELEM_BLOCK), |b| {
+                    b.arg(embd).arg(&oa).arg(&ta).arg(&cols).arg(&scale);
+                });
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// True if `embed_row` handles this type for rows of `cols` values.
@@ -2535,11 +2776,21 @@ impl CudaMoeDevice {
             GgmlType::F32 => "hc_up_mix_f32",
             GgmlType::F16 => "hc_up_mix_f16",
             GgmlType::BF16 => "hc_up_mix_bf16",
+            GgmlType::Q8_0 => "hc_up_mix_q8_0",
             _ => return Ok(false),
         };
-        let es = if t == GgmlType::F32 { 4 } else { 2 };
-        if cols % 8 != 0 || cols > 1024 || w_off % 16 != 0 || (cols as u64 * es) % 16 != 0 {
-            return Ok(false);
+        if t == GgmlType::Q8_0 {
+            // Prefill batches: let encode_hc_mix_rows take the int8 Tensor Core GEMM (mmq8_q8_0).
+            if (self.has_mma && rows as usize >= MMA_MIN_TOK && cols % 128 == 0)
+                || cols % 32 != 0 || cols > 1024 || w_off % 2 != 0
+            {
+                return Ok(false);
+            }
+        } else {
+            let es = if t == GgmlType::F32 { 4 } else { 2 };
+            if cols % 8 != 0 || cols > 1024 || w_off % 16 != 0 || (cols as u64 * es) % 16 != 0 {
+                return Ok(false);
+            }
         }
         let (la, xa, oa) = (lo.addr(), xn.addr(), out.addr());
         let tc = match t {
@@ -2564,6 +2815,9 @@ impl CudaMoeDevice {
             (GgmlType::F32, 2) => Some("hc_up_mix_f32_r2"),
             (GgmlType::F32, 3) => Some("hc_up_mix_f32_r3"),
             (GgmlType::F32, 4) => Some("hc_up_mix_f32_r4"),
+            (GgmlType::Q8_0, 2) => Some("hc_up_mix_q8_0_r2"),
+            (GgmlType::Q8_0, 3) => Some("hc_up_mix_q8_0_r3"),
+            (GgmlType::Q8_0, 4) => Some("hc_up_mix_q8_0_r4"),
             _ => None,
         };
         let (name, grid_y) = match multi.filter(|_| !hc_rows_off()) {
@@ -2588,6 +2842,44 @@ impl CudaMoeDevice {
             b.arg(&xa).arg(&sa).arg(&soa).arg(w).arg(&w_off).arg(&oa).arg(&channels).arg(&kern).arg(&dil).arg(&hist_len).arg(&silu);
         });
         Ok(())
+    }
+
+    /// Batched `depthwise_conv1d` for `n_rows` consecutive tokens of one sequence (prompt chunks):
+    /// writes only the final state `state_out` in 1 launch instead of `n_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn depthwise_conv1d_rows(&self, x: &impl DevAddr, x_stride: u64, state_in: &impl DevAddr,
+                                 state_out: &impl DevAddr, w: &CudaSlice<u8>, w_off: u64,
+                                 out: &impl DevAddr, out_stride: u64, channels: u32, kern: u32, dil: u32,
+                                 hist_len: u32, apply_silu: bool, n_rows: u32) -> Result<()> {
+        let silu = u32::from(apply_silu);
+        let (xa, sa, soa, oa) = (x.addr(), state_in.addr(), state_out.addr(), out.addr());
+        launch_k!(self, "depthwise_conv1d_rows", cfg1(channels.div_ceil(256), 256), |b| {
+            b.arg(&xa).arg(&x_stride).arg(&sa).arg(&soa).arg(w).arg(&w_off).arg(&oa).arg(&out_stride)
+                .arg(&channels).arg(&kern).arg(&dil).arg(&hist_len).arg(&silu).arg(&n_rows);
+        });
+        Ok(())
+    }
+
+    /// `depthwise_conv1d` for 2-4 consecutive decode/verify rows of one sequence, writing every
+    /// row's state copy `state_outs[t]` (none may alias `state_in`). Returns false if not applicable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn depthwise_conv1d_keep(&self, x: &impl DevAddr, x_stride: u64, state_in: &impl DevAddr,
+                                 state_outs: &[u64], w: &CudaSlice<u8>, w_off: u64,
+                                 out: &impl DevAddr, out_stride: u64, channels: u32, kern: u32, dil: u32,
+                                 hist_len: u32, apply_silu: bool) -> Result<bool> {
+        let n_rows = state_outs.len() as u32;
+        if !(2..=4).contains(&n_rows) || state_outs.contains(&state_in.addr()) {
+            return Ok(false);
+        }
+        let mut so = GdnStateOuts { p: [0; 4] };
+        so.p[..state_outs.len()].copy_from_slice(state_outs);
+        let silu = u32::from(apply_silu);
+        let (xa, sa, oa) = (x.addr(), state_in.addr(), out.addr());
+        launch_k!(self, "depthwise_conv1d_keep", cfg1(channels.div_ceil(256), 256), |b| {
+            b.arg(&xa).arg(&x_stride).arg(&sa).arg(&so).arg(w).arg(&w_off).arg(&oa).arg(&out_stride)
+                .arg(&channels).arg(&kern).arg(&dil).arg(&hist_len).arg(&silu).arg(&n_rows);
+        });
+        Ok(true)
     }
     /// L2-normalises `n_groups` consecutive vectors starting at float offset `f_off`.
     pub fn gdn_l2_norm(&self, vec: &impl DevAddr, f_off: u32, n_groups: u32, group_len: u32, eps: f32) -> Result<()> {
