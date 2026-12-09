@@ -888,6 +888,19 @@
     }
     .gen-audio-bar a { color: var(--accent); text-decoration: none; display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
     .gen-audio-bar a:hover { text-decoration: underline; }
+    /* Generated video player cards */
+    .gen-video-card {
+      display: inline-flex; flex-direction: column; margin: 10px 0; max-width: min(560px, 100%);
+      border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--surface);
+      box-shadow: 0 4px 18px rgba(0,0,0,.14);
+    }
+    .gen-video-card video { display: block; width: 100%; height: auto; background: #000; }
+    .gen-video-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border);
+    }
+    .gen-video-bar a { color: var(--accent); text-decoration: none; display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
+    .gen-video-bar a:hover { text-decoration: underline; }
   
     /* ═════════════ Sign-in screen ═════════════ */
     .login-screen {
@@ -1024,6 +1037,7 @@
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-9 9"/></symbol>
   <symbol id="i-volume" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9.5 9.5 0 0 1 0 14"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="2.5"/><path d="m16 10 6-3v10l-6-3z"/></symbol>
   <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.8-3.5M4 4v4h4M4 13a8 8 0 0 0 14.8 3.5M20 20v-4h-4"/></symbol>
@@ -1154,6 +1168,7 @@
                 <button id="web-chip" class="chip-btn" title="Web search" aria-pressed="false"><svg class="i sm"><use href="#i-search"/></svg><span>Web</span></button>
                 <button id="img-chip" class="chip-btn" title="Image generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-image"/></svg><span>Image</span></button>
                 <button id="audio-chip" class="chip-btn" title="Audio generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-volume"/></svg><span>Audio</span></button>
+                <button id="vid-chip" class="chip-btn" title="Video generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-video"/></svg><span>Video</span></button>
                 <button id="tools-chip" class="chip-btn" title="Tools are enabled for this request — click to edit" hidden><svg class="i sm"><use href="#i-wrench"/></svg><span id="tools-chip-text">Tools</span></button>
                 <button id="json-chip" class="chip-btn active" title="Structured output is on — click to edit" hidden><svg class="i sm"><use href="#i-code"/></svg><span id="json-chip-text">JSON</span></button>
               </div>
@@ -1976,6 +1991,7 @@ const DEFAULT_PREFS = {
   webSearch: true, // the model searches on its own when it needs to (server must have a provider)
   imageGen: true,  // the model can call generate_image when image generation is configured
   audioGen: true,  // the model can call generate_audio when audio generation is configured
+  videoGen: true,  // the model can call generate_video when video generation is configured
   toolsJson: '',
   toolChoice: 'auto',
   userPrompts: [],
@@ -2402,14 +2418,33 @@ const AUDIO_TOOL = {
     },
   },
 };
-const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch', 'generate_image', 'generate_audio']);
+const VIDEO_TOOL = {
+  type: 'function',
+  function: {
+    name: 'generate_video',
+    description: 'Generate a short cinematic MP4 video from a text prompt, or animate a previously generated image (by passing image_url). Expand the user request into ONE detailed English cinematic motion caption: specify subject action, camera movement (pan, dolly, tracking, slow zoom), lighting, atmosphere, and style.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Detailed English cinematic motion scene description for video generation' },
+        size: { type: 'string', enum: ['832x480', '480x832', '640x640', '16:9', '9:16', '1:1', '720p'], description: 'Video resolution or aspect ratio (default 832x480)' },
+        duration: { type: 'number', description: 'Duration in seconds (2 to 5, default 3)' },
+        image_url: { type: 'string', description: 'Optional /studio/v1/images/img-...png URL to animate into a video (Image-to-Video)' },
+      },
+      required: ['prompt'],
+    },
+  },
+};
+const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch', 'generate_image', 'generate_audio', 'generate_video']);
 const WEB_MAX_ROUNDS = 6;
 const web = { enabled: false, provider: null, running: new Set() };
 const imgGen = { enabled: false, model: null };
 const audioGen = { enabled: false };
+const videoGen = { enabled: false };
 function webActive() { return !!prefs.webSearch && web.enabled; }
 function imgActive() { return prefs.imageGen !== false && imgGen.enabled; }
 function audioActive() { return prefs.audioGen !== false && audioGen.enabled; }
+function videoActive() { return prefs.videoGen !== false && videoGen.enabled; }
 function setWebSearch(on, save = true) {
   prefs.webSearch = on;
   const chip = $('web-chip');
@@ -2454,9 +2489,26 @@ $('img-chip').addEventListener('click', () => {
   setImageGen(!imgActive());
   scheduleCtxMeter();
 });
+function setVideoGen(on, save = true) {
+  prefs.videoGen = on;
+  const chip = $('vid-chip');
+  if (!chip) return;
+  chip.hidden = !videoGen.enabled;
+  chip.classList.toggle('active', videoActive());
+  chip.setAttribute('aria-pressed', String(videoActive()));
+  chip.title = !videoGen.enabled
+    ? 'Video generation not configured'
+    : on ? 'Video generation on — click to turn off' : 'Video generation off — click to turn on';
+  if (save) savePrefs();
+}
 $('audio-chip').addEventListener('click', () => {
   if (!audioGen.enabled) { toast('Audio generation is not configured on the server', 'error'); return; }
   setAudioGen(!audioActive());
+  scheduleCtxMeter();
+});
+$('vid-chip').addEventListener('click', () => {
+  if (!videoGen.enabled) { toast('Video generation is not configured on the server', 'error'); return; }
+  setVideoGen(!videoActive());
   scheduleCtxMeter();
 });
 async function loadWebStatus() {
@@ -2477,6 +2529,18 @@ async function loadWebStatus() {
     audioGen.enabled = !!au?.enabled;
   } catch (_) { audioGen.enabled = false; }
   setAudioGen(prefs.audioGen !== false, false);
+  try {
+    const vd = await studioFetch('GET', '/studio/v1/video/status');
+    videoGen.enabled = !!vd?.enabled;
+  } catch (_) { videoGen.enabled = false; }
+  setVideoGen(prefs.videoGen !== false, false);
+}
+function videoSystemHint() {
+  return 'You can generate short videos directly using the generate_video tool. '
+    + 'Whenever the user asks to generate, create, or animate a video clip, ALWAYS call generate_video instead of saying you cannot generate video. '
+    + 'Expand the user\'s request into ONE vivid English cinematic motion caption (subject motion, camera movement, lighting, style). '
+    + 'If animating an image previously generated in this chat, pass its /studio/v1/images/... URL in image_url. '
+    + 'When generate_video succeeds and returns a URL, include it in your final response as a markdown link: [Watch video](URL).';
 }
 function audioSystemHint() {
   return 'You can generate spoken audio directly using the generate_audio tool. '
@@ -2513,6 +2577,16 @@ async function execWebTool(tc) {
       const sec = ((r.elapsed_ms || 0) / 1000).toFixed(1);
       return `Image generated (${r.width}x${r.height}, ${sec}s, seed ${r.seed})\nURL: ${r.url}\nShow this image to the user in markdown: ![generated image](${r.url})`;
     }
+    if (tc.name === 'generate_video') {
+      const r = await studioFetch('POST', '/studio/v1/video/generate', {
+        prompt: String(args.prompt || ''),
+        size: args.size ? String(args.size) : undefined,
+        duration: args.duration !== undefined && args.duration !== null ? Number(args.duration) : undefined,
+        image_url: args.image_url ? String(args.image_url) : undefined,
+      });
+      const sec = ((r.elapsed_ms || 0) / 1000).toFixed(1);
+      return `Video generated (${r.width}x${r.height}, ${r.duration_s}s, ${sec}s)\nURL: ${r.url}\nInclude this link in your response so the video player renders: [Watch video](${r.url})`;
+    }
     if (tc.name === 'generate_audio') {
       const r = await studioFetch('POST', '/studio/v1/audio/speech', {
         text: String(args.text || ''),
@@ -2535,10 +2609,11 @@ async function execWebTool(tc) {
 // After a completion: runs built-in web / FLUX 3 image tool calls and continues the conversation.
 async function runWebTools(thread, msg) {
   const v = cur(msg);
-  if ((!webActive() && !imgActive() && !audioActive()) || v.error || v.meta === 'Stopped') return;
+  if ((!webActive() && !imgActive() && !audioActive() && !videoActive()) || v.error || v.meta === 'Stopped') return;
   const allowed = (name) => (
     name === 'generate_image' ? imgActive()
     : name === 'generate_audio' ? audioActive()
+    : name === 'generate_video' ? videoActive()
     : webActive() && WEB_TOOL_NAMES.has(name)
   );
   const calls = (v.toolCalls || []).filter((tc) => allowed(tc.name) && tc.id && !hasToolResult(thread, tc.id, msg));
@@ -2550,7 +2625,8 @@ async function runWebTools(thread, msg) {
   if (rounds > WEB_MAX_ROUNDS) { toast('Built-in tools stopped after ' + WEB_MAX_ROUNDS + ' rounds', 'error'); return; }
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
-  $('live-tps-pill').textContent = hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…');
+  const hasVid = calls.some((tc) => tc.name === 'generate_video');
+  $('live-tps-pill').textContent = hasVid ? 'generating video…' : (hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…'));
   calls.forEach((tc) => web.running.add(tc.id));
   renderMessages();
   let results;
@@ -4300,6 +4376,24 @@ function genAudioCard(url, label, meta) {
   card.append(au, bar);
   return card;
 }
+function genVideoCard(url, label, meta) {
+  const card = el('div', 'gen-video-card');
+  const vd = el('video');
+  vd.controls = true;
+  vd.loop = true;
+  vd.playsInline = true;
+  vd.preload = 'metadata';
+  vd.src = url;
+  const bar = el('div', 'gen-video-bar');
+  bar.append(el('span', null, meta || label || 'Generated video'));
+  const dl = el('a');
+  dl.href = url;
+  dl.download = (url.split('/').pop() || 'generated-video.mp4');
+  dl.append(icon('download', 'i sm'), 'Download MP4');
+  bar.append(dl);
+  card.append(vd, bar);
+  return card;
+}
 const INLINE_RE = /(`[^`\n]+`)|(\$\$[^$\n]+?\$\$)|(\\\[[^\n]+?\\\])|(\\\([^\n]+?\\\))|((?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$(?!\d))|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(!\[[^\]\n]*\]\([^)\s]+\))|(\[[^\]\n]+\]\([^)\s]+\))|(\*[^*\s][^*\n]*\*)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
 function appendInline(parent, text) {
   const re = new RegExp(INLINE_RE.source, 'g');
@@ -4322,7 +4416,9 @@ function appendInline(parent, text) {
       } else parent.append(tok);
     } else if (m[9]) {
       const mm = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
-      if (mm && /^\/studio\/v1\/audio\/[a-zA-Z0-9._-]+\.(wav|mp3|ogg|flac)$/i.test(mm[2])) {
+      if (mm && /^\/studio\/v1\/video\/[a-zA-Z0-9._-]+\.mp4$/i.test(mm[2])) {
+        parent.append(genVideoCard(mm[2], mm[1]));
+      } else if (mm && /^\/studio\/v1\/audio\/[a-zA-Z0-9._-]+\.(wav|mp3|ogg|flac)$/i.test(mm[2])) {
         parent.append(genAudioCard(mm[2], mm[1]));
       } else if (mm && /^https?:\/\//i.test(mm[2])) {
         const a = el('a'); a.href = mm[2]; a.target = '_blank'; a.rel = 'noopener noreferrer';
@@ -4660,9 +4756,10 @@ function webActivityDom(thread, msg, calls, streaming) {
   const label = el('span', 't-label');
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
-  sum.append(icon(hasAud ? 'volume' : (hasImg ? 'image' : 'search'), 'i sm'), label, icon('chev', 'i sm chev'));
+  const hasVid = calls.some((tc) => tc.name === 'generate_video');
+  sum.append(icon(hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search')), 'i sm'), label, icon('chev', 'i sm chev'));
   const list = el('div', 'web-steps');
-  let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, reading = false, generating = false, speaking = false;
+  let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, videos = 0, reading = false, generating = false, speaking = false, filming = false;
   for (const tc of calls) {
     let args = {};
     try { args = JSON.parse(tc.args || '{}'); } catch (_) {}
@@ -4673,9 +4770,19 @@ function webActivityDom(thread, msg, calls, streaming) {
       if (tc.name === 'web_fetch') reading = true;
       if (tc.name === 'generate_image') generating = true;
       if (tc.name === 'generate_audio') speaking = true;
+      if (tc.name === 'generate_video') filming = true;
     }
     const step = el('div', 'web-step');
-    if (tc.name === 'generate_audio') {
+    if (tc.name === 'generate_video') {
+      videos++;
+      const shortP = String(args.prompt || '…').slice(0, 120) + ((args.prompt || '').length > 120 ? '…' : '');
+      step.append(icon('video', 'i sm'), el('span', null, shortP));
+      const um = res && !failed ? (res.content || '').match(/URL:\s*(\/studio\/v1\/video\/[a-zA-Z0-9._-]+\.mp4)/) : null;
+      const metaM = res && !failed ? (res.content || '').match(/^Video generated \(([^)]+)\)/) : null;
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : (metaM ? metaM[1] : 'done')));
+      list.append(step);
+      if (um) list.append(genVideoCard(um[1], shortP, metaM ? metaM[1] : 'Generated video'));
+    } else if (tc.name === 'generate_audio') {
       audios++;
       const shortT = String(args.text || '…').slice(0, 120) + ((args.text || '').length > 120 ? '…' : '');
       step.append(icon('volume', 'i sm'), el('span', null, shortT));
@@ -4720,24 +4827,26 @@ function webActivityDom(thread, msg, calls, streaming) {
     }
   }
   const live = pending > 0 && (streaming || calls.some((tc) => web.running.has(tc.id)));
-  if (live) label.textContent = speaking ? 'Generating audio…' : (generating ? 'Generating image…' : (reading ? 'Reading sources…' : 'Searching the web…'));
-  else if (pending) label.textContent = hasAud ? 'Audio generation not run' : (hasImg ? 'Image generation not run' : 'Web search not run');
+  if (live) label.textContent = filming ? 'Generating video…' : (speaking ? 'Generating audio…' : (generating ? 'Generating image…' : (reading ? 'Reading sources…' : 'Searching the web…')));
+  else if (pending) label.textContent = hasVid ? 'Video generation not run' : (hasAud ? 'Audio generation not run' : (hasImg ? 'Image generation not run' : 'Web search not run'));
   else {
     const parts = [];
+    if (videos) parts.push(videos + (videos > 1 ? ' videos' : ' video'));
     if (audios) parts.push(audios + (audios > 1 ? ' audio clips' : ' audio clip'));
     if (images) parts.push(images + (images > 1 ? ' images' : ' image'));
     if (queries) parts.push(queries + (queries > 1 ? ' queries' : ' query'));
     if (sources) parts.push(sources + ' sources');
     if (pages) parts.push('read ' + pages + (pages > 1 ? ' pages' : ' page'));
-    const verb = audios && !images && !queries && !pages ? 'Generated audio'
-      : (images && !queries && !pages ? 'Generated image' : (queries ? 'Searched the web' : 'Read the web'));
+    const verb = videos && !audios && !images && !queries && !pages ? 'Generated video'
+      : (audios && !images && !queries && !pages ? 'Generated audio'
+      : (images && !queries && !pages ? 'Generated image' : (queries ? 'Searched the web' : 'Read the web')));
     label.textContent = verb + (parts.length ? ' · ' + parts.join(' · ') : '');
   }
   box.classList.toggle('live', live);
   box.append(sum, list);
-  if (pending && !live && !state.abortCtrl && (webActive() || imgActive() || audioActive())) {
+  if (pending && !live && !state.abortCtrl && (webActive() || imgActive() || audioActive() || videoActive())) {
     const b = el('button', 'btn sm primary');
-    b.append(icon(hasAud ? 'volume' : (hasImg ? 'image' : 'search'), 'i sm'), 'Run');
+    b.append(icon(hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search')), 'i sm'), 'Run');
     b.addEventListener('click', (e) => { e.preventDefault(); runWebTools(thread, msg); });
     list.append(b);
     box.open = true;
@@ -5049,6 +5158,7 @@ function fullSystem(thread) {
   if (webActive()) s = (s ? s + '\n\n' : '') + webSystemHint();
   if (imgActive()) s = (s ? s + '\n\n' : '') + imageSystemHint();
   if (audioActive()) s = (s ? s + '\n\n' : '') + audioSystemHint();
+  if (videoActive()) s = (s ? s + '\n\n' : '') + videoSystemHint();
   if (!prefs.artifactHints) return s;
   return (s ? s + '\n\n' : '') + artifactHint();
 }
@@ -5099,6 +5209,7 @@ function buildRequestBody(thread, upto) {
     ...(webActive() ? WEB_TOOLS : []),
     ...(imgActive() ? [IMAGE_TOOL] : []),
     ...(audioActive() ? [AUDIO_TOOL] : []),
+    ...(videoActive() ? [VIDEO_TOOL] : []),
   ];
   const builtInNames = new Set(builtIn.map((t) => t.function?.name));
   const allTools = builtIn.length ? [...userTools.filter((t) => !builtInNames.has(t.function?.name)), ...builtIn] : userTools;

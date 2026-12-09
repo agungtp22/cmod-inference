@@ -18,6 +18,7 @@ pub mod login;
 pub mod proxy;
 pub mod usage;
 pub mod vendor;
+pub mod video;
 pub mod web;
 
 use std::path::PathBuf;
@@ -58,6 +59,7 @@ pub struct Studio {
     web: web::WebConfig,
     images: images::ImageConfig,
     audio: audio::AudioConfig,
+    video: video::VideoConfig,
     login: Option<login::Login>,
 }
 
@@ -123,7 +125,8 @@ fn build(cfg: StudioConfig) -> Studio {
     let data_dir = cfg.data_dir.clone().unwrap_or_else(default_data_dir);
     let images = images::ImageConfig::from_env(cfg.data_dir.as_deref());
     let audio = audio::AudioConfig::from_env(&data_dir);
-    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, login }
+    let video = video::VideoConfig::from_env(&data_dir);
+    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, video, login }
 }
 
 #[cfg(test)]
@@ -162,6 +165,9 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/audio/status", get(audio::status))
         .route("/studio/v1/audio/speech", post(audio::generate))
         .route("/studio/v1/audio/{file}", get(audio::serve))
+        .route("/studio/v1/video/status", get(video::status))
+        .route("/studio/v1/video/generate", post(video::generate))
+        .route("/studio/v1/video/{file}", get(video::serve))
         .route("/studio/v1/extract", post(docs::extract))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -197,6 +203,7 @@ mod tests {
             web: web::WebConfig::default(),
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
+            video: video::VideoConfig::default(),
             login: None,
         })
     }
@@ -296,6 +303,7 @@ mod tests {
             web: web::WebConfig::default(),
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
+            video: video::VideoConfig::default(),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -513,6 +521,7 @@ mod tests {
             },
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
+            video: video::VideoConfig::default(),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust", "max_results": 1}))).await;
@@ -530,6 +539,7 @@ mod tests {
             },
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
+            video: video::VideoConfig::default(),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -541,6 +551,7 @@ mod tests {
             web: web::WebConfig { providers: vec![web::Provider::Searxng("http://127.0.0.1:9".into())] },
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
+            video: video::VideoConfig::default(),
             login: None,
         });
         let (s, _) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -560,6 +571,7 @@ mod tests {
             web: Default::default(),
             images: Default::default(),
             audio: Default::default(),
+            video: Default::default(),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -752,6 +764,7 @@ mod tests {
             web: Default::default(),
             images: Default::default(),
             audio: Default::default(),
+            video: Default::default(),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -892,6 +905,7 @@ mod tests {
                 ..Default::default()
             },
             audio: Default::default(),
+            video: Default::default(),
             login: None,
         });
         let (st, info) = call(&app, "GET", "/studio/v1/images/status", None, None).await;

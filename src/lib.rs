@@ -14,6 +14,7 @@ pub mod scanner;
 pub mod scheduler;
 pub mod telemetry;
 pub mod tui;
+pub mod video;
 
 use std::sync::Arc;
 
@@ -78,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(protocol::openai::chat_completions))
         .route("/v1/embeddings", post(protocol::openai::embeddings))
         .route("/v1/images/generations", post(images::generations))
+        .route("/v1/videos/generations", post(video::generations))
         .route("/v1/audio/speech", post(audio::speech))
         .route("/v1/models", get(protocol::openai::list_models))
         .route("/v1/models/{id}", get(protocol::openai::get_model))
