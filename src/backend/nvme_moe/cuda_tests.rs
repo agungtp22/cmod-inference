@@ -2801,3 +2801,163 @@ fn multi_quant_decode_and_hc_match_ref() {
         assert_bits(&format!("embed_rows {ty:?}"), &down(&d, &ob, n * cols), &down(&d, &or, n * cols));
     }
 }
+
+/// DP4A decode matvec (`rows >= 1024`, `n = 1..=4`) across Q6_K, Q4_K, Q5_K, Q8_0 matches FP32 matvec.
+#[test]
+fn dp4a_decode_all_quants_close_to_fp32() {
+    use crate::backend::nvme_moe::gguf::GgmlType as T;
+    let Some(d) = dev() else { return };
+    for ty in [T::Q6K, T::Q4K, T::Q5K, T::Q8_0] {
+        let (rows, cols) = (1024usize, 512usize);
+        let w = d.upload_u8(&rand_weights(ty, rows, cols, 901)).unwrap();
+        for n in [1usize, 2, 3, 4] {
+            // 1. Exact check on q8-representable inputs (zero quantization noise → proves bit-exact formula)
+            let r = rnd(n * cols, 910 + n as u64);
+            let mut xq = vec![0.0f32; n * cols];
+            for t in 0..n {
+                for b in 0..cols / 32 {
+                    let scale = (2.0f32).powi(-(((t + b) % 7) as i32));
+                    for i in 0..32 {
+                        let q = if i == (b % 32) { 127.0 } else { (r[t * cols + b * 32 + i] * 127.0).round() };
+                        xq[t * cols + b * 32 + i] = q * scale;
+                    }
+                }
+            }
+            let gx = up(&d, &xq);
+            let yb = d.alloc_f32(n * rows).unwrap();
+            let yr = d.alloc_f32(n * rows).unwrap();
+            d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &gx, cols, &yb, rows, n).unwrap();
+            for t in 0..n {
+                d.launch_matvec(&w, 0, ty, rows as u32, cols as u32, &at(&gx, t * cols), &at(&yr, t * rows)).unwrap();
+            }
+            close_rms(&format!("dp4a exact {ty:?} n={n}"), &down(&d, &yb, n * rows), &down(&d, &yr, n * rows), 2e-4);
+
+            // 2. Arbitrary float inputs (q8 quantization noise bound)
+            let xf = up(&d, &r);
+            d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &xf, cols, &yb, rows, n).unwrap();
+            for t in 0..n {
+                d.launch_matvec(&w, 0, ty, rows as u32, cols as u32, &at(&xf, t * cols), &at(&yr, t * rows)).unwrap();
+            }
+            close_rms(&format!("dp4a float {ty:?} n={n}"), &down(&d, &yb, n * rows), &down(&d, &yr, n * rows), 3.5e-2);
+        }
+    }
+}
+
+/// Comprehensive multi-quant benchmark: dense decode (n=1,2), MoE dd2 (12 experts+shared),
+/// and prefill GEMM (n=256,512) across Q4_K, Q5_K, Q6_K, Q8_0.
+#[test]
+#[ignore]
+fn bench_multi_quant_all() {
+    use crate::backend::nvme_moe::cache::SlotTensorOffsets;
+    use crate::backend::nvme_moe::cuda::{DevAddr, ShexpFused};
+    use crate::backend::nvme_moe::gguf::{GgmlType as T, TensorSliceRef};
+    let Some(d) = dev() else { return };
+    let ord = std::env::var("CMOD_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for ty in [T::Q4K, T::Q5K, T::Q6K, T::Q8_0] {
+        let (be, bb) = ty.block_geometry().unwrap();
+        let mat_bytes = |r: usize, c: usize| r * (c / be as usize) * bb as usize;
+        // 1. Dense decode b=1, b=2 (rotated across 16 copies to defeat L2)
+        for (rows, cols) in [(8192usize, 2048usize), (4096, 2048), (2048, 4096)] {
+            let one = rand_weights(ty, rows, cols, 3);
+            let copies = 16usize;
+            let mut all = Vec::with_capacity(one.len() * copies);
+            for _ in 0..copies {
+                all.extend_from_slice(&one);
+            }
+            let w = d.upload_u8(&all).unwrap();
+            for n in [1usize, 2] {
+                let x = up(&d, &rnd(n * cols, 5));
+                let y = d.alloc_f32(n * rows).unwrap();
+                for i in 0..20 {
+                    d.launch_matvec_rows(&w, (i % copies) * one.len(), ty, rows as u32, cols as u32, &x, cols, &y, rows, n).unwrap();
+                }
+                d.synchronize().unwrap();
+                let iters = 300;
+                let t = std::time::Instant::now();
+                for i in 0..iters {
+                    d.launch_matvec_rows(&w, (i % copies) * one.len(), ty, rows as u32, cols as u32, &x, cols, &y, rows, n).unwrap();
+                }
+                d.synchronize().unwrap();
+                let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                println!("DENSE {ty:?} {rows}x{cols} n={n}: {us:.1} us ({:.0} GB/s)", one.len() as f64 / us / 1e3);
+            }
+        }
+        // 2. MoE dd2 (12 active experts + shared, 2 rows)
+        {
+            let (embd, ff, n_expert, k, n_rows, hc) = (2048usize, 512usize, 16usize, 8usize, 2usize, 4usize);
+            let mat = mat_bytes(ff, embd);
+            let md = CudaMoeDevice::new(ord, n_expert, 3 * mat, embd, ff).unwrap();
+            let tref = |r: usize, c: usize| TensorSliceRef {
+                shard_idx: 0,
+                abs_offset: 0,
+                byte_len: mat_bytes(r, c) as u64,
+                cols: c as u32,
+                rows: r as u32,
+                ggml_type: ty,
+            };
+            let offsets = SlotTensorOffsets::SplitGateUp {
+                gate_offset: 0,
+                gate: tref(ff, embd),
+                up_offset: mat,
+                up: tref(ff, embd),
+                down_offset: 2 * mat,
+                down: tref(embd, ff),
+            };
+            let mut entries = Vec::new();
+            for e in 0..n_expert {
+                let mut data = rand_weights(ty, 2 * ff, embd, 100 + e as u64);
+                data.extend(rand_weights(ty, embd, ff, 200 + e as u64));
+                md.write_slot_for_test(e, &data, 0, e as u16).unwrap();
+                entries.push((0usize, e, e, offsets));
+            }
+            let mut sw = rand_weights(ty, 2 * ff, embd, 801);
+            sw.extend(rand_weights(ty, embd, ff, 803));
+            let w = md.upload_u8(&sw).unwrap();
+            let r = md.build_routed(1, n_expert, k, n_rows, &entries).unwrap();
+            let gx = up(&md, &rnd(embd * n_rows, 5));
+            let mut logits = vec![-5.0f32; n_expert * n_rows];
+            (0..8).for_each(|e| logits[e] = 1.0 + e as f32 * 0.01);
+            (4..12).for_each(|e| logits[n_expert + e] = 1.0 + e as f32 * 0.01);
+            let glog = up(&md, &logits);
+            md.router_topk(&r, &glog, n_rows as u32).unwrap();
+            let (mid, sdown, ssc) = (md.alloc_f32(n_rows * ff).unwrap(), md.alloc_f32(n_rows * embd).unwrap(), up(&md, &rnd(n_rows, 7)));
+            let (out, res, inj) = (md.alloc_f32(n_rows * embd).unwrap(), up(&md, &rnd(n_rows * hc * embd, 8)), up(&md, &rnd(n_rows * hc, 9)));
+            let sh = ShexpFused { w: w.addr(), gate_off: 0, up_off: mat as u64, down_off: 2 * mat as u64, mid: mid.addr(), down_out: sdown.addr() };
+            let run = || {
+                let sa: Option<(&dyn DevAddr, &dyn DevAddr)> = Some((&sdown, &ssc));
+                md.moe_experts_routed_tail(&r, 0, &gx, embd as u32, n_rows as u32, sa, Some(&sh), &out, &res, &inj, hc as u32).unwrap()
+            };
+            for _ in 0..30 { run(); }
+            md.synchronize().unwrap();
+            let iters = 1000;
+            let t = std::time::Instant::now();
+            for _ in 0..iters { run(); }
+            md.synchronize().unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let mb = 13.0 * 3.0 * mat as f64 / 1e6;
+            println!("MOE_DD2 {ty:?} (12+1 exp, b=2): {us:.1} us ({:.0} GB/s)", mb * 1e3 / us);
+        }
+        // 3. Prefill GEMM n=256, 512 (8192x2048)
+        {
+            let (rows, cols) = (8192usize, 2048usize);
+            let w = d.upload_u8(&rand_weights(ty, rows, cols, 9)).unwrap();
+            for n in [256usize, 512] {
+                let x = up(&d, &rnd(n * cols, 11));
+                let y = d.alloc_f32(n * rows).unwrap();
+                for _ in 0..10 {
+                    d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &x, cols, &y, rows, n).unwrap();
+                }
+                d.synchronize().unwrap();
+                let iters = 100;
+                let t = std::time::Instant::now();
+                for _ in 0..iters {
+                    d.launch_matvec_rows(&w, 0, ty, rows as u32, cols as u32, &x, cols, &y, rows, n).unwrap();
+                }
+                d.synchronize().unwrap();
+                let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let tflops = 2.0 * rows as f64 * cols as f64 * n as f64 / (us * 1e6);
+                println!("PREFILL {ty:?} {rows}x{cols} n={n}: {us:.1} us ({tflops:.1} TFLOPS)");
+            }
+        }
+    }
+}

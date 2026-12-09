@@ -181,13 +181,25 @@ fn force_generic(t: GgmlType) -> Option<&'static GenQuant> {
 }
 const MMA_KERNELS: &[&str] = &["mm_q6_k_tc", "mmg_q6_k_tc", "moe_group_pairs", "mm_bf16_tc", "mm_hc_up_mix_bf16",
     "mm_f16_tc", "mm_hc_up_mix_f16",
-    "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "mmq8_q6_k", "mmgq8_q6_k",
+    "mm_bf16_tc_splitk", "mm_splitk_sum", "quant_q8_32", "quant_q8_32_pair", "swiglu_to_q8_32", "mmq8_q6_k", "mmgq8_q6_k",
     "mmq8_q6_k_128x64", "mmgq8_q6_k_128x32",
     "mmq8_q8_0_128x64", "mmq8_q8_0_128x32", "mmgq8_q8_0_128x32",
     "mmq8_q4_k_128x64", "mmq8_q4_k_128x32", "mmgq8_q4_k_128x32",
     "mmq8_q5_k_128x64", "mmq8_q5_k_128x32", "mmgq8_q5_k_128x32",
     "attn_gqa8_tc_rows_partial", "attn_gqa8_tc_q8_rows_partial",
-    "attn_gqa8_tc_rows2_partial", "attn_gqa8_tc_q8_rows2_partial"];
+    "attn_gqa8_tc_rows2_partial", "attn_gqa8_tc_q8_rows2_partial",
+    "mvq_dp4a_q6_k_b1", "mvq_dp4a_q6_k_b2", "mvq_dp4a_q6_k_b3", "mvq_dp4a_q6_k_b4",
+    "mvq_dp4a_q4_k_b1", "mvq_dp4a_q4_k_b2", "mvq_dp4a_q4_k_b3", "mvq_dp4a_q4_k_b4",
+    "mvq_dp4a_q5_k_b1", "mvq_dp4a_q5_k_b2", "mvq_dp4a_q5_k_b3", "mvq_dp4a_q5_k_b4",
+    "mvq_dp4a_q8_0_b1", "mvq_dp4a_q8_0_b2", "mvq_dp4a_q8_0_b3", "mvq_dp4a_q8_0_b4",
+    "moe_dp4a_q6_k_dd2_gu", "moe_dp4a_q6_k_dd2_gu_sh", "moe_dp4a_q6_k_dd_gu", "moe_dp4a_q6_k_dd_gu_sh",
+    "moe_dp4a_q6_k_dd2_dn", "moe_dp4a_q6_k_dd2_dn_sh", "moe_dp4a_q6_k_dd_dn", "moe_dp4a_q6_k_dd_dn_sh",
+    "moe_dp4a_q4_k_dd2_gu", "moe_dp4a_q4_k_dd2_gu_sh", "moe_dp4a_q4_k_dd_gu", "moe_dp4a_q4_k_dd_gu_sh",
+    "moe_dp4a_q4_k_dd2_dn", "moe_dp4a_q4_k_dd2_dn_sh", "moe_dp4a_q4_k_dd_dn", "moe_dp4a_q4_k_dd_dn_sh",
+    "moe_dp4a_q5_k_dd2_gu", "moe_dp4a_q5_k_dd2_gu_sh", "moe_dp4a_q5_k_dd_gu", "moe_dp4a_q5_k_dd_gu_sh",
+    "moe_dp4a_q5_k_dd2_dn", "moe_dp4a_q5_k_dd2_dn_sh", "moe_dp4a_q5_k_dd_dn", "moe_dp4a_q5_k_dd_dn_sh",
+    "moe_dp4a_q8_0_dd2_gu", "moe_dp4a_q8_0_dd2_gu_sh", "moe_dp4a_q8_0_dd_gu", "moe_dp4a_q8_0_dd_gu_sh",
+    "moe_dp4a_q8_0_dd2_dn", "moe_dp4a_q8_0_dd2_dn_sh", "moe_dp4a_q8_0_dd_dn", "moe_dp4a_q8_0_dd_dn_sh"];
 /// BF16 matrices with fewer rows (e.g. the MoE router) keep the exact f32 matvec.
 /// (Prefill batches only, >= MMA_MIN_TOK tokens.) `CMOD_MMA_MIN_BF16_ROWS` overrides it; the
 /// Qwen4 router is F32 and stays exact anyway. Default 1: the small BF16 matrices (hc_*_down /
@@ -201,6 +213,21 @@ fn f32_gemm_on() -> bool {
 fn splitk_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("CMOD_SPLITK").map_or(true, |v| v != "0"))
+}
+/// DP4A int8 decode matvec & MoE kernels for Q6_K/Q4_K/Q5_K/Q8_0 (`CMOD_DP4A=0`: FP32 decode).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dp4aMode {
+    Off,
+    Force,
+    Auto,
+}
+fn dp4a_mode() -> Dp4aMode {
+    static V: std::sync::OnceLock<Dp4aMode> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("CMOD_DP4A").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") => Dp4aMode::Off,
+        Some("1") | Some("on") | Some("true") => Dp4aMode::Force,
+        _ => Dp4aMode::Auto,
+    })
 }
 /// Q6_K prefill GEMMs in int8 (`mmq8_q6_k` / `mmgq8_q6_k`; `CMOD_MMQ8=0`: f16 `mm_q6_k_tc`).
 /// Loads a PTX module. CUDA_ERROR_INVALID_PTX for PTX that NVRTC just produced means a corrupted
@@ -950,6 +977,9 @@ pub struct CudaMoeDevice {
     funcs: HashMap<&'static str, CudaFunction>,
     /// The tensor-core module loaded (sm_80+, not disabled by CMOD_MMA=0).
     has_mma: bool,
+    /// L2 cache size in bytes (used for auto DP4A vs FP32 dispatch: small-L2 GPUs like RTX 3090
+    /// benefit from lower-register DP4A on Q4_K/Q5_K/Q6_K MoE & Q4_K/Q5_K dense).
+    l2_bytes: usize,
     /// CMOD_ATTN_PER_HEAD=1: keep the per-head attention kernel (no GQA grouping).
     attn_per_head: bool,
     iq3s_grid: CudaSlice<u32>,
@@ -1099,11 +1129,16 @@ impl CudaMoeDevice {
             layer_out_buf: alloc_f32(max_embd)?,
             resident: vec![None; slot_count],
         };
+        let l2_bytes = ctx
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+            .unwrap_or(0)
+            .max(0) as usize;
         Ok(Self {
             stream,
             name,
             funcs,
             has_mma,
+            l2_bytes,
             attn_per_head: std::env::var("CMOD_ATTN_PER_HEAD").is_ok_and(|v| v == "1"),
             iq3s_grid,
             state: Mutex::new(state),
@@ -1650,6 +1685,57 @@ impl CudaMoeDevice {
         let d2 = n_rows <= 2;
         let gq = tuned_kq(gu_t).ok_or_else(|| anyhow!("dd_gu: tipe {gu_t:?}"))?;
         let dq = tuned_kq(down.ggml_type).ok_or_else(|| anyhow!("dd_gu: tipe {:?}", down.ggml_type))?;
+        let use_dp4a_moe = match dp4a_mode() {
+            Dp4aMode::Off => false,
+            Dp4aMode::Force => true,
+            Dp4aMode::Auto => self.l2_bytes < (24 << 20)
+                && matches!(gu_t, GgmlType::Q4K | GgmlType::Q5K)
+                && matches!(down.ggml_type, GgmlType::Q4K | GgmlType::Q5K),
+        };
+        if self.has_mma && use_dp4a_moe && ff % 32 == 0
+            && (!matches!(gu_t, GgmlType::Q4K | GgmlType::Q5K) || (g_off % 4 == 0 && u_off % 4 == 0))
+            && (!matches!(down.ggml_type, GgmlType::Q4K | GgmlType::Q5K) || d_off % 4 == 0)
+        {
+            let gu_need_sum = matches!(gu_t, GgmlType::Q4K | GgmlType::Q5K);
+            let dn_need_sum = matches!(down.ggml_type, GgmlType::Q4K | GgmlType::Q5K);
+            let pairs = k * n_rows;
+            let mid_rows = pairs + if shexp.is_some() { n_rows } else { 0 };
+            let ((qa, da, sa), (dqa, dda, dsa)) =
+                self.quant_q8_rows_with_mid(xa, xs, n_rows, cols, gu_need_sum, mid_rows, ff, dn_need_sum)?;
+            let dd_tag = if d2 { "dd2" } else { "dd" };
+            let gu_name = format!("moe_dp4a_{gq}_{dd_tag}_{}", if shexp.is_some() { "gu_sh" } else { "gu" });
+            let gu_cfg = LaunchConfig {
+                grid_dim: (ff / 32, k * n_rows + ys, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            match shexp {
+                None => launch_k!(self, &gu_name, gu_cfg, |b| {
+                    b.arg(&r.table).arg(&base).arg(&r.sel_idx).arg(&qa).arg(&da).arg(&sa)
+                        .arg(&k).arg(&dqa).arg(&dda).arg(&dsa).arg(&ff).arg(&cols).arg(&go).arg(&uo).arg(&clamp_limit);
+                }),
+                Some(sh) => launch_k!(self, &gu_name, gu_cfg, |b| {
+                    b.arg(&r.table).arg(&base).arg(&r.sel_idx).arg(&qa).arg(&da).arg(&sa)
+                        .arg(&k).arg(&dqa).arg(&dda).arg(&dsa).arg(&ff).arg(&cols).arg(&go).arg(&uo).arg(&clamp_limit)
+                        .arg(&sh.w).arg(&sh.gate_off).arg(&sh.up_off).arg(&n_rows);
+                }),
+            }
+            let (rows, doff, ya, es) = (embd, d_off as u64, r.down.addr(), embd as u64);
+            let dn_cfg = cfg(rows);
+            let dn_name = format!("moe_dp4a_{dq}_{dd_tag}_{}", if shexp.is_some() { "dn_sh" } else { "dn" });
+            match shexp {
+                None => launch_k!(self, &dn_name, dn_cfg, |b| {
+                    b.arg(&r.table).arg(&base).arg(&r.sel_idx).arg(&dqa).arg(&dda).arg(&dsa)
+                        .arg(&ya).arg(&es).arg(&rows).arg(&ff).arg(&doff);
+                }),
+                Some(sh) => launch_k!(self, &dn_name, dn_cfg, |b| {
+                    b.arg(&r.table).arg(&base).arg(&r.sel_idx).arg(&dqa).arg(&dda).arg(&dsa)
+                        .arg(&ya).arg(&es).arg(&rows).arg(&ff).arg(&doff)
+                        .arg(&sh.w).arg(&sh.down_off).arg(&sh.down_out).arg(&es).arg(&n_rows);
+                }),
+            }
+            return Ok(());
+        }
         let kn = |q: &str, sfx: &str| format!("matvec_{q}_multi_{}{sfx}", if d2 { "dd2" } else { "dd" });
         match shexp {
             None => launch_k!(self, &kn(gq, "_gu"), cfg(ff), |b| {
@@ -1711,7 +1797,7 @@ impl CudaMoeDevice {
         if shexp.is_some() {
             bail!("routing GPU: shared expert fused tanpa jalur dd_gu");
         }
-        let (down_off, down, ff) = match off {
+        let (down_off, down, ff, down_pre_q8) = match off {
             SlotTensorOffsets::FusedGateUp { gate_up_offset, gate_up, down_offset, down } => {
                 let ff = gate_up.rows / 2;
                 if !use_swiglu {
@@ -1723,7 +1809,7 @@ impl CudaMoeDevice {
                 launch_elem!(self, "swiglu_fused_multi", len, |b| {
                     b.arg(&r.gate).arg(&r.hidden).arg(&ff).arg(&pairs).arg(&clamp_limit);
                 });
-                (down_offset, down, ff)
+                (down_offset, down, ff, None)
             }
             SlotTensorOffsets::SplitGateUp { gate_offset, gate, up_offset, up, down_offset, down } => {
                 let ff = gate.rows;
@@ -1745,23 +1831,33 @@ impl CudaMoeDevice {
                 self.launch_matvec_multi(r, base, up_offset, up.ggml_type, up.rows, up.cols,
                     moe_in, embd as u64, k, &r.up, ff as u64, n_rows, grouped, pre_q8)?;
                 let len = ff * pairs;
-                if use_swiglu {
-                    launch_elem!(self, "swiglu_separate", len, |b| {
-                        b.arg(&r.gate).arg(&r.up).arg(&r.hidden).arg(&len).arg(&clamp_limit);
-                    });
+                // Fused SwiGLU + Q8_1 quantization directly into down's MMQ8 scratch (skips r.hidden DRAM round-trip!).
+                let fused_down_q8 = if use_swiglu && grouped && n_rows as usize >= MMA_MIN_TOK && ff % 32 == 0 {
+                    Self::mmq8_kind(down.ggml_type, down.cols, down_offset)
+                        .map(|(_, need_sum)| self.swiglu_to_q8_rows(r.gate.addr(), r.up.addr(), pairs, ff, clamp_limit, need_sum))
+                        .transpose()?
                 } else {
-                    launch_elem!(self, "geglu_separate", len, |b| {
-                        b.arg(&r.gate).arg(&r.up).arg(&r.hidden).arg(&len);
-                    });
+                    None
+                };
+                if fused_down_q8.is_none() {
+                    if use_swiglu {
+                        launch_elem!(self, "swiglu_separate", len, |b| {
+                            b.arg(&r.gate).arg(&r.up).arg(&r.hidden).arg(&len).arg(&clamp_limit);
+                        });
+                    } else {
+                        launch_elem!(self, "geglu_separate", len, |b| {
+                            b.arg(&r.gate).arg(&r.up).arg(&r.hidden).arg(&len);
+                        });
+                    }
                 }
-                (down_offset, down, ff)
+                (down_offset, down, ff, fused_down_q8)
             }
         };
         if ff > r.max_ff || down.rows != embd {
             bail!("routing GPU: dimensi expert tidak cocok (ff {ff}, down rows {})", down.rows);
         }
         self.launch_matvec_multi(r, base, down_off, down.ggml_type, down.rows, down.cols,
-            &r.hidden, ff as u64, 1, &r.down, embd as u64, n_rows, grouped, None)
+            &r.hidden, ff as u64, 1, &r.down, embd as u64, n_rows, grouped, down_pre_q8)
     }
 
     fn matvec_kernel(t: GgmlType) -> Result<&'static str> {
@@ -1960,6 +2056,36 @@ impl CudaMoeDevice {
             }
             return Ok(true);
         }
+        // Decode / MTP verify (1..=4 rows): quantize `x` once and share across all DP4A segments
+        // (Q/K/V, GDN QKV+Z, etc.) when the combined weight size justifies the ~1.2 us quant launch.
+        let seg_total_rows: u32 = segs.iter().map(|s| s.1).sum();
+        let use_dp4a_seg = match dp4a_mode() {
+            Dp4aMode::Off => false,
+            Dp4aMode::Force => seg_total_rows >= 1024,
+            Dp4aMode::Auto => self.l2_bytes < (24 << 20)
+                && matches!(t, GgmlType::Q4K | GgmlType::Q5K)
+                && seg_total_rows >= 4096,
+        };
+        if (1..=4).contains(&n) && self.has_mma && use_dp4a_seg && (2..=4).contains(&segs.len())
+            && segs.iter().all(|s| s.1 > 0 && Self::mmq8_kind(t, cols, s.0).is_some()
+                && (!matches!(t, GgmlType::Q4K | GgmlType::Q5K) || s.0 % 4 == 0))
+        {
+            let (qname, need_sum) = Self::mmq8_kind(t, cols, segs[0].0).expect("checked above");
+            let (qa, da, sa) = self.quant_q8_rows(xa, x_stride as u64, n as u32, cols, need_sum)?;
+            let kname = format!("mvq_dp4a_{qname}_b{n}");
+            for &(off, rows, ya, ys) in segs {
+                let (offu, ysu) = (off as u64, ys as u64);
+                let cfg = LaunchConfig {
+                    grid_dim: (rows.div_ceil(2 * ROWS_PER_BLOCK).max(1), 1, 1),
+                    block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                launch_k!(self, &kname, cfg, |b| {
+                    b.arg(w).arg(&qa).arg(&da).arg(&sa).arg(&ya).arg(&ysu).arg(&rows).arg(&cols).arg(&offu);
+                });
+            }
+            return Ok(true);
+        }
         if !seg_rows_on() || !(2..=4).contains(&n) || n > MAX_MV_BATCH || n >= MMA_MIN_TOK || !(2..=4).contains(&segs.len())
             || segs.iter().any(|s| s.1 == 0 || s.3 > u32::MAX as usize)
         {
@@ -2050,6 +2176,72 @@ impl CudaMoeDevice {
         Ok((qa, da, sa))
     }
 
+    /// Quantizes `nrows x cols` of `x` into region 0 of `q8_scratch`, AND reserves a non-overlapping
+    /// region 1 of `(mid_rows x mid_cols)` inside the same `q8_scratch` for fused `moe_dp4a_gu` Q8 output.
+    #[allow(clippy::too_many_arguments)]
+    fn quant_q8_rows_with_mid(
+        &self,
+        xa: u64,
+        x_stride: u64,
+        nrows: u32,
+        cols: u32,
+        in_need_sum: bool,
+        mid_rows: u32,
+        mid_cols: u32,
+        mid_need_sum: bool,
+    ) -> Result<((u64, u64, u64), (u64, u64, u64))> {
+        let nq0 = (nrows as usize * cols as usize).div_ceil(4).div_ceil(4) * 4;
+        let nd0 = (nrows as usize * (cols as usize / 32)).div_ceil(4) * 4;
+        let d0_tot = if in_need_sum { nd0 * 2 } else { nd0 };
+        let nq1 = (mid_rows as usize * mid_cols as usize).div_ceil(4).div_ceil(4) * 4;
+        let nd1 = (mid_rows as usize * (mid_cols as usize / 32)).div_ceil(4) * 4;
+        let d1_tot = if mid_need_sum { nd1 * 2 } else { nd1 };
+        let mut g = self.q8_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_none_or(|(q, d)| q.len() < nq0 + nq1 || d.len() < d0_tot + d1_tot) {
+            *g = Some((self.alloc_u32((nq0 + nq1).max(1 << 20))?, self.alloc_f32((d0_tot + d1_tot).max(1 << 18))?));
+        }
+        let (q, d) = g.as_ref().expect("allocated above");
+        let (qa0, da0) = (q.addr(), d.addr());
+        let sa0 = if in_need_sum { da0 + (nd0 * 4) as u64 } else { 0u64 };
+        let qa1 = qa0 + (nq0 * 4) as u64;
+        let da1 = da0 + (d0_tot * 4) as u64;
+        let sa1 = if mid_need_sum { da1 + (nd1 * 4) as u64 } else { 0u64 };
+        let warps = nrows as u64 * (cols / 32) as u64;
+        let blocks = u32::try_from(warps.div_ceil(8)).map_err(|_| anyhow!("quant_q8: terlalu besar"))?;
+        launch_k!(self, "quant_q8_32", cfg1(blocks, 256), |b| {
+            b.arg(&xa).arg(&x_stride).arg(&qa0).arg(&da0).arg(&sa0).arg(&nrows).arg(&cols);
+        });
+        Ok(((qa0, da0, sa0), (qa1, da1, sa1)))
+    }
+
+    /// Fused SwiGLU + Q8_1 quantization directly from `gate` & `up` into `q8_scratch`.
+    fn swiglu_to_q8_rows(
+        &self,
+        gate: u64,
+        up: u64,
+        nrows: u32,
+        cols: u32,
+        limit: f32,
+        need_sum: bool,
+    ) -> Result<(u64, u64, u64)> {
+        let nq = (nrows as usize * cols as usize).div_ceil(4);
+        let nd = nrows as usize * (cols as usize / 32);
+        let need_d = if need_sum { nd * 2 } else { nd };
+        let mut g = self.q8_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_none_or(|(q, d)| q.len() < nq || d.len() < need_d) {
+            *g = Some((self.alloc_u32(nq.max(1 << 20))?, self.alloc_f32(need_d.max(1 << 18))?));
+        }
+        let (q, d) = g.as_ref().expect("allocated above");
+        let (qa, da) = (q.addr(), d.addr());
+        let sa = if need_sum { da + (nd * 4) as u64 } else { 0u64 };
+        let warps = nrows as u64 * (cols / 32) as u64;
+        let blocks = u32::try_from(warps.div_ceil(8)).map_err(|_| anyhow!("swiglu_to_q8: terlalu besar"))?;
+        launch_k!(self, "swiglu_to_q8_32", cfg1(blocks, 256), |b| {
+            b.arg(&gate).arg(&up).arg(&qa).arg(&da).arg(&sa).arg(&nrows).arg(&cols).arg(&limit);
+        });
+        Ok((qa, da, sa))
+    }
+
     /// `y_t = W x_t` for `n` tokens: x_t at `x + t*x_stride`, y_t at `y + t*y_stride` (floats).
     /// Q6_K and dense (F32/F16/BF16) matrices are read once per group of up to `MAX_MV_BATCH`
     /// tokens; other types fall back to one launch per token.
@@ -2111,6 +2303,32 @@ impl CudaMoeDevice {
             let nt = n as u32;
             let (qa, da, sa) = self.quant_q8_rows(xa, x_stride as u64, nt, cols, needs_sum)?;
             return self.launch_mmq8_dense(w, off, t, rows, cols, qa, da, sa, ya, y_stride, nt);
+        }
+        // Decode / MTP verify (1..=4 rows): DP4A int8 matvec (2 rows/warp) for Q4_K/Q5_K on small-L2 GPUs (or forced).
+        let use_dp4a_dense = match dp4a_mode() {
+            Dp4aMode::Off => false,
+            Dp4aMode::Force => rows >= 1024,
+            Dp4aMode::Auto => self.l2_bytes < (24 << 20)
+                && matches!(t, GgmlType::Q4K | GgmlType::Q5K)
+                && rows >= 4096,
+        };
+        if (1..=4).contains(&n) && self.has_mma && use_dp4a_dense
+            && (!matches!(t, GgmlType::Q4K | GgmlType::Q5K) || off % 4 == 0)
+        {
+            if let Some((qname, need_sum)) = Self::mmq8_kind(t, cols, off) {
+                let (qa, da, sa) = self.quant_q8_rows(xa, x_stride as u64, n as u32, cols, need_sum)?;
+                let kname = format!("mvq_dp4a_{qname}_b{n}");
+                let (offu, ysu) = (off as u64, y_stride as u64);
+                let cfg = LaunchConfig {
+                    grid_dim: (rows.div_ceil(2 * ROWS_PER_BLOCK).max(1), 1, 1),
+                    block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                launch_k!(self, &kname, cfg, |b| {
+                    b.arg(w).arg(&qa).arg(&da).arg(&sa).arg(&ya).arg(&ysu).arg(&rows).arg(&cols).arg(&offu);
+                });
+                return Ok(());
+            }
         }
         if let Some(kname) = mma.filter(|_| self.has_mma && n >= MMA_MIN_TOK && xa % 16 == 0 && x_stride % 4 == 0) {
             let f = self.func(kname)?;
@@ -2402,6 +2620,11 @@ impl CudaMoeDevice {
         if guard.as_ref().is_none_or(|b| b.len() < need) {
             *guard = Some(self.alloc_f32(need)?);
         }
+        drop(guard);
+        let mut qg = self.q8_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if qg.is_none() {
+            *qg = Some((self.alloc_u32(1 << 20)?, self.alloc_f32(1 << 18)?));
+        }
         Ok(())
     }
 
@@ -2416,6 +2639,20 @@ impl CudaMoeDevice {
             unsafe { sys::cuStreamBeginCapture_v2(self.stream.cu_stream(), sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED) },
             "cuStreamBeginCapture",
         )
+    }
+
+    /// Replays an already-instantiated CUDA graph for `key` with zero capture/update overhead.
+    /// Returns `Ok(true)` if cached and launched, `Ok(false)` if not yet captured.
+    pub fn launch_cached_graph(&self, key: u64) -> Result<bool> {
+        use cudarc::driver::sys;
+        let graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(exec) = graphs.get(&key) else {
+            return Ok(false);
+        };
+        let st = self.stream.cu_stream();
+        // SAFETY: live exec on this device's stream; caller guarantees every kernel argument is identical.
+        cu_check(unsafe { sys::cuGraphLaunch(exec.0, st) }, "cuGraphLaunch(cached)")?;
+        Ok(true)
     }
 
     /// Ends the capture and runs it: the captured graph updates the instantiated graph stored

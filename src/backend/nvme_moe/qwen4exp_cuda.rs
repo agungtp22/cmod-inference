@@ -70,7 +70,7 @@ mod imp {
 
     const RESIDENT_ALIGN: usize = 256;
     /// Extra per-GPU VRAM assumed for scratch buffers, logits and allocator slack.
-    const SCRATCH_SLACK_BYTES: usize = 256 << 20;
+    const SCRATCH_SLACK_BYTES: usize = 96 << 20;
 
     fn align_up(n: usize, a: usize) -> usize {
         n.div_ceil(a) * a
@@ -314,24 +314,23 @@ mod imp {
             }
         }
 
-        /// Bytes of step buffers per row (all GPUs allocate the same set).
-        fn bytes_per_row(&self, n_layer: usize) -> usize {
-            let f = self.embd * 7
-                + self.hc_dim * 10
-                + self.hc_lr
-                + self.hc
-                + self.qkv_ch * 2
-                + self.d_inner * 4
-                + self.dt_rank * 2
-                + self.q_dim * 5
-                + self.kv_dim * 2
-                + self.n_expert
-                + self.ff_sh * 3
-                + 1
-                + self.idx_q
-                + self.idx_hd * n_layer
-                + self.max_sel;
-            f * 4
+        /// Stream-local phase-union floats per row (`STEP_ROWS` rows; PLE, GDN, QSA, and FFN are
+        /// mutually exclusive within one layer on a single in-order CUDA stream).
+        fn phase_scratch_floats_per_row(&self) -> usize {
+            let ple = self.hc_dim * 6 + self.embd;
+            let gdn = self.qkv_ch * 2 + self.d_inner * 3 + self.dt_rank * 2;
+            let qsa = self.q_dim * 5 + self.kv_dim * 2 + self.idx_q + self.idx_hd + self.max_sel;
+            let ffn = self.n_expert + self.embd * 2 + self.ff_sh * 3 + 1;
+            ple.max(gdn).max(qsa).max(ffn)
+        }
+
+        /// Total bytes of step buffers per GPU (cross-group buffers use `BUF_ROWS`; stream-local
+        /// per-layer buffers use `STEP_ROWS` with phase aliasing, saving ~470 MB per GPU).
+        fn step_buf_bytes(&self) -> usize {
+            let cross_group = (self.embd * 2 + self.hc_dim) * BUF_ROWS;
+            let hc_local = (self.hc_dim * 2 + self.hc_lr + self.embd * 2 + self.hc) * STEP_ROWS;
+            let phase = self.phase_scratch_floats_per_row() * STEP_ROWS;
+            (cross_group + hc_local + phase) * 4
         }
 
         /// Bytes per logits row (output head input, logits, top-k candidates).
@@ -340,50 +339,24 @@ mod imp {
         }
     }
 
-    /// Per-GPU buffers for one forward step: `rows × dim` row-major (row t at `t * dim`).
+    /// Per-GPU buffers for one forward step.
+    /// - `tok_x`, `res_hc`, `ple_emb` hold `BUF_ROWS` (both in-flight groups simultaneously).
+    /// - `hc_*`, `blk_out`, and `phase_scratch` are stream-local to a single layer call (`STEP_ROWS`
+    ///   rows, always starting at offset 0 — improves L2 locality and frees ~470 MB VRAM/GPU so
+    ///   smaller-VRAM faster GPUs like RTX 5080 can host more layers).
     struct StepBufs {
         d: RowDims,
         tok_x: CudaSlice<f32>,
         res_hc: CudaSlice<f32>,
+        ple_emb: CudaSlice<f32>,
         hc_xn: CudaSlice<f32>,
         hc_lo: CudaSlice<f32>,
         hc_gate: CudaSlice<f32>,
         hc_mixed: CudaSlice<f32>,
         hc_inject: CudaSlice<f32>,
-        ple_emb: CudaSlice<f32>,
-        ple_key: CudaSlice<f32>,
-        ple_key_n: CudaSlice<f32>,
-        ple_q_n: CudaSlice<f32>,
-        ple_val: CudaSlice<f32>,
-        ple_gated: CudaSlice<f32>,
-        ple_normed: CudaSlice<f32>,
-        ple_conv_out: CudaSlice<f32>,
-        gdn_qkv: CudaSlice<f32>,
-        gdn_qkv_conv: CudaSlice<f32>,
-        gdn_z: CudaSlice<f32>,
-        gdn_beta: CudaSlice<f32>,
-        gdn_alpha: CudaSlice<f32>,
-        gdn_raw: CudaSlice<f32>,
-        gdn_normed: CudaSlice<f32>,
-        qsa_q_full: CudaSlice<f32>,
-        qsa_q: CudaSlice<f32>,
-        qsa_gate: CudaSlice<f32>,
-        qsa_k: CudaSlice<f32>,
-        qsa_v: CudaSlice<f32>,
-        qsa_attn_tmp: CudaSlice<f32>,
         blk_out: CudaSlice<f32>,
-        router_logits: CudaSlice<f32>,
-        moe_out: CudaSlice<f32>,
-        sh_gate: CudaSlice<f32>,
-        sh_up: CudaSlice<f32>,
-        sh_mid: CudaSlice<f32>,
-        sh_down: CudaSlice<f32>,
-        sh_scalar: CudaSlice<f32>,
-        idx_q: CudaSlice<f32>,
-        /// Indexer keys per global layer: `[n_layer × BUF_ROWS × head_dim]`, so keys of layers
-        /// that attend densely can be read back once at the end of the step.
-        idx_k: CudaSlice<f32>,
-        idx_sel: CudaSlice<u32>,
+        /// Aliased pool for mutually-exclusive per-layer phases (PLE | GDN | QSA+indexer | FFN+shexp).
+        phase_scratch: CudaSlice<f32>,
         /// Output head (used on the last GPU): input rows, logits and top-k for `logit_rows` rows.
         out_x: CudaSlice<f32>,
         logits: CudaSlice<f32>,
@@ -394,53 +367,24 @@ mod imp {
     }
 
     impl StepBufs {
-        fn new(m: &CudaMoeDevice, hp: &Qwen4Hparams, n_layer: usize, logit_rows: usize) -> Result<Self> {
+        fn new(m: &CudaMoeDevice, hp: &Qwen4Hparams, _n_layer: usize, logit_rows: usize) -> Result<Self> {
             let d = RowDims::new(hp);
-            let r = BUF_ROWS;
-            let f = |n: usize| m.alloc_f32(n * r);
+            let fb = |n: usize| m.alloc_f32(n * BUF_ROWS);
+            let fs = |n: usize| m.alloc_f32(n * STEP_ROWS);
             let lr = logit_rows.max(1);
             let cand = logits_topk_cand_len(d.n_vocab as u32);
             Ok(Self {
                 d,
-                tok_x: f(d.embd)?,
-                res_hc: f(d.hc_dim)?,
-                hc_xn: f(d.hc_dim)?,
-                hc_lo: f(d.hc_lr)?,
-                hc_gate: f(d.hc_dim)?,
-                hc_mixed: f(d.embd)?,
-                hc_inject: f(d.hc)?,
-                ple_emb: f(d.embd)?,
-                ple_key: f(d.hc_dim)?,
-                ple_key_n: f(d.hc_dim)?,
-                ple_q_n: f(d.hc_dim)?,
-                ple_val: f(d.embd)?,
-                ple_gated: f(d.hc_dim)?,
-                ple_normed: f(d.hc_dim)?,
-                ple_conv_out: f(d.hc_dim)?,
-                gdn_qkv: f(d.qkv_ch)?,
-                gdn_qkv_conv: f(d.qkv_ch)?,
-                gdn_z: f(d.d_inner)?,
-                gdn_beta: f(d.dt_rank)?,
-                gdn_alpha: f(d.dt_rank)?,
-                gdn_raw: f(d.d_inner)?,
-                gdn_normed: f(d.d_inner)?,
-                qsa_q_full: f(d.q_dim * 2)?,
-                qsa_q: f(d.q_dim)?,
-                qsa_gate: f(d.q_dim)?,
-                qsa_k: f(d.kv_dim)?,
-                qsa_v: f(d.kv_dim)?,
-                qsa_attn_tmp: f(d.q_dim)?,
-                blk_out: f(d.embd)?,
-                router_logits: f(d.n_expert)?,
-                moe_out: f(d.embd)?,
-                sh_gate: f(d.ff_sh)?,
-                sh_up: f(d.ff_sh)?,
-                sh_mid: f(d.ff_sh)?,
-                sh_down: f(d.embd)?,
-                sh_scalar: f(1)?,
-                idx_q: f(d.idx_q)?,
-                idx_k: m.alloc_f32(n_layer * r * d.idx_hd)?,
-                idx_sel: m.alloc_u32(r * d.max_sel)?,
+                tok_x: fb(d.embd)?,
+                res_hc: fb(d.hc_dim)?,
+                ple_emb: fb(d.embd)?,
+                hc_xn: fs(d.hc_dim)?,
+                hc_lo: fs(d.hc_lr)?,
+                hc_gate: fs(d.hc_dim)?,
+                hc_mixed: fs(d.embd)?,
+                hc_inject: fs(d.hc)?,
+                blk_out: fs(d.embd)?,
+                phase_scratch: fs(d.phase_scratch_floats_per_row())?,
                 out_x: m.alloc_f32(lr * d.embd)?,
                 logits: m.alloc_f32(lr * d.n_vocab)?,
                 topk_cand_v: m.alloc_f32(lr * cand)?,
@@ -502,9 +446,9 @@ mod imp {
     }
 
     impl StepView {
-        /// Indexer keys of global layer `l` (rows from this view's `r0`).
-        fn idx_k_layer(&self, l: usize) -> At {
-            At(self.idx_k.0 + (l * BUF_ROWS * self.d.idx_hd * 4) as u64)
+        /// Indexer keys of the active QSA layer (stream-local to `encode_indexer_rows`).
+        fn idx_k_layer(&self, _l: usize) -> At {
+            self.idx_k
         }
     }
 
@@ -512,47 +456,92 @@ mod imp {
         fn view(&self, r0: usize) -> StepView {
             let d = self.d;
             let v = |b: &CudaSlice<f32>, dim: usize| at(b, r0 * dim);
+            let s0 = |b: &CudaSlice<f32>| At(b.addr());
+            let pool = self.phase_scratch.addr();
+            let sub = |off_rows: &mut usize, dim: usize| -> At {
+                let a = At(pool + (*off_rows * STEP_ROWS * 4) as u64);
+                *off_rows += dim;
+                a
+            };
+            // Phase 0 (PLE): mutually exclusive with GDN, QSA, and FFN.
+            let mut p = 0usize;
+            let ple_key = sub(&mut p, d.hc_dim);
+            let ple_key_n = sub(&mut p, d.hc_dim);
+            let ple_q_n = sub(&mut p, d.hc_dim);
+            let ple_val = sub(&mut p, d.embd);
+            let ple_gated = sub(&mut p, d.hc_dim);
+            let ple_normed = sub(&mut p, d.hc_dim);
+            let ple_conv_out = sub(&mut p, d.hc_dim);
+            // Phase 2a (GDN): mutually exclusive with PLE, QSA, and FFN.
+            let mut g = 0usize;
+            let gdn_qkv = sub(&mut g, d.qkv_ch);
+            let gdn_qkv_conv = sub(&mut g, d.qkv_ch);
+            let gdn_z = sub(&mut g, d.d_inner);
+            let gdn_beta = sub(&mut g, d.dt_rank);
+            let gdn_alpha = sub(&mut g, d.dt_rank);
+            let gdn_raw = sub(&mut g, d.d_inner);
+            let gdn_normed = sub(&mut g, d.d_inner);
+            // Phase 2b (QSA + indexer): mutually exclusive with PLE, GDN, and FFN.
+            let mut q = 0usize;
+            let qsa_q_full = sub(&mut q, 2 * d.q_dim);
+            let qsa_q = sub(&mut q, d.q_dim);
+            let qsa_gate = sub(&mut q, d.q_dim);
+            let qsa_k = sub(&mut q, d.kv_dim);
+            let qsa_v = sub(&mut q, d.kv_dim);
+            let qsa_attn_tmp = sub(&mut q, d.q_dim);
+            let idx_q = sub(&mut q, d.idx_q);
+            let idx_k = sub(&mut q, d.idx_hd);
+            let idx_sel = sub(&mut q, d.max_sel);
+            // Phase 4 (FFN / router / shared expert): mutually exclusive with PLE, GDN, and QSA.
+            let mut f = 0usize;
+            let router_logits = sub(&mut f, d.n_expert);
+            let moe_out = sub(&mut f, d.embd);
+            let sh_gate = sub(&mut f, d.ff_sh);
+            let sh_up = sub(&mut f, d.ff_sh);
+            let sh_mid = sub(&mut f, d.ff_sh);
+            let sh_down = sub(&mut f, d.embd);
+            let sh_scalar = sub(&mut f, 1);
             StepView {
                 d,
                 tok_x: v(&self.tok_x, d.embd),
                 res_hc: v(&self.res_hc, d.hc_dim),
-                hc_xn: v(&self.hc_xn, d.hc_dim),
-                hc_lo: v(&self.hc_lo, d.hc_lr),
-                hc_gate: v(&self.hc_gate, d.hc_dim),
-                hc_mixed: v(&self.hc_mixed, d.embd),
-                hc_inject: v(&self.hc_inject, d.hc),
+                hc_xn: s0(&self.hc_xn),
+                hc_lo: s0(&self.hc_lo),
+                hc_gate: s0(&self.hc_gate),
+                hc_mixed: s0(&self.hc_mixed),
+                hc_inject: s0(&self.hc_inject),
                 ple_emb: v(&self.ple_emb, d.embd),
-                ple_key: v(&self.ple_key, d.hc_dim),
-                ple_key_n: v(&self.ple_key_n, d.hc_dim),
-                ple_q_n: v(&self.ple_q_n, d.hc_dim),
-                ple_val: v(&self.ple_val, d.embd),
-                ple_gated: v(&self.ple_gated, d.hc_dim),
-                ple_normed: v(&self.ple_normed, d.hc_dim),
-                ple_conv_out: v(&self.ple_conv_out, d.hc_dim),
-                gdn_qkv: v(&self.gdn_qkv, d.qkv_ch),
-                gdn_qkv_conv: v(&self.gdn_qkv_conv, d.qkv_ch),
-                gdn_z: v(&self.gdn_z, d.d_inner),
-                gdn_beta: v(&self.gdn_beta, d.dt_rank),
-                gdn_alpha: v(&self.gdn_alpha, d.dt_rank),
-                gdn_raw: v(&self.gdn_raw, d.d_inner),
-                gdn_normed: v(&self.gdn_normed, d.d_inner),
-                qsa_q_full: v(&self.qsa_q_full, 2 * d.q_dim),
-                qsa_q: v(&self.qsa_q, d.q_dim),
-                qsa_gate: v(&self.qsa_gate, d.q_dim),
-                qsa_k: v(&self.qsa_k, d.kv_dim),
-                qsa_v: v(&self.qsa_v, d.kv_dim),
-                qsa_attn_tmp: v(&self.qsa_attn_tmp, d.q_dim),
-                blk_out: v(&self.blk_out, d.embd),
-                router_logits: v(&self.router_logits, d.n_expert),
-                moe_out: v(&self.moe_out, d.embd),
-                sh_gate: v(&self.sh_gate, d.ff_sh),
-                sh_up: v(&self.sh_up, d.ff_sh),
-                sh_mid: v(&self.sh_mid, d.ff_sh),
-                sh_down: v(&self.sh_down, d.embd),
-                sh_scalar: v(&self.sh_scalar, 1),
-                idx_q: v(&self.idx_q, d.idx_q),
-                idx_k: v(&self.idx_k, d.idx_hd),
-                idx_sel: at(&self.idx_sel, r0 * d.max_sel),
+                ple_key,
+                ple_key_n,
+                ple_q_n,
+                ple_val,
+                ple_gated,
+                ple_normed,
+                ple_conv_out,
+                gdn_qkv,
+                gdn_qkv_conv,
+                gdn_z,
+                gdn_beta,
+                gdn_alpha,
+                gdn_raw,
+                gdn_normed,
+                qsa_q_full,
+                qsa_q,
+                qsa_gate,
+                qsa_k,
+                qsa_v,
+                qsa_attn_tmp,
+                blk_out: s0(&self.blk_out),
+                router_logits,
+                moe_out,
+                sh_gate,
+                sh_up,
+                sh_mid,
+                sh_down,
+                sh_scalar,
+                idx_q,
+                idx_k,
+                idx_sel,
             }
         }
     }
@@ -1016,7 +1005,7 @@ mod imp {
         total += n_slots * (qsa_layers * idx_per_layer + gdn_layers * n_copies * (gdn_per_layer + ple_per_layer));
         // Step buffers (all GPUs) and GPU-routing scratch for STEP_ROWS tokens.
         let d = RowDims::new(hp);
-        total += BUF_ROWS * d.bytes_per_row(plan.block_count + 1) + N_GROUPS * logit_rows * d.bytes_per_logits_row();
+        total += d.step_buf_bytes() + N_GROUPS * logit_rows * d.bytes_per_logits_row();
         total += STEP_ROWS * plan.expert_used_count * (4 * plan.expert_ffn_length + hp.n_embd as usize + 2) * 4;
         let size_of = |n: &str| plan.tensors.get(n).map(|t| t.byte_len as usize).unwrap_or(0);
         if is_first {
@@ -1046,8 +1035,7 @@ mod imp {
             if t.name == "token_embd.weight" || t.name == "output.weight" {
                 continue;
             }
-            let widen = if t.ggml_type == GgmlType::Q8_0 && t.dims.len() == 2 { 2 } else { 1 };
-            total += t.byte_len as usize * widen + RESIDENT_ALIGN;
+            total += t.byte_len as usize + RESIDENT_ALIGN;
         }
         let idx = hp.indexer.map_or(0, |ip| (ip.kpool + ip.max_blocks(hp.max_ctx)) * ip.head_dim * 2);
         total += kv_pool_bytes_for(hp, kv_q8) + n_slots * idx;
@@ -1875,7 +1863,9 @@ mod imp {
                         "nextn.hc_head_down.weight",
                         "nextn.hc_head_up.weight",
                     ];
-                    let (layer, ex) = load_layer(ml, mtp_gpu, &mt, &files, &extra, true)?;
+                    // Keep MTP Q8_0 matrices native (uses native Q8_0 decode/hc_up_mix/mmq8_q8_0,
+                    // halving MTP dense bandwidth and VRAM compared to F16 widening).
+                    let (layer, ex) = load_layer(ml, mtp_gpu, &mt, &files, &extra, false)?;
                     if !matches!(layer.attn, LayerAttnKind::Qsa { .. }) || layer.ple.is_some() {
                         bail!("blok MTP blk.{ml} bukan layer attention tanpa PLE");
                     }
@@ -3464,23 +3454,111 @@ mod imp {
             g0.dev.hc_init_rows(&v0.tok_x, &v0.res_hc, hp.n_embd, hp.hc, nm as u32)?;
 
             cur = inner.first_gpu;
-            for l in 0..n_layer {
+            let ri_slice = &ri[t0..t1];
+            let sprof = stage_prof_on();
+            let t_sprof0 = if sprof {
+                inner.gpus[cur].dev.synchronize()?;
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let mut sprof_gpu_ms = [0.0f64; 4];
+            let mut sprof_hop_ms = 0.0f64;
+            let mut t_stage = t_sprof0;
+            // Single-sequence decode/verify steps: contiguous GDN layer runs on one GPU have zero
+            // dependence on token position, so we capture each run once per (l0, l1, slot, cur, r0, nm)
+            // and replay with a single `cuGraphLaunch` (eliminates 30 captures + 30 graph updates/step!).
+            let gdn_replay_slot = (gdn_cached_graph_on()
+                && graphs_ok()
+                && nm <= graph_max_rows()
+                && !mrows.is_empty()
+                && mrows.iter().all(|r| r.slot == mrows[0].slot)
+                && slots[mrows[0].slot].mm.is_none()
+                && ri_slice.iter().enumerate().all(|(i, &v)| v == i))
+            .then_some(mrows[0].slot);
+            let mut l = 0usize;
+            while l < n_layer {
                 let layer = &inner.layers[l];
                 if layer.gpu != cur {
-                    hop_rows(inner, cur, layer.gpu, r0, nm)?;
-                    cur = layer.gpu;
+                    if let Some(ts) = t_stage {
+                        inner.gpus[cur].dev.synchronize()?;
+                        if cur < 4 { sprof_gpu_ms[cur] += ts.elapsed().as_secs_f64() * 1e3; }
+                        let th = Instant::now();
+                        hop_rows(inner, cur, layer.gpu, r0, nm)?;
+                        inner.gpus[layer.gpu].dev.synchronize()?;
+                        sprof_hop_ms += th.elapsed().as_secs_f64() * 1e3;
+                        cur = layer.gpu;
+                        t_stage = Some(Instant::now());
+                    } else {
+                        hop_rows(inner, cur, layer.gpu, r0, nm)?;
+                        cur = layer.gpu;
+                    }
                 }
-                run_layer(inner, layer, mrows, &ri[t0..t1], r0, slots, host)?;
+                if let Some(slot0) = gdn_replay_slot {
+                    let g = &inner.gpus[cur];
+                    let is_gdn_routed = |idx: usize| -> bool {
+                        let ly = &inner.layers[idx];
+                        ly.gpu == cur
+                            && matches!(ly.attn, LayerAttnKind::Gdn { .. })
+                            && g.routed.as_ref().is_some_and(|r| r.has_layer(ly.layer_idx))
+                    };
+                    if is_gdn_routed(l) {
+                        let l0 = l;
+                        let mut l1 = l + 1;
+                        while l1 < n_layer && is_gdn_routed(l1) {
+                            l1 += 1;
+                        }
+                        let st_cur = slots[slot0].cur;
+                        let key = (3u64 << 60)
+                            | ((l0 as u64) << 48)
+                            | ((l1 as u64) << 40)
+                            | ((slot0 as u64) << 32)
+                            | ((st_cur as u64) << 24)
+                            | ((r0 as u64) << 8)
+                            | (nm as u64);
+                        if !g.dev.launch_cached_graph(key)? {
+                            g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
+                            g.dev.capture_begin()?;
+                            let mut cap_res = Ok(());
+                            for li in l0..l1 {
+                                if let Err(e) = encode_layer_rows(inner, &inner.layers[li], mrows, ri_slice, r0, slots, host) {
+                                    cap_res = Err(e);
+                                    break;
+                                }
+                            }
+                            match cap_res {
+                                Ok(()) => g.dev.capture_end_launch(key)?,
+                                Err(e) => {
+                                    g.dev.capture_abort();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        l = l1;
+                        continue;
+                    }
+                }
+                run_layer(inner, layer, mrows, ri_slice, r0, slots, host)?;
+                l += 1;
             }
 
+            if let Some(ts) = t_stage {
+                inner.gpus[cur].dev.synchronize()?;
+                if cur < 4 { sprof_gpu_ms[cur] += ts.elapsed().as_secs_f64() * 1e3; }
+            }
             // Output head for the rows that need logits (numbered across the group's step)
             if n_l == 0 {
+                if sprof {
+                    info!(nm, gpu0_ms = format!("{:.2}", sprof_gpu_ms[0]), gpu1_ms = format!("{:.2}", sprof_gpu_ms[1]),
+                          hop_ms = format!("{:.2}", sprof_hop_ms), "stage_prof(no_head)");
+                }
                 continue;
             }
             if cur != inner.last_gpu {
                 hop_rows(inner, cur, inner.last_gpu, r0, nm)?;
                 cur = inner.last_gpu;
             }
+            let t_head = sprof.then(Instant::now);
             let gl = &inner.gpus[inner.last_gpu];
             let (m, b) = (&gl.dev, &gl.bufs);
             let v = b.view(r0);
@@ -3512,6 +3590,12 @@ mod imp {
                     &row(&b.topk_v, j, LOGITS_TOPK),
                     &row(&b.topk_i, j, LOGITS_TOPK),
                 )?;
+            }
+            if let Some(th) = t_head {
+                m.synchronize()?;
+                let head_ms = th.elapsed().as_secs_f64() * 1e3;
+                info!(nm, n_l, stage0_ms = format!("{:.2}", sprof_gpu_ms[0]), stage1_ms = format!("{:.2}", sprof_gpu_ms[1]),
+                      hop_ms = format!("{:.2}", sprof_hop_ms), head_ms = format!("{:.2}", head_ms), "stage_prof");
             }
             l_base += n_l;
         }
@@ -3557,6 +3641,16 @@ mod imp {
     fn stage_graph_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("CMOD_STAGE_GRAPH").is_ok_and(|v| v == "1"))
+    }
+    fn stage_prof_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_QWEN4_STAGE_PROF").is_ok_and(|v| v == "1"))
+    }
+    /// Replays invariant contiguous GDN layer runs via cached CUDA graphs with zero capture/update
+    /// (`CMOD_GDN_CACHED_GRAPH=0`: off; default on).
+    fn gdn_cached_graph_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_GDN_CACHED_GRAPH").map_or(true, |v| v != "0"))
     }
     /// Captures the 1-layer `mtp_pass` (prep + MTP block + head + topk) as one CUDA graph
     /// (`CMOD_MTP_GRAPH=0`: off; default on).
