@@ -209,15 +209,16 @@ pub async fn generate(
     let seed = req.seed.unwrap_or_else(rand_seed);
 
     let _permit = s
-        .images
-        .gate
+        .sidecar_gate
         .acquire()
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
     s.audio.free_gpu_if_enabled().await;
 
     let t0 = Instant::now();
-    let png = run_comfy_flux3(base, &s.images, prompt, width, height, steps, seed).await?;
+    let res = run_comfy_flux3(base, &s.images, prompt, width, height, steps, seed).await;
+    crate::video::free_comfy_gpu(base).await;
+    let png = res?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
 
     tokio::fs::create_dir_all(&s.images.images_dir)

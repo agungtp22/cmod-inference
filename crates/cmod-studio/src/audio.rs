@@ -59,7 +59,7 @@ impl AudioConfig {
             return;
         };
         if let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(15))
             .build()
         {
             let _ = client.post(format!("{base}/free")).send().await;
@@ -159,11 +159,13 @@ pub async fn generate(
     };
 
     let _permit = s
-        .audio
-        .gate
+        .sidecar_gate
         .acquire()
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
+    if let Some(comfy) = s.video.comfy_url.as_deref().or(s.images.comfy_url.as_deref()) {
+        crate::video::free_comfy_gpu(comfy).await;
+    }
 
     let client = reqwest::Client::builder()
         .timeout(SYNTH_TIMEOUT)

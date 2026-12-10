@@ -62,6 +62,8 @@ pub struct Studio {
     images: images::ImageConfig,
     audio: audio::AudioConfig,
     video: video::VideoConfig,
+    /// Shared single-permit gate for GPU 1 sidecars (images, audio, video) to prevent VRAM OOM.
+    sidecar_gate: Arc<tokio::sync::Semaphore>,
     ocr: Arc<ocr::OcrEngine>,
     login: Option<login::Login>,
 }
@@ -130,7 +132,8 @@ fn build(cfg: StudioConfig) -> Studio {
     let audio = audio::AudioConfig::from_env(&data_dir);
     let video = video::VideoConfig::from_env(&data_dir);
     let ocr = Arc::new(ocr::OcrEngine::new(ocr::OcrConfig::from_env(&data_dir)));
-    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, video, ocr, login }
+    let sidecar_gate = Arc::new(tokio::sync::Semaphore::new(1));
+    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, video, sidecar_gate, ocr, login }
 }
 
 #[cfg(test)]
@@ -216,6 +219,7 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         })
     }
@@ -317,6 +321,7 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -536,6 +541,7 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust", "max_results": 1}))).await;
@@ -555,6 +561,7 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -568,6 +575,7 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
         let (s, _) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -589,6 +597,7 @@ mod tests {
             audio: Default::default(),
             video: Default::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -783,6 +792,7 @@ mod tests {
             audio: Default::default(),
             video: Default::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -925,6 +935,7 @@ mod tests {
             audio: Default::default(),
             video: Default::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
         let (st, info) = call(&app, "GET", "/studio/v1/images/status", None, None).await;

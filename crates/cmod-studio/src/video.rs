@@ -138,6 +138,19 @@ fn new_video_filename() -> String {
     format!("vid-{ns:016x}{seq:08x}.mp4")
 }
 
+pub async fn free_comfy_gpu(base: &str) {
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        let _ = client
+            .post(format!("{base}/free"))
+            .json(&json!({ "unload_models": true, "free_memory": true }))
+            .send()
+            .await;
+    }
+}
+
 pub async fn status(State(s): State<Arc<Studio>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     s.tenant(&headers)?;
     Ok(Json(json!({
@@ -184,8 +197,7 @@ pub async fn generate(
     let seed = req.seed.unwrap_or_else(rand_seed);
 
     let _permit = s
-        .video
-        .gate
+        .sidecar_gate
         .acquire()
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
@@ -235,7 +247,7 @@ pub async fn generate(
         "batch_size": 1,
     });
     let mut workflow = json!({
-        "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "default" } },
+        "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "fp8_e4m3fn" } },
         "102": { "class_type": "CLIPLoader", "inputs": { "clip_name": s.video.clip, "type": "wan", "device": "cpu" } },
         "103": { "class_type": "VAELoader", "inputs": { "vae_name": s.video.vae } },
         "104": { "class_type": "ModelSamplingSD3", "inputs": { "model": ["101", 0], "shift": 8.0 } },
@@ -321,6 +333,7 @@ pub async fn generate(
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "upstream_error", format!("video read error: {e}")))?;
 
+    free_comfy_gpu(base).await;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     tokio::fs::create_dir_all(&s.video.videos_dir)
         .await
@@ -495,11 +508,11 @@ pub async fn compose(
         .map(str::to_string);
 
     let _permit = s
-        .video
-        .gate
+        .sidecar_gate
         .acquire()
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
+    free_comfy_gpu(comfy_base).await;
 
     let t0 = Instant::now();
     let tmp_dir = std::env::temp_dir().join(format!("cmod-compose-{}", rand_seed()));
@@ -558,6 +571,8 @@ pub async fn compose(
                 s.audio.free_gpu_if_enabled().await;
             }
         }
+        // Always ensure TTS VRAM is freed before ComfyUI starts (even when narration is absent).
+        s.audio.free_gpu_if_enabled().await;
 
         let target_total_s = if audio_dur_s > 0.5 {
             (audio_dur_s + 0.4).max(scenes.len() as f64 * 2.5)
@@ -582,7 +597,7 @@ pub async fn compose(
             for (idx, prompt) in scenes.iter().enumerate() {
                 let seed = base_seed.wrapping_add(idx as u64) & 0x001F_FFFF_FFFF_FFFF;
                 let wf = json!({
-                    "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "default" } },
+                    "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "fp8_e4m3fn" } },
                     "102": { "class_type": "CLIPLoader", "inputs": { "clip_name": s.video.clip, "type": "wan", "device": "cpu" } },
                     "103": { "class_type": "VAELoader", "inputs": { "vae_name": s.video.vae } },
                     "104": { "class_type": "ModelSamplingSD3", "inputs": { "model": ["101", 0], "shift": 8.0 } },
@@ -716,6 +731,7 @@ pub async fn compose(
     }
     .await;
 
+    free_comfy_gpu(comfy_base).await;
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     result
 }
