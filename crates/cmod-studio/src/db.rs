@@ -684,6 +684,7 @@ impl Db {
         tz_offset_min: i64,
         hourly: bool,
         recent_limit: usize,
+        recent_offset: usize,
     ) -> Result<UsageAnalytics> {
         let conn = self.conn();
         let tz_sec = tz_offset_min.clamp(-720, 840) * 60;
@@ -820,10 +821,10 @@ impl Db {
              FROM usage_events
              WHERE tenant = ?1 AND ts >= ?2
              ORDER BY ts DESC, id DESC
-             LIMIT ?3",
+             LIMIT ?3 OFFSET ?4",
         )?;
         let recent = st_rec
-            .query_map(params![tenant, since_ts, recent_limit as i64], |r| {
+            .query_map(params![tenant, since_ts, recent_limit as i64, recent_offset as i64], |r| {
                 let out_tok: i64 = r.get(8)?;
                 let dur: i64 = r.get(9)?;
                 let ttft: i64 = r.get(10)?;
@@ -1122,7 +1123,7 @@ mod tests {
         })
         .unwrap();
 
-        let a = db.usage_analytics("u_alice", 0, 0, false, 10).unwrap();
+        let a = db.usage_analytics("u_alice", 0, 0, false, 10, 0).unwrap();
         assert_eq!(a.totals.requests, 2);
         assert_eq!(a.totals.input_tokens, 3000);
         assert_eq!(a.totals.cached_tokens, 2000);
@@ -1140,7 +1141,7 @@ mod tests {
         assert_eq!(a.recent.len(), 2);
         assert_eq!(a.recent[0].via, "api_key"); // newest first
 
-        let b = db.usage_analytics("u_bob", 0, 0, true, 10).unwrap();
+        let b = db.usage_analytics("u_bob", 0, 0, true, 10, 0).unwrap();
         assert_eq!(b.totals.requests, 1);
         assert_eq!(b.totals.input_tokens, 99_999);
         assert_eq!(b.by_model[0].model, "other-model");

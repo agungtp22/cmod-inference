@@ -1482,7 +1482,14 @@ Cara mengganti kata sandi akun saya</textarea>
           <div class="card">
             <div class="toolbar">
               <div class="card-h">Recent requests</div>
-              <span class="mono" style="font-size:11.5px;color:var(--muted)" id="usage-recent-meta"></span>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <span class="mono" style="font-size:11.5px;color:var(--muted)" id="usage-recent-meta"></span>
+                <select id="usage-page-size" class="btn sm" style="padding:4px 8px;font-size:12px" title="Rows per page">
+                  <option value="25">25 / page</option>
+                  <option value="50" selected>50 / page</option>
+                  <option value="100">100 / page</option>
+                </select>
+              </div>
             </div>
             <div style="overflow-x:auto">
               <table class="data">
@@ -1497,6 +1504,15 @@ Cara mengganti kata sandi akun saya</textarea>
                   <tr><td colspan="9" class="muted">No requests recorded yet. Send a chat message or API call to start tracking.</td></tr>
                 </tbody>
               </table>
+            </div>
+            <div id="usage-pager" style="display:none;align-items:center;justify-content:space-between;gap:10px;padding:10px 4px 2px;flex-wrap:wrap">
+              <span class="mono" style="font-size:12px;color:var(--muted)" id="usage-page-info"></span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button id="usage-first-btn" class="btn sm" type="button">« First</button>
+                <button id="usage-prev-btn" class="btn sm" type="button">‹ Prev</button>
+                <button id="usage-next-btn" class="btn sm" type="button">Next ›</button>
+                <button id="usage-last-btn" class="btn sm" type="button">Last »</button>
+              </div>
             </div>
           </div>
         </div>
@@ -6144,7 +6160,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ═════════════════════════════ Usage analytics ═════════════════════════════
-const usageState = { range: '30d', data: null, loading: false };
+const usageState = { range: '30d', page: 1, pageSize: 50, data: null, loading: false };
 function fmtTok(n) {
   n = Number(n) || 0;
   if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
@@ -6394,10 +6410,27 @@ function renderUsage(data) {
     }
   }
 
-  // Recent requests
+  // Recent requests + pagination
   const recBody = $('usage-recent-body');
   const recent = data.recent || [];
-  $('usage-recent-meta').textContent = recent.length ? `showing latest ${recent.length} of ${fmtInt(t.requests)}` : '';
+  const totalReqs = t.requests || 0;
+  const pageSize = usageState.pageSize || 50;
+  const totalPages = Math.max(1, Math.ceil(totalReqs / pageSize));
+  if (usageState.page > totalPages) usageState.page = totalPages;
+  const startIdx = totalReqs > 0 ? (usageState.page - 1) * pageSize + 1 : 0;
+  const endIdx = totalReqs > 0 ? Math.min(totalReqs, startIdx + recent.length - 1) : 0;
+  $('usage-recent-meta').textContent = recent.length
+    ? `showing ${fmtInt(startIdx)}–${fmtInt(endIdx)} of ${fmtInt(totalReqs)}`
+    : (totalReqs > 0 ? `0 of ${fmtInt(totalReqs)}` : '');
+  const pager = $('usage-pager');
+  if (pager) {
+    pager.style.display = totalReqs > pageSize ? 'flex' : 'none';
+    $('usage-page-info').textContent = `Page ${fmtInt(usageState.page)} of ${fmtInt(totalPages)}`;
+    $('usage-first-btn').disabled = usageState.page <= 1;
+    $('usage-prev-btn').disabled = usageState.page <= 1;
+    $('usage-next-btn').disabled = usageState.page >= totalPages;
+    $('usage-last-btn').disabled = usageState.page >= totalPages;
+  }
   recBody.replaceChildren();
   if (!recent.length) {
     const tr = el('tr');
@@ -6438,7 +6471,8 @@ async function loadUsage() {
   usageState.loading = true;
   try {
     const tz = -new Date().getTimezoneOffset();
-    const data = await studioFetch('GET', `/studio/v1/usage?range=${encodeURIComponent(usageState.range)}&tz=${tz}&limit=100`);
+    const offset = Math.max(0, (usageState.page - 1) * usageState.pageSize);
+    const data = await studioFetch('GET', `/studio/v1/usage?range=${encodeURIComponent(usageState.range)}&tz=${tz}&limit=${usageState.pageSize}&offset=${offset}`);
     renderUsage(data);
   } catch (e) {
     if (e.status === 401) {
@@ -6484,8 +6518,24 @@ function exportUsageCsv() {
 }
 segBind('usage-range', 'r', (r) => {
   usageState.range = r;
+  usageState.page = 1;
   segSet('usage-range', r, 'r');
   loadUsage();
+});
+$('usage-page-size')?.addEventListener('change', (e) => {
+  usageState.pageSize = Number(e.target.value) || 50;
+  usageState.page = 1;
+  loadUsage();
+});
+$('usage-first-btn')?.addEventListener('click', () => { if (usageState.page > 1) { usageState.page = 1; loadUsage(); } });
+$('usage-prev-btn')?.addEventListener('click', () => { if (usageState.page > 1) { usageState.page -= 1; loadUsage(); } });
+$('usage-next-btn')?.addEventListener('click', () => {
+  const totalPages = Math.max(1, Math.ceil((usageState.data?.totals?.requests || 0) / usageState.pageSize));
+  if (usageState.page < totalPages) { usageState.page += 1; loadUsage(); }
+});
+$('usage-last-btn')?.addEventListener('click', () => {
+  const totalPages = Math.max(1, Math.ceil((usageState.data?.totals?.requests || 0) / usageState.pageSize));
+  if (usageState.page < totalPages) { usageState.page = totalPages; loadUsage(); }
 });
 $('usage-refresh-btn').addEventListener('click', loadUsage);
 $('usage-csv-btn').addEventListener('click', exportUsageCsv);

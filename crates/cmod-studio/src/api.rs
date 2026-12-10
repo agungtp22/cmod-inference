@@ -254,9 +254,10 @@ pub struct UsageQuery {
     /// Minutes east of UTC (e.g. 420 for WIB) for chart bucket grouping.
     tz: Option<i64>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
-/// GET /studio/v1/usage?range=24h|7d|30d|all&tz=420&limit=50
+/// GET /studio/v1/usage?range=24h|7d|30d|all&tz=420&limit=50&offset=0
 /// Returns token & latency analytics strictly scoped to the caller's own account/tenant.
 pub async fn get_usage(
     State(s): State<Arc<Studio>>,
@@ -276,18 +277,21 @@ pub async fn get_usage(
     };
     let tz = q.tz.unwrap_or(0).clamp(-720, 840);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).min(1_000_000);
     let user = headers
         .get(crate::login::USER_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
     let analytics = s
-        .run(&headers, move |db, t| db.usage_analytics(t, since_ts, tz, hourly, limit))
+        .run(&headers, move |db, t| db.usage_analytics(t, since_ts, tz, hourly, limit, offset))
         .await?;
     Ok(Json(json!({
         "range": norm_range,
         "hourly": hourly,
         "user": user,
+        "limit": limit,
+        "offset": offset,
         "totals": analytics.totals,
         "series": analytics.series,
         "by_source": analytics.by_source,
