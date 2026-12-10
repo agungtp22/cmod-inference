@@ -180,7 +180,7 @@ pub async fn generate(
 
     let (width, height) = parse_size(req.size.as_deref());
     let length = duration_to_frames(req.duration);
-    let steps = req.steps.unwrap_or(20).clamp(6, 40);
+    let steps = req.steps.unwrap_or(28).clamp(8, 40);
     let seed = req.seed.unwrap_or_else(rand_seed);
 
     let _permit = s
@@ -235,7 +235,7 @@ pub async fn generate(
         "batch_size": 1,
     });
     let mut workflow = json!({
-        "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "fp8_e4m3fn" } },
+        "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "default" } },
         "102": { "class_type": "CLIPLoader", "inputs": { "clip_name": s.video.clip, "type": "wan", "device": "cpu" } },
         "103": { "class_type": "VAELoader", "inputs": { "vae_name": s.video.vae } },
         "104": { "class_type": "ModelSamplingSD3", "inputs": { "model": ["101", 0], "shift": 8.0 } },
@@ -457,10 +457,10 @@ pub async fn compose(
     let mode = req
         .mode
         .as_deref()
-        .unwrap_or("storyboard")
+        .unwrap_or("video")
         .trim()
         .to_ascii_lowercase();
-    let is_ai_video = mode == "video";
+    let is_ai_video = mode != "storyboard";
 
     let comfy_base = if is_ai_video {
         s.video.comfy_url.as_deref()
@@ -582,7 +582,7 @@ pub async fn compose(
             for (idx, prompt) in scenes.iter().enumerate() {
                 let seed = base_seed.wrapping_add(idx as u64) & 0x001F_FFFF_FFFF_FFFF;
                 let wf = json!({
-                    "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "fp8_e4m3fn" } },
+                    "101": { "class_type": "UNETLoader", "inputs": { "unet_name": s.video.unet, "weight_dtype": "default" } },
                     "102": { "class_type": "CLIPLoader", "inputs": { "clip_name": s.video.clip, "type": "wan", "device": "cpu" } },
                     "103": { "class_type": "VAELoader", "inputs": { "vae_name": s.video.vae } },
                     "104": { "class_type": "ModelSamplingSD3", "inputs": { "model": ["101", 0], "shift": 8.0 } },
@@ -591,7 +591,7 @@ pub async fn compose(
                     "107": { "class_type": "Wan22ImageToVideoLatent", "inputs": { "vae": ["103", 0], "width": out_w, "height": out_h, "length": length, "batch_size": 1 } },
                     "108": { "class_type": "KSampler", "inputs": {
                         "model": ["104", 0], "positive": ["105", 0], "negative": ["106", 0], "latent_image": ["107", 0],
-                        "seed": seed, "steps": 16, "cfg": 5.0, "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0
+                        "seed": seed, "steps": 24, "cfg": 5.0, "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0
                     }},
                     "109": { "class_type": "VAEDecode", "inputs": { "samples": ["108", 0], "vae": ["103", 0] } },
                     "110": { "class_type": "CreateVideo", "inputs": { "images": ["109", 0], "fps": FPS, "codec": "h264" } },
