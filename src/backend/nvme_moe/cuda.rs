@@ -790,6 +790,14 @@ const KERNELS: &[&str] = &[
     "matvec_q6_k_r2_b2",
     "matvec_q6_k_r2_b3",
     "matvec_q6_k_r2_b4",
+    "matvec_q6_k_idx_r2_b1",
+    "matvec_q6_k_idx_r2_b2",
+    "matvec_q6_k_idx_r2_b3",
+    "matvec_q6_k_idx_r2_b4",
+    "matvec_q6_k_idx_b1",
+    "matvec_q6_k_idx_b2",
+    "matvec_q6_k_idx_b3",
+    "matvec_q6_k_idx_b4",
     "matvec_q6_k_seg_r2_b2",
     "matvec_q6_k_seg_r2_b3",
     "matvec_q6_k_seg_r2_b4",
@@ -819,6 +827,7 @@ const KERNELS: &[&str] = &[
     "hc_up_mix_bf16",
     "hc_combine_rmsnorm",
     "moe_tail_hc",
+    "moe_tail_hc_rmsnorm",
     "gdn_prep_conv_l2",
     "mtp_concat_rows",
 ];
@@ -1692,13 +1701,60 @@ impl CudaMoeDevice {
         res_hc: &impl DevAddr,
         inject: &impl DevAddr,
         hc: u32,
+        next_norm: Option<(&CudaSlice<u8>, u64, &impl DevAddr, f32)>,
     ) -> Result<()> {
         self.routed_down(r, layer, moe_in, embd, true, 0.0, n_rows, shexp)?;
         let k = r.k;
         let (sd, ss) = shared.map_or((0u64, 0u64), |(d, s)| (d.addr(), s.addr()));
-        let (oa, ra, ia) = (moe_out.addr(), res_hc.addr(), inject.addr());
-        launch_k!(self, "moe_tail_hc", cfg2(embd.div_ceil(ELEM_BLOCK), n_rows, ELEM_BLOCK), |b| {
-            b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&sd).arg(&ss).arg(&oa).arg(&ra).arg(&ia).arg(&hc);
+        let (ra, ia) = (res_hc.addr(), inject.addr());
+        if let Some((nw, noff, yn, eps)) = next_norm {
+            let block = (embd / 4).next_power_of_two().clamp(64, 512);
+            let ya = yn.addr();
+            launch_k!(self, "moe_tail_hc_rmsnorm", cfg2(hc, n_rows, block), |b| {
+                b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&sd).arg(&ss)
+                    .arg(&ra).arg(&ia).arg(&hc).arg(nw).arg(&noff).arg(&ya).arg(&eps);
+            });
+        } else {
+            let oa = moe_out.addr();
+            launch_k!(self, "moe_tail_hc", cfg2(embd.div_ceil(ELEM_BLOCK), n_rows, ELEM_BLOCK), |b| {
+                b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&sd).arg(&ss).arg(&oa).arg(&ra).arg(&ia).arg(&hc);
+            });
+        }
+        Ok(())
+    }
+
+    /// Indexed Q6_K matvec for 1..=4 rows (script-filtered `lm_head` / MTP head).
+    /// Picks 2-rows/warp on small-L2 GPUs (RTX 3090) and 1-row/warp on large-L2/Blackwell (RTX 5080).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_matvec_q6k_indexed_rows(
+        &self,
+        w_buf: &CudaSlice<u8>,
+        w_off: u64,
+        cols: u32,
+        row_ids: &CudaSlice<u32>,
+        n_ids: u32,
+        x: &impl DevAddr,
+        x_stride: usize,
+        y: &impl DevAddr,
+        y_stride: usize,
+        n_rows: usize,
+    ) -> Result<()> {
+        debug_assert!((1..=4).contains(&n_rows));
+        let (xa, xs, ya, ys) = (x.addr(), x_stride as u64, y.addr(), y_stride as u64);
+        let r2 = q6k_r2_ok(n_rows, w_off, xa, xs, self.l2_bytes);
+        let name = if r2 {
+            format!("matvec_q6_k_idx_r2_b{n_rows}")
+        } else {
+            format!("matvec_q6_k_idx_b{n_rows}")
+        };
+        let rows_per_blk = if r2 { ROWS_PER_BLOCK * 2 } else { ROWS_PER_BLOCK };
+        let cfg = LaunchConfig {
+            grid_dim: (n_ids.div_ceil(rows_per_blk), 1, 1),
+            block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch_k!(self, &name, cfg, |b| {
+            b.arg(w_buf).arg(&xa).arg(&xs).arg(&ya).arg(&ys).arg(row_ids).arg(&n_ids).arg(&cols).arg(&w_off);
         });
         Ok(())
     }
@@ -2841,6 +2897,9 @@ impl CudaMoeDevice {
     }
     pub fn upload_u8(&self, data: &[u8]) -> Result<CudaSlice<u8>> {
         self.stream.clone_htod(data).map_err(|e| anyhow!("upload {} B ke GPU gagal: {e:?}", data.len()))
+    }
+    pub fn upload_u32(&self, data: &[u32]) -> Result<CudaSlice<u32>> {
+        self.stream.clone_htod(data).map_err(|e| anyhow!("upload u32[{}] ke GPU gagal: {e:?}", data.len()))
     }
     fn bind(&self) -> Result<()> {
         // Raw driver calls use whatever context is current on this thread; with one context per

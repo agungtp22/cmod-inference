@@ -2578,6 +2578,65 @@ MVR2_ALL(2)
 MVR2_ALL(3)
 MVR2_ALL(4)
 
+// Indexed 2-rows-per-warp Q6_K matvec for script-filtered lm_head / MTP head: computes only the
+// rows listed in `row_ids[0..n_ids]` into `y[t * ys + i]`, skipping non-Latin vocab rows.
+#define MV_IDX_ARGS const uchar* w_raw, const float* x, ulong xs, float* y, ulong ys, \
+                    const uint* row_ids, uint n_ids, uint cols, ulong off
+template <int NB>
+__device__ __forceinline__ void matvec_q6_k_idx_r2_body(MV_IDX_ARGS) {
+    const uint ia = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    if (ia >= n_ids) return;
+    const bool has_b = ia + 1 < n_ids;
+    const uint ra = row_ids[ia];
+    const uint rb = has_b ? row_ids[ia + 1] : ra;
+    const uint nb = cols / 256, lane = threadIdx.x & 31;
+    float a0[NB], a1[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    q6k_dot_v3_batch2<NB>(w_raw + off + (ulong)ra * nb * 210, w_raw + off + (ulong)rb * nb * 210, x, xs, nb, lane, a0, a1);
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float va = warp_sum(a0[t]);
+        const float vb = warp_sum(a1[t]);
+        if (lane == 0) {
+            y[t * ys + ia] = va;
+            if (has_b) y[t * ys + ia + 1] = vb;
+        }
+    }
+}
+#define MVIDX_ALL(N) \
+extern "C" __global__ void matvec_q6_k_idx_r2_b##N(MV_IDX_ARGS) { \
+    matvec_q6_k_idx_r2_body<N>(w_raw, x, xs, y, ys, row_ids, n_ids, cols, off); }
+MVIDX_ALL(1)
+MVIDX_ALL(2)
+MVIDX_ALL(3)
+MVIDX_ALL(4)
+
+// Indexed 1-row-per-warp Q6_K matvec (faster on large-L2/Blackwell GPUs like RTX 5080).
+template <int NB>
+__device__ __forceinline__ void matvec_q6_k_idx_body(MV_IDX_ARGS) {
+    const uint ia = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (ia >= n_ids) return;
+    const uint ra = row_ids[ia];
+    const uint nb = cols / 256, lane = threadIdx.x & 31;
+    float a0[NB];
+    #pragma unroll
+    for (int t = 0; t < NB; t++) a0[t] = 0.0f;
+    q6k_dot_v3_batch<NB>(w_raw + off + (ulong)ra * nb * 210, x, xs, nb, lane, a0);
+    #pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const float va = warp_sum(a0[t]);
+        if (lane == 0) y[t * ys + ia] = va;
+    }
+}
+#define MVIDX1_ALL(N) \
+extern "C" __global__ void matvec_q6_k_idx_b##N(MV_IDX_ARGS) { \
+    matvec_q6_k_idx_body<N>(w_raw, x, xs, y, ys, row_ids, n_ids, cols, off); }
+MVIDX1_ALL(1)
+MVIDX1_ALL(2)
+MVIDX1_ALL(3)
+MVIDX1_ALL(4)
+
 // ---- fused hyper-connection / MoE-tail kernels (decode and small batches) ----
 // Each does the work of 2-3 of the kernels above in one launch, with the same arithmetic in the
 // same order, so results are bit-identical to the separate kernels.
@@ -2882,6 +2941,41 @@ extern "C" __global__ void moe_tail_hc(const float* down, const float* w, uint k
         const float wc = 2.0f * safe_sigmoid(inject[c] / (float)hc);
         res_hc[(ulong)c * embd + i] += acc * wc;
     }
+}
+
+// Fused moe_tail_hc + next-layer hc_attn rmsnorm (or output hc_head rmsnorm): grid (hc, n_rows).
+// Each block handles one HC stream c of row r, accumulating down*w (+ shared expert), updating
+// res_hc[c], and RMS-normalising res_hc[c] into y[c] without a second res_hc read or extra launch.
+extern "C" __global__ void moe_tail_hc_rmsnorm(const float* down, const float* w, uint k, uint embd,
+                                               const float* sh_down, const float* sh_scalar,
+                                               float* res_hc, const float* inject, uint hc,
+                                               const uchar* norm_w, ulong norm_off, float* y, float eps) {
+    __shared__ float swarp[32];
+    const uint c = blockIdx.x, r = blockIdx.y;
+    const ulong base = ((ulong)r * hc + c) * embd;
+    down += (ulong)r * k * embd;
+    w += (ulong)r * k;
+    const float sh_g = (sh_down != 0) ? safe_sigmoid(sh_scalar[r]) : 0.0f;
+    const float wc = 2.0f * safe_sigmoid(inject[(ulong)r * hc + c] / (float)hc);
+    float ss = 0.0f;
+    for (uint i = threadIdx.x; i < embd; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint j = 0; j < k; j++) acc += w[j] * down[(ulong)j * embd + i];
+        if (sh_down != 0) acc += sh_down[(ulong)r * embd + i] * sh_g;
+        const float v = res_hc[base + i] + acc * wc;
+        res_hc[base + i] = v;
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    const uint wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if ((threadIdx.x & 31) == 0) swarp[wid] = ss;
+    __syncthreads();
+    float tot = (threadIdx.x < nw) ? swarp[threadIdx.x] : 0.0f;
+    if (wid == 0) { tot = warp_sum(tot); if (threadIdx.x == 0) swarp[0] = tot; }
+    __syncthreads();
+    const float inv_rms = rsqrtf(swarp[0] / (float)embd + eps);
+    const float* wg = (const float*)(norm_w + norm_off) + (ulong)c * embd;
+    for (uint i = threadIdx.x; i < embd; i += blockDim.x) y[base + i] = res_hc[base + i] * inv_rms * wg[i];
 }
 
 // ---- fused Gated DeltaNet input prep (one token) ----

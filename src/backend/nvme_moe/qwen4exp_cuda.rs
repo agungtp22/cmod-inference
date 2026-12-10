@@ -770,6 +770,12 @@ mod imp {
         vocab_model: LlamaModel,
         /// `script::token_mask` of every vocabulary token (sampler script filter).
         token_scripts: Vec<u8>,
+        /// Sorted Latin-only token IDs (`token_scripts[i] == 0`) for indexed `lm_head` skip.
+        latin_vocab_host: Vec<u32>,
+        latin_vocab_dev: Option<CudaSlice<u32>>,
+        /// Sorted Latin-only token IDs `< mtp_draft_vocab` for indexed MTP head skip.
+        latin_mtp_host: Vec<u32>,
+        latin_mtp_dev: Option<CudaSlice<u32>>,
         model_id: String,
         model_path: String,
         hparams: Qwen4Hparams,
@@ -1003,6 +1009,28 @@ mod imp {
     fn stage_dpos_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("CMOD_STAGE_DPOS").map_or(true, |v| v != "0"))
+    }
+
+    fn router_f16_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_ROUTER_F16").map_or(true, |v| v != "0"))
+    }
+
+    fn is_router_f16_candidate(name: &str, info: &GgufTensorInfo) -> bool {
+        router_f16_on()
+            && info.ggml_type == GgmlType::F32
+            && !info.dims.is_empty()
+            && info.dims[0] % 8 == 0
+            && (name.ends_with(".ffn_gate_inp.weight") || name.ends_with(".ffn_gate_inp_shexp.weight"))
+    }
+
+    fn f32_to_f16_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        for chunk in raw.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+        }
+        out
     }
 
     fn is_hc_q8_candidate(name: &str, info: &GgufTensorInfo) -> bool {
@@ -1677,6 +1705,8 @@ mod imp {
                         (read_tensor_as_f32_bytes(files, info)?, GgmlType::F32)
                     } else if is_hc_q8_candidate(&info.name, info) {
                         (float16_to_q8_0_bytes(&read_raw_in(files, info)?, info.ggml_type)?, GgmlType::Q8_0)
+                    } else if is_router_f16_candidate(&info.name, info) {
+                        (f32_to_f16_bytes(&read_raw_in(files, info)?), GgmlType::F16)
                     } else if q8_to_f16 && info.ggml_type == GgmlType::Q8_0 && info.dims.len() == 2 {
                         (q8_0_to_f16_bytes(&read_raw_in(files, info)?)?, GgmlType::F16)
                     } else {
@@ -2122,9 +2152,36 @@ mod imp {
                 let v = vocab_model.vocab();
                 (0..v.n_tokens()).map(|t| script::token_mask(&v.token_to_piece(LlamaToken(t), true, None))).collect()
             };
+            let latin_vocab_host: Vec<u32> = if script_filter_on() && output_type == GgmlType::Q6K {
+                (0..hparams.n_vocab as usize)
+                    .filter(|&i| token_scripts.get(i).copied().unwrap_or(0) == 0)
+                    .map(|i| i as u32)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let latin_vocab_dev = if !latin_vocab_host.is_empty() && latin_vocab_host.len() < hparams.n_vocab as usize {
+                Some(gpus[last_gpu].dev.upload_u32(&latin_vocab_host)?)
+            } else {
+                None
+            };
+            let mtp_nv = mtp_draft_vocab(hparams.n_vocab) as usize;
+            let latin_mtp_host: Vec<u32> = if latin_vocab_dev.is_some() && mtp.is_some() {
+                latin_vocab_host.iter().copied().take_while(|&i| (i as usize) < mtp_nv).collect()
+            } else {
+                Vec::new()
+            };
+            let latin_mtp_dev = match (&mtp, latin_mtp_host.is_empty()) {
+                (Some(mt), false) if latin_mtp_host.len() < mtp_nv => {
+                    Some(gpus[mt.gpu].dev.upload_u32(&latin_mtp_host)?)
+                }
+                _ => None,
+            };
             tracing::info!(
                 filtered = token_scripts.iter().filter(|&&m| m != 0).count(),
                 vocab = token_scripts.len(),
+                latin_head = latin_vocab_dev.is_some(),
+                latin_mtp = latin_mtp_dev.is_some(),
                 on = script_filter_on(),
                 "filter huruf non-Latin (CMOD_SCRIPT_FILTER)"
             );
@@ -2139,6 +2196,10 @@ mod imp {
                 _llama_backend: llama_backend,
                 vocab_model,
                 token_scripts,
+                latin_vocab_host,
+                latin_vocab_dev,
+                latin_mtp_host,
+                latin_mtp_dev,
                 model_id,
                 model_path: cfg.model_path.clone(),
                 hparams,
@@ -2720,6 +2781,10 @@ mod imp {
         top_v: PinnedBuf<f32>,
         top_i: PinnedBuf<u32>,
         n_logits: usize,
+        /// True when `top_i` holds indices into `inner.latin_vocab_host` and must be remapped in `complete_step`.
+        latin_remapped: bool,
+        /// True when `mt.h_in` was already queued asynchronously during `enqueue_step` (overlapped with `lm_head`).
+        mtp_hin_ready: bool,
         done: Option<cudarc::driver::CudaEvent>,
     }
 
@@ -2738,6 +2803,8 @@ mod imp {
                 top_v: m.alloc_pinned::<f32>(inner.logit_rows * LOGITS_TOPK)?,
                 top_i: m.alloc_pinned::<u32>(inner.logit_rows * LOGITS_TOPK)?,
                 n_logits: 0,
+                latin_remapped: false,
+                mtp_hin_ready: false,
                 done: None,
             })
         }
@@ -2845,6 +2912,7 @@ mod imp {
     /// order, batched weight matvecs), routed + shared experts, hyper-connection combines.
     /// `ri[t]` = index of row t among its sequence's rows of the whole step (picks the state copies).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn encode_layer_rows(
         inner: &Qwen4EngineInner,
         layer: &Qwen4LayerResident,
@@ -2853,6 +2921,8 @@ mod imp {
         r0: usize,
         slots: &mut [SeqState],
         host: &mut StepHost,
+        attn_normed: bool,
+        next_norm: Option<(&CudaSlice<u8>, u64)>,
     ) -> Result<()> {
         let nc = inner.n_copies;
         let se = StateElems::new(&inner.hparams);
@@ -2958,7 +3028,7 @@ mod imp {
         }
 
         // 1. Pre-attention hyper-connection mix
-        encode_hc_mix_rows(m, hp, w, &layer.hc_attn, b, n, false)?;
+        encode_hc_mix_rows(m, hp, w, &layer.hc_attn, b, n, attn_normed && layer.ple.is_none())?;
 
         // 2. Attention (Gated DeltaNet or Qwen sparse attention)
         match &layer.attn {
@@ -3282,17 +3352,23 @@ mod imp {
         };
         if let Some(r) = routed {
             // Expert choice and compute stay on the GPU: no host round trip for this layer. The
-            // expert combine, the shared-expert add and the hc combine are one launch.
+            // expert combine, the shared-expert add, the hc combine (and optionally the next
+            // layer's pre-attention rmsnorm) are one launch.
             m.router_topk(r, &b.router_logits, nn)?;
             let shared: Option<(&dyn DevAddr, &dyn DevAddr)> = shexp.then_some((&b.sh_down, &b.sh_scalar));
+            let nn_arg = next_norm.map(|(nw, noff)| (nw, noff, &b.hc_xn, hp.rms_eps));
             m.moe_experts_routed_tail(r, l, &b.hc_mixed, hp.n_embd, nn, shared, sh_fused.as_ref(), &b.moe_out, &b.res_hc,
-                &b.hc_inject, hp.hc)?;
+                &b.hc_inject, hp.hc, nn_arg)?;
         } else {
             encode_moe_host_rows(inner, layer, b, n, host)?;
             if shexp {
                 m.add_sigmoid_scalar_mul_rows(&b.moe_out, &b.sh_down, &b.sh_scalar, hp.n_embd, nn)?;
             }
-            m.hc_combine_rows(&b.res_hc, &b.moe_out, &b.hc_inject, hp.n_embd, hp.hc, nn)?;
+            if let Some((nw, noff)) = next_norm {
+                m.hc_combine_rmsnorm_rows(&b.res_hc, &b.moe_out, &b.hc_inject, hp.n_embd, hp.hc, nw, noff, &b.hc_xn, hp.rms_eps, nn)?;
+            } else {
+                m.hc_combine_rows(&b.res_hc, &b.moe_out, &b.hc_inject, hp.n_embd, hp.hc, nn)?;
+            }
         }
         Ok(())
     }
@@ -3374,9 +3450,12 @@ mod imp {
         slots: &mut [SeqState],
         host: &mut StepHost,
         split: bool,
+        all_latin: bool,
     ) -> Result<()> {
         let n = grp.rows.len();
         grp.n_logits = 0;
+        grp.latin_remapped = false;
+        grp.mtp_hin_ready = false;
         grp.done = None;
         if n == 0 {
             return Ok(());
@@ -3474,7 +3553,7 @@ mod imp {
                             cur = layer.gpu;
                             inner.gpus[cur].dev.capture_begin()?;
                         }
-                        encode_layer_rows(inner, layer, mrows, &ri[t0..t1], r0, slots, host)?;
+                        encode_layer_rows(inner, layer, mrows, &ri[t0..t1], r0, slots, host, false, None)?;
                     }
                     if n_l > 0 {
                         if cur != inner.last_gpu {
@@ -3626,7 +3705,8 @@ mod imp {
                         let sp_b = if attn_split > 0 { attn_split.trailing_zeros() as u64 } else { 0 };
                         let iv_b = if idx_nvis > 0 { idx_nvis.trailing_zeros() as u64 } else { 0 };
                         let key = (5u64 << 60)
-                            | (((l0 as u64) & 0xff) << 52)
+                            | (u64::from(l1 == n_layer && n_l > 0 && cur == inner.last_gpu) << 59)
+                            | (((l0 as u64) & 0x7f) << 52)
                             | (((l1 as u64) & 0xff) << 44)
                             | (((slot0 as u64) & 0xff) << 36)
                             | (((st_cur as u64) & 0x0f) << 32)
@@ -3646,7 +3726,15 @@ mod imp {
                             g.dev.capture_begin()?;
                             let mut cap_res = Ok(());
                             for li in l0..l1 {
-                                if let Err(e) = encode_layer_rows(inner, &inner.layers[li], mrows, ri_slice, r0, slots, host) {
+                                let attn_normed = li > l0 && inner.layers[li].ple.is_none();
+                                let next_norm = if li + 1 < l1 && inner.layers[li + 1].ple.is_none() {
+                                    Some((&inner.layers[li + 1].buf, inner.layers[li + 1].hc_attn.norm.offset))
+                                } else if li + 1 == n_layer && n_l > 0 && cur == inner.last_gpu {
+                                    Some((&inner.hc_head_buf, inner.hc_head.norm.offset))
+                                } else {
+                                    None
+                                };
+                                if let Err(e) = encode_layer_rows(inner, &inner.layers[li], mrows, ri_slice, r0, slots, host, attn_normed, next_norm) {
                                     cap_res = Err(e);
                                     break;
                                 }
@@ -3693,7 +3781,15 @@ mod imp {
                             g.dev.capture_begin()?;
                             let mut cap_res = Ok(());
                             for li in l0..l1 {
-                                if let Err(e) = encode_layer_rows(inner, &inner.layers[li], mrows, ri_slice, r0, slots, host) {
+                                let attn_normed = li > l0 && inner.layers[li].ple.is_none();
+                                let next_norm = if li + 1 < l1 && inner.layers[li + 1].ple.is_none() {
+                                    Some((&inner.layers[li + 1].buf, inner.layers[li + 1].hc_attn.norm.offset))
+                                } else if li + 1 == n_layer && n_l > 0 && cur == inner.last_gpu {
+                                    Some((&inner.hc_head_buf, inner.hc_head.norm.offset))
+                                } else {
+                                    None
+                                };
+                                if let Err(e) = encode_layer_rows(inner, &inner.layers[li], mrows, ri_slice, r0, slots, host, attn_normed, next_norm) {
                                     cap_res = Err(e);
                                     break;
                                 }
@@ -3744,34 +3840,69 @@ mod imp {
                     let src = at(&b.res_hc, rb * hd);
                     if mt.gpu == inner.last_gpu {
                         m.dtod_f32(&at(&mt.h_in, rb * hd), &src, n * hd)?;
+                        grp.mtp_hin_ready = true;
                     } else {
                         m.dtoh_pinned_async(&src, &gl.hop_pin, rb * hd, n * hd)?;
+                        let ev = m.record_event()?;
+                        let mg = &inner.gpus[mt.gpu].dev;
+                        mg.wait_event(&ev)?;
+                        mg.htod_pinned_async(&gl.hop_pin, rb * hd, n * hd, &at(&mt.h_in, rb * hd))?;
+                        grp.mtp_hin_ready = true;
                     }
                     mtp_res_copied = true;
                 }
             }
+            let use_latin_head = n_mb == 1
+                && all_latin
+                && inner.output_type == GgmlType::Q6K
+                && inner.latin_vocab_dev.is_some()
+                && (1..=4).contains(&n_l);
+            if use_latin_head {
+                grp.latin_remapped = true;
+            }
+            let head_normed = full_stage_slot.is_some()
+                && cur == inner.last_gpu
+                && inner.gpus[cur].routed.as_ref().is_some_and(|r| r.has_layer(n_layer - 1));
             let t_head = sprof.then(Instant::now);
             let encode_head = || -> Result<()> {
-                encode_hc_mix_rows(m, hp, &inner.hc_head_buf, &inner.hc_head, &v, nm, false)?;
+                encode_hc_mix_rows(m, hp, &inner.hc_head_buf, &inner.hc_head, &v, nm, head_normed)?;
                 for (j, &t) in lrows.iter().enumerate() {
                     m.dtod_f32(&row(&b.out_x, lb + j, d.embd), &row(&v.hc_mixed, t, d.embd), d.embd)?;
                 }
-                m.launch_matvec_rows(
-                    &inner.output_buf,
-                    0,
-                    inner.output_type,
-                    hp.n_vocab,
-                    hp.n_embd,
-                    &row(&b.out_x, lb, d.embd),
-                    d.embd,
-                    &row(&b.logits, lb, d.n_vocab),
-                    d.n_vocab,
-                    n_l,
-                )?;
-                let cand = logits_topk_cand_len(hp.n_vocab);
+                let eff_vocab = if let (true, Some(lids)) = (use_latin_head, inner.latin_vocab_dev.as_ref()) {
+                    let nl_ids = inner.latin_vocab_host.len() as u32;
+                    m.launch_matvec_q6k_indexed_rows(
+                        &inner.output_buf,
+                        0,
+                        hp.n_embd,
+                        lids,
+                        nl_ids,
+                        &row(&b.out_x, lb, d.embd),
+                        d.embd,
+                        &row(&b.logits, lb, d.n_vocab),
+                        d.n_vocab,
+                        n_l,
+                    )?;
+                    nl_ids
+                } else {
+                    m.launch_matvec_rows(
+                        &inner.output_buf,
+                        0,
+                        inner.output_type,
+                        hp.n_vocab,
+                        hp.n_embd,
+                        &row(&b.out_x, lb, d.embd),
+                        d.embd,
+                        &row(&b.logits, lb, d.n_vocab),
+                        d.n_vocab,
+                        n_l,
+                    )?;
+                    hp.n_vocab
+                };
+                let cand = logits_topk_cand_len(eff_vocab);
                 m.logits_topk_rows(
                     &row(&b.logits, lb, d.n_vocab),
-                    hp.n_vocab,
+                    eff_vocab,
                     d.n_vocab as u64,
                     &row(&b.topk_cand_v, lb, cand),
                     &row(&b.topk_cand_i, lb, cand),
@@ -3789,6 +3920,8 @@ mod imp {
                     lmask |= 1u64 << t;
                 }
                 let hkey = (4u64 << 60)
+                    | (u64::from(use_latin_head) << 59)
+                    | (u64::from(head_normed) << 58)
                     | ((r0 as u64) << 40)
                     | ((lb as u64) << 28)
                     | (lmask << 8)
@@ -3897,7 +4030,7 @@ mod imp {
         if graphs_ok() && rows.len() <= graph_max_rows() && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
             g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
             g.dev.capture_begin()?;
-            match encode_layer_rows(inner, layer, rows, ri, r0, slots, host) {
+            match encode_layer_rows(inner, layer, rows, ri, r0, slots, host, false, None) {
                 Ok(()) => g.dev.capture_end_launch(((layer.layer_idx as u64) << 8) | rows.len() as u64),
                 Err(e) => {
                     g.dev.capture_abort();
@@ -3905,19 +4038,19 @@ mod imp {
                 }
             }
         } else {
-            encode_layer_rows(inner, layer, rows, ri, r0, slots, host)
+            encode_layer_rows(inner, layer, rows, ri, r0, slots, host, false, None)
         }
     }
 
     /// Tokens the MTP head drafts from: the first `CMOD_QWEN4_MTP_VOCAB` ids (BPE ids are roughly
-    /// in frequency order), default 65536 (cuts MTP head bandwidth ~3.8x with near-zero acceptance
+    /// in frequency order), default 32768 (cuts MTP head bandwidth ~7.5x with near-zero acceptance
     /// loss; `0` = full vocabulary).
     fn mtp_draft_vocab(n_vocab: u32) -> u32 {
         static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
         match *V.get_or_init(|| std::env::var("CMOD_QWEN4_MTP_VOCAB").ok().and_then(|v| v.parse().ok())) {
             Some(0) => n_vocab,
             Some(v) => v.clamp(1024, n_vocab),
-            None => 65_536u32.min(n_vocab),
+            None => 32_768u32.min(n_vocab),
         }
     }
 
@@ -3951,6 +4084,7 @@ mod imp {
         rows: &[MtpRow],
         slots: &mut [SeqState],
         host: &mut StepHost,
+        all_latin: bool,
     ) -> Result<Vec<u32>> {
         let mt = inner.mtp.as_ref().ok_or_else(|| anyhow!("MTP tidak aktif"))?;
         let g = &inner.gpus[mt.gpu];
@@ -3975,6 +4109,11 @@ mod imp {
             let stage_dpos_on = stage_dpos_on();
             let lb = grp.lt_base;
             let nl = lsel.len();
+            let use_latin_mtp = all_latin
+                && inner.output_type == GgmlType::Q6K
+                && inner.latin_mtp_dev.is_some()
+                && (1..=4).contains(&nl);
+            let mut chunk_remapped = false;
             // Zero-capture cached MTP graph using embed_rows + device-side d_pos (eliminates
             // cuStreamBeginCapture + cuGraphExecUpdate_v2 on every MTP draft step!).
             let mtp_hsrc_code = (|| -> Option<u64> {
@@ -4023,7 +4162,8 @@ mod imp {
                     for &j in &lsel { lmask |= 1u64 << j; }
                     let r0_grp = (r0 / STEP_ROWS) as u64;
                     let mkey = (6u64 << 60)
-                        | (((slot0 as u64) & 0xff) << 52)
+                        | (u64::from(use_latin_mtp) << 59)
+                        | (((slot0 as u64) & 0x7f) << 52)
                         | ((r0_grp & 0x0f) << 48)
                         | (hc_code << 32)
                         | ((lmask & 0x0f) << 24)
@@ -4050,7 +4190,11 @@ mod imp {
                     if !lsel.is_empty() {
                         m.dtoh_pinned_async(&row(&g.bufs.topk_i, lb, LOGITS_TOPK), &grp.top_i, n_keep * LOGITS_TOPK, nl * LOGITS_TOPK)?;
                         n_keep += nl;
+                        if use_latin_mtp {
+                            chunk_remapped = true;
+                        }
                     }
+                    let _ = chunk_remapped;
                     continue;
                 }
                 m.reserve_attn_partial(hp.n_head, hp.head_dim)?;
@@ -4105,27 +4249,46 @@ mod imp {
                 mvr(m, w, &mt.eh_proj, &mt.cat, 2 * d.embd, &v.res_hc, d.embd, n * d.hc)?;
                 let lrows: Vec<RowIn> =
                     chunk.iter().map(|r| RowIn { slot: r.slot, tok: r.tok, pos: r.pos, logits: r.logits }).collect();
+                let fuse_mtp_head_norm = !lsel.is_empty() && capture_mtp;
                 if capture_mtp {
-                    encode_layer_rows(inner, &mt.layer, &lrows, &vec![0; n], r0, slots, host)?;
+                    let nn = fuse_mtp_head_norm.then_some((w, mt.hc_head.norm.offset));
+                    encode_layer_rows(inner, &mt.layer, &lrows, &vec![0; n], r0, slots, host, false, nn)?;
                 } else {
                     run_layer(inner, &mt.layer, &lrows, &vec![0; n], r0, slots, host)?;
                 }
                 if !lsel.is_empty() {
-                    encode_hc_mix_rows(m, hp, w, &mt.hc_head, &v, n, false)?;
+                    encode_hc_mix_rows(m, hp, w, &mt.hc_head, &v, n, fuse_mtp_head_norm)?;
                     for (i, &j) in lsel.iter().enumerate() {
                         m.dtod_f32(&row(&g.bufs.out_x, lb + i, d.embd), &row(&v.hc_mixed, j, d.embd), d.embd)?;
                         m.dtod_f32(&row(&mt.h_keep, n_keep + i, d.hc_dim), &row(&v.res_hc, j, d.hc_dim), d.hc_dim)?;
                     }
-                    // Draft over the first `nv` tokens only (the output rows are contiguous): a draft
-                    // outside them is just a miss, the trunk still verifies over the whole vocabulary.
-                    let nv = mtp_draft_vocab(hp.n_vocab);
-                    m.launch_matvec_rows(out_buf, 0, inner.output_type, nv, hp.n_embd, &row(&g.bufs.out_x, lb, d.embd),
-                        d.embd, &row(&g.bufs.logits, lb, d.n_vocab), d.n_vocab, nl)?;
-                    let cand = logits_topk_cand_len(hp.n_vocab);
+                    // Draft over the first `nv` tokens only (or Latin-only subset when script filter is on).
+                    let eff_nv = if let (true, Some(lids)) = (use_latin_mtp, inner.latin_mtp_dev.as_ref()) {
+                        let nl_ids = inner.latin_mtp_host.len() as u32;
+                        m.launch_matvec_q6k_indexed_rows(
+                            out_buf,
+                            0,
+                            hp.n_embd,
+                            lids,
+                            nl_ids,
+                            &row(&g.bufs.out_x, lb, d.embd),
+                            d.embd,
+                            &row(&g.bufs.logits, lb, d.n_vocab),
+                            d.n_vocab,
+                            nl,
+                        )?;
+                        nl_ids
+                    } else {
+                        let nv = mtp_draft_vocab(hp.n_vocab);
+                        m.launch_matvec_rows(out_buf, 0, inner.output_type, nv, hp.n_embd, &row(&g.bufs.out_x, lb, d.embd),
+                            d.embd, &row(&g.bufs.logits, lb, d.n_vocab), d.n_vocab, nl)?;
+                        nv
+                    };
+                    let cand = logits_topk_cand_len(eff_nv);
                     let b = &g.bufs;
                     m.logits_topk_rows(
                         &row(&b.logits, lb, d.n_vocab),
-                        nv,
+                        eff_nv,
                         d.n_vocab as u64,
                         &row(&b.topk_cand_v, lb, cand),
                         &row(&b.topk_cand_i, lb, cand),
@@ -4149,7 +4312,7 @@ mod imp {
                 }
             } else if capture_mtp {
                 match body {
-                    Ok(()) => m.capture_end_launch((2u64 << 60) | ((n as u64) << 8) | (nl as u64))?,
+                    Ok(()) => m.capture_end_launch((2u64 << 60) | (u64::from(use_latin_mtp) << 59) | ((n as u64) << 8) | (nl as u64))?,
                     Err(e) => {
                         m.capture_abort();
                         return Err(e);
@@ -4169,13 +4332,32 @@ mod imp {
         }
         m.record_event()?.synchronize().map_err(|e| anyhow!("sync MTP gagal: {e:?}"))?;
         // candidates are sorted by logit: the first is the greedy token
-        Ok((0..n_keep).map(|k| grp.top_i.as_slice()[k * LOGITS_TOPK]).collect())
+        let use_latin_remap = all_latin && inner.output_type == GgmlType::Q6K && inner.latin_mtp_dev.is_some() && (1..=4).contains(&n_keep);
+        Ok((0..n_keep)
+            .map(|k| {
+                let raw = grp.top_i.as_slice()[k * LOGITS_TOPK];
+                if use_latin_remap {
+                    inner.latin_mtp_host.get(raw as usize).copied().unwrap_or(raw)
+                } else {
+                    raw
+                }
+            })
+            .collect())
     }
 
     /// Waits for a group's queued step. The sampling candidates are then in `grp.top_v/top_i`.
-    fn complete_step(grp: &mut GroupStep) -> Result<()> {
+    fn complete_step(inner: &Qwen4EngineInner, grp: &mut GroupStep) -> Result<()> {
         if let Some(ev) = grp.done.take() {
             ev.synchronize().map_err(|e| anyhow!("sync step gagal: {e:?}"))?;
+        }
+        if grp.latin_remapped && grp.n_logits > 0 {
+            let ids = &inner.latin_vocab_host;
+            for v in &mut grp.top_i.as_mut_slice()[..grp.n_logits * LOGITS_TOPK] {
+                if let Some(&orig) = ids.get(*v as usize) {
+                    *v = orig;
+                }
+            }
+            grp.latin_remapped = false;
         }
         Ok(())
     }
@@ -4708,15 +4890,18 @@ mod imp {
         if rows.is_empty() {
             return Ok(());
         }
-        if mt.gpu != inner.last_gpu {
+        if mt.gpu != inner.last_gpu && !grp.mtp_hin_ready {
             // the step is done (its event waited on): its residual rows are in pinned memory
             let lg = &inner.gpus[inner.last_gpu];
             let hd = lg.bufs.d.hc_dim;
             let (rb, n) = (grp.r_base, grp.rows.len());
             inner.gpus[mt.gpu].dev.htod_pinned_async(&lg.hop_pin, rb * hd, n * hd, &at(&mt.h_in, rb * hd))?;
         }
+        grp.mtp_hin_ready = false;
+        let all_latin = script_filter_on()
+            && drafting.iter().all(|&si| active[si].as_ref().is_some_and(|s| s.script_ban == script::ALL));
         let t_pass = Instant::now();
-        let toks = mtp_pass(inner, grp, rows, slots, host)?;
+        let toks = mtp_pass(inner, grp, rows, slots, host, all_latin)?;
         trace_add(2, t_pass);
         let t_chain = Instant::now();
         // `toks` follows row order; `drafting` was filled back to front.
@@ -4742,7 +4927,7 @@ mod imp {
             if next.is_empty() {
                 break;
             }
-            let toks = mtp_pass(inner, grp, &next, slots, host)?;
+            let toks = mtp_pass(inner, grp, &next, slots, host, all_latin)?;
             for (&si, &tok) in who.iter().zip(&toks) {
                 if let Some(s) = active[si].as_mut() {
                     s.draft.push(tok);
@@ -4954,7 +5139,7 @@ mod imp {
                 in_flight[g] = false;
                 let grp = &mut groups[g];
                 let t_wait = Instant::now();
-                let waited = complete_step(grp);
+                let waited = complete_step(&inner, grp);
                 trace_add(1, t_wait);
                 if let Err(err) = waited {
                     fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
@@ -5210,7 +5395,9 @@ mod imp {
             for &(si, c) in &shift {
                 slots[si].cur = (c + ahead[si]) % inner.n_copies;
             }
-            let enq = enqueue_step(&inner, grp, &mut slots, &mut host, split);
+            let all_latin = script_filter_on()
+                && grp.rows.iter().all(|r| active[r.slot].as_ref().is_some_and(|s| s.script_ban == script::ALL));
+            let enq = enqueue_step(&inner, grp, &mut slots, &mut host, split, all_latin);
             for &(si, c) in &shift {
                 slots[si].cur = c;
             }
