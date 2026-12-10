@@ -4841,6 +4841,28 @@ mod imp {
         })
     }
 
+    /// Decode-priority interleaving when both decode and prefill sequences are active:
+    /// runs N pure decode steps (keeping fast cached `d_pos` CUDA graphs) before 1 pure prefill
+    /// chunk of `decode_interleave_chunk()` tokens (`CMOD_DECODE_INTERLEAVE`, default 3; `0` = off).
+    fn decode_interleave_steps() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("CMOD_DECODE_INTERLEAVE").ok().and_then(|v| v.parse().ok()).unwrap_or(3).min(32)
+        })
+    }
+
+    /// Prefill chunk size on interleaved prefill steps (`CMOD_DECODE_INTERLEAVE_CHUNK`, default 256).
+    fn decode_interleave_chunk() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("CMOD_DECODE_INTERLEAVE_CHUNK")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256)
+                .clamp(16, STEP_ROWS)
+        })
+    }
+
     /// Wall-time counters (ns) of the worker's phases, logged per request with
     /// `CMOD_QWEN4_MTP_TRACE`: enqueue, step wait, MTP catch-up pass, MTP draft chain, steps, PLE
     /// rows (part of enqueue).
@@ -5069,6 +5091,7 @@ mod imp {
         let mut row_seq: Vec<usize> = Vec::with_capacity(STEP_ROWS);
         let mut disconnected = false;
         let mut turn = 0usize;
+        let mut interleave_decode_streak = 0usize;
         let mut kv = match KvAlloc::new(&inner) {
             Ok(k) => k,
             Err(e) => {
@@ -5282,28 +5305,55 @@ mod imp {
             });
 
             // 4. Build the group's next step: decode rows first, then prompt chunks in
-            //    admission order. While anyone is generating, a prompt advances in smaller
-            //    chunks so their tokens keep flowing.
+            //    admission order. When both decode and prefill are active and
+            //    `CMOD_DECODE_INTERLEAVE > 0`, alternate N pure decode steps (preserving fast
+            //    cached CUDA graphs) with 1 pure prefill chunk (preserving MMQ8 prefill speed).
             row_seq.clear();
             let mine = |si: &usize| seq_group[*si] == g;
-            for &si in order.iter().filter(|si| mine(si)) {
-                let s = active[si].as_mut().expect("active");
-                if ahead[si] == 0 && s.fed >= s.prefill_end && s.fed < s.tokens.len() {
-                    // the last token, then the draft tokens that fit
-                    let room = STEP_ROWS.saturating_sub(row_seq.len());
-                    if room == 0 {
-                        s.draft.clear();
-                        continue;
-                    }
-                    s.draft.truncate(room - 1);
-                    for _ in 0..=s.draft.len() {
-                        row_seq.push(si);
+            let has_my_decode = order.iter().any(|&si| {
+                mine(&si) && ahead[si] == 0 && active[si].as_ref().is_some_and(|s| s.fed >= s.prefill_end && s.fed < s.tokens.len())
+            });
+            let has_my_prefill = order.iter().any(|&si| {
+                mine(&si) && ahead[si] == 0 && active[si].as_ref().is_some_and(|s| s.fed < s.prefill_end)
+            });
+            let interleave_n = decode_interleave_steps();
+            let interleave_active = interleave_n > 0 && has_my_decode && has_my_prefill;
+            let prefill_turn = interleave_active && interleave_decode_streak >= interleave_n;
+            let decode_only_turn = interleave_active && !prefill_turn;
+            if !prefill_turn {
+                for &si in order.iter().filter(|si| mine(si)) {
+                    let s = active[si].as_mut().expect("active");
+                    if ahead[si] == 0 && s.fed >= s.prefill_end && s.fed < s.tokens.len() {
+                        // the last token, then the draft tokens that fit
+                        let room = STEP_ROWS.saturating_sub(row_seq.len());
+                        if room == 0 {
+                            s.draft.clear();
+                            continue;
+                        }
+                        s.draft.truncate(room - 1);
+                        for _ in 0..=s.draft.len() {
+                            row_seq.push(si);
+                        }
                     }
                 }
             }
+            if decode_only_turn {
+                interleave_decode_streak += 1;
+            } else if prefill_turn {
+                interleave_decode_streak = 0;
+            } else {
+                interleave_decode_streak = 0;
+            }
             let anyone_decoding = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed >= s.prefill_end));
-            let row_cap =
-                if anyone_decoding { (row_seq.len() + prefill_rows_mixed()).min(STEP_ROWS) } else { STEP_ROWS };
+            let row_cap = if decode_only_turn {
+                row_seq.len()
+            } else if prefill_turn {
+                decode_interleave_chunk()
+            } else if anyone_decoding {
+                (row_seq.len() + prefill_rows_mixed()).min(STEP_ROWS)
+            } else {
+                STEP_ROWS
+            };
             // A prompt whose previous chunk is still in flight in another group runs ahead here
             // (its next chunk queues behind that one on every GPU): each GPU then works on one
             // chunk while the next GPU works on the one before, with whole-step batches. Not past
