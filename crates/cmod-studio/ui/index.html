@@ -4027,9 +4027,13 @@ async function addDocument(file) {
   state.pending.push(item);
   renderAttachBar();
   try {
-    const maxChars = Math.round((state.maxModelLen || 32768) * 3);
-    // Scanned PDF pages come back as images (~4k tokens each at most): keep them to half the window.
-    const maxImages = state.isMultimodal ? Math.max(1, Math.min(60, Math.floor((state.maxModelLen || 32768) / 2 / 4096))) : 0;
+    // Budget document chars safely for token-dense tables/numbers/Indonesian (~1.7 chars/tok)
+    // while keeping headroom for system prompt, tools, history and output tokens.
+    const ctx = state.maxModelLen || 32768;
+    const headroom = Math.min(16384, Math.floor(ctx * 0.15));
+    const maxChars = Math.max(12000, Math.round((ctx - headroom) * 1.7));
+    // Scanned PDF pages come back as images (~2-4k tokens each): cap at 12 pages and half the window.
+    const maxImages = state.isMultimodal ? Math.max(1, Math.min(12, Math.floor((ctx - headroom) / 2 / 4096))) : 0;
     const r = await fetch('/studio/v1/extract?name=' + encodeURIComponent(file.name) + '&max_chars=' + maxChars + '&max_images=' + maxImages, {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
@@ -6555,7 +6559,8 @@ async function populateModelSelect(runningModel, detail) {
       const data = await res.json();
       for (const m of data.data || []) {
         if (m.id === runningModel) continue;
-        const opt = el('option', null, `${m.id}  ·  preset${m.multimodal ? ' · vision' : ''}`);
+        if (m.owned_by === 'cmod-inference-preset') continue;
+        const opt = el('option', null, `${m.id}${m.multimodal ? '  ·  vision' : ''}`);
         opt.value = m.id;
         sel.append(opt);
       }
