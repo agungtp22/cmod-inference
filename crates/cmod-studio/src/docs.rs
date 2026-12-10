@@ -317,6 +317,16 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Prefer local ONNX PP-OCRv6 medium for scanned PDF pages before falling back to vision images
+/// (`CMOD_OCR_FIRST=0` restores vision-first). Pages whose OCR output is shorter than
+/// [`MIN_OCR_CHARS`] (e.g. photos, diagrams, handwriting) automatically fall back to vision images.
+fn ocr_first_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMOD_OCR_FIRST").map_or(true, |v| v != "0"))
+}
+
+const MIN_OCR_CHARS: usize = 30;
+
 /// Extracts `body` (named `name`) into the JSON the UI gets from `/studio/v1/extract`.
 async fn extract_json(
     ocr: &crate::ocr::OcrEngine,
@@ -332,7 +342,12 @@ async fn extract_json(
     let kind = Kind::detect(&name, &body).map_err(unreadable)?;
 
     let _slot = SLOTS.acquire().await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
-    let job = tokio::task::spawn_blocking(move || extract_doc_with(kind, &body, max_images));
+    // For PDFs with local OCR enabled (and CMOD_OCR_FIRST != 0), route scanned pages through
+    // PP-OCRv6 medium first (3-5x fewer tokens, CPU-offloaded) and fall back to vision images
+    // (up to `max_images`) whenever a page has little/no OCR text (photos, charts, handwriting).
+    let pdf_ocr_first = kind == Kind::Pdf && ocr.config.enabled && ocr_first_on();
+    let initial_max_images = if pdf_ocr_first { 0 } else { max_images };
+    let job = tokio::task::spawn_blocking(move || extract_doc_with(kind, &body, initial_max_images));
     let mut out = match tokio::time::timeout(TIMEOUT, job).await {
         Err(_) => return Err(unreadable(format!("reading this {} took too long", kind.label()))),
         // A parser panic (malformed file) ends up here, not in the server.
@@ -341,21 +356,41 @@ async fn extract_json(
         Ok(Ok(Ok(out))) => out,
     };
 
-    // Local OCR fallback (ONNX PP-OCRv6 medium) for scanned pages / images not sent to a vision model.
+    // Local OCR (ONNX PP-OCRv6 medium) for scanned pages / images, with automatic vision fallback.
     let mut ocr_pages_done = 0usize;
     let mut ocr_error: Option<String> = None;
     if !out.ocr_candidates.is_empty() && ocr.config.enabled {
         let candidates = std::mem::take(&mut out.ocr_candidates);
         let mut ocr_sections = Vec::new();
-        let mut ocr_succeeded_pages = Vec::new();
+        let mut handled_pages = Vec::new();
+        let mut ocr_failed = false;
         for im in candidates {
-            match ocr.recognize_bytes(im.jpeg).await {
+            if ocr_failed {
+                if out.images.len() < max_images {
+                    ocr_sections.push(format!("--- Page {}: scanned, attached as image (page {}) ---", im.page, im.page));
+                    handled_pages.push(im.page);
+                    out.images.push(im);
+                }
+                continue;
+            }
+            match ocr.recognize_bytes(im.jpeg.clone()).await {
                 Ok(text) => {
                     let trimmed = text.trim();
-                    if !trimmed.is_empty() {
+                    let char_count = trimmed.chars().count();
+                    if char_count >= MIN_OCR_CHARS || (char_count > 0 && out.images.len() >= max_images) {
                         ocr_sections.push(format!("--- Page {} (OCR) ---\n{trimmed}", im.page));
-                        ocr_succeeded_pages.push(im.page);
+                        handled_pages.push(im.page);
                         ocr_pages_done += 1;
+                    } else if out.images.len() < max_images {
+                        // Little or no OCR text (photo, chart, stamp, handwriting) -> vision fallback.
+                        let note = if trimmed.is_empty() {
+                            format!("--- Page {}: visual/non-text page, attached as image (page {}) ---", im.page, im.page)
+                        } else {
+                            format!("--- Page {}: visual page, attached as image (page {}) ---\n{trimmed}", im.page, im.page)
+                        };
+                        ocr_sections.push(note);
+                        handled_pages.push(im.page);
+                        out.images.push(im);
                     }
                 }
                 Err(e) => {
@@ -363,12 +398,17 @@ async fn extract_json(
                     if ocr_error.is_none() {
                         ocr_error = Some(e);
                     }
-                    break;
+                    ocr_failed = true;
+                    if out.images.len() < max_images {
+                        ocr_sections.push(format!("--- Page {}: scanned, attached as image (page {}) ---", im.page, im.page));
+                        handled_pages.push(im.page);
+                        out.images.push(im);
+                    }
                 }
             }
         }
-        if !ocr_succeeded_pages.is_empty() {
-            out.over_limit.retain(|p| !ocr_succeeded_pages.contains(p));
+        if !handled_pages.is_empty() {
+            out.over_limit.retain(|p| !handled_pages.contains(p));
             // Strip any stale "(Scanned pages not included: ...)" footer and rebuild if needed.
             let stripped: Vec<&str> = out
                 .text
