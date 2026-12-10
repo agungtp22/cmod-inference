@@ -197,7 +197,7 @@ pub fn format_qwen4(req: &CanonicalRequest) -> String {
 pub fn qwen4_request_images(req: &CanonicalRequest) -> Vec<(&str, &str)> {
     req.messages
         .iter()
-        .filter(|m| m.role == Role::User)
+        .filter(|m| matches!(m.role, Role::User | Role::Tool))
         .flat_map(|m| m.parts.iter())
         .filter_map(|p| match p {
             ContentPart::Image { mime_type, base64 } => Some((mime_type.as_str(), base64.as_str())),
@@ -301,15 +301,36 @@ pub fn format_qwen4_media(req: &CanonicalRequest, media_marker: Option<&str>) ->
                 out.push_str("<|im_end|>\n");
             }
             Role::Tool => {
-                for p in &msg.parts {
-                    let text = match p {
-                        ContentPart::ToolResult { content, .. } => content.as_str(),
-                        ContentPart::Text { text } => text.as_str(),
-                        _ => continue,
-                    };
+                let has_image = msg
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::Image { .. }));
+                if has_image {
                     out.push_str("<|im_start|>tool\n");
-                    out.push_str(text);
+                    for p in &msg.parts {
+                        match p {
+                            ContentPart::ToolResult { content, .. } => out.push_str(content),
+                            ContentPart::Text { text } => out.push_str(text),
+                            ContentPart::Image { .. } => {
+                                if let Some(mk) = media_marker {
+                                    out.push_str(mk);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     out.push_str("\n<|im_end|>\n");
+                } else {
+                    for p in &msg.parts {
+                        let text = match p {
+                            ContentPart::ToolResult { content, .. } => content.as_str(),
+                            ContentPart::Text { text } => text.as_str(),
+                            _ => continue,
+                        };
+                        out.push_str("<|im_start|>tool\n");
+                        out.push_str(text);
+                        out.push_str("\n<|im_end|>\n");
+                    }
                 }
             }
         }

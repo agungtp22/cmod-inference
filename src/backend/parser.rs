@@ -1271,6 +1271,11 @@ fn parse_xml_parameters(raw: &str) -> Option<Value> {
         let trimmed = val_part.trim();
         // Preserve strings unless the value is a JSON boolean/number/array/object
         let parsed = match serde_json::from_str::<Value>(trimmed) {
+            // An all-digit value too big for i64/u64 parses as a lossy f64 (a 20-digit card
+            // number would lose digits); keep the exact text instead.
+            Ok(Value::Number(n)) if n.is_f64() && trimmed.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) => {
+                Value::String(trimmed.to_string())
+            }
             Ok(v @ (Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_))) => v,
             _ => Value::String(trimmed.to_string()),
         };
@@ -1307,6 +1312,17 @@ fn longest_tag_prefix(buf: &str, tags: &[&str]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_parameters_keep_oversized_integers_exact() {
+        let v = parse_xml_parameters(
+            "<parameter=cardno>\n50002025310642791234\n</parameter><parameter=page>\n2\n</parameter><parameter=code>\n01\n</parameter>",
+        )
+        .unwrap();
+        assert_eq!(v["cardno"], Value::String("50002025310642791234".into()));
+        assert_eq!(v["page"], serde_json::json!(2));
+        assert_eq!(v["code"], Value::String("01".into()));
+    }
 
     #[test]
     fn splits_think_text_and_tool_calls_across_chunk_boundaries() {

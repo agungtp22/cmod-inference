@@ -361,6 +361,16 @@
     .web-sources a:hover { background: var(--surface-2); }
     .web-src-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
     .web-sources a .muted { flex: none; font-size: 11.5px; }
+    .mcp-table-card { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow: hidden; font-size: 12.5px; }
+    .mcp-table-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--border); color: var(--muted); }
+    .mcp-table-title { font-weight: 600; color: var(--text); }
+    .mcp-table-count { font-size: 12px; }
+    .mcp-table-bar input { margin-left: auto; width: 180px; max-width: 100%; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12px; }
+    .mcp-table-scroll { max-height: 360px; overflow: auto; }
+    .mcp-table { border-collapse: collapse; width: 100%; }
+    .mcp-table th { position: sticky; top: 0; background: var(--surface-2); text-align: left; font-weight: 600; padding: 6px 10px; white-space: nowrap; border-bottom: 1px solid var(--border); }
+    .mcp-table td { padding: 5px 10px; border-bottom: 1px solid var(--border); vertical-align: top; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+    .mcp-table td.muted { color: var(--muted); }
     .msg-row.web-only .msg-actions { display: none; }
     .msg-row.tool.web-hidden { display: none; }
 
@@ -828,6 +838,10 @@
     .artifact-actions { display: flex; gap: 0; }
     .artifact-body { flex: 1; min-height: 0; position: relative; background: #fff; }
     .artifact-body iframe { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+    .artifact-doc { position: absolute; inset: 0; overflow: auto; background: var(--bg-2, #f4f4f5); }
+    .artifact-doc img { display: block; max-width: 100%; margin: 0 auto; background: #fff; }
+    .artifact-doc .doc-msg { padding: 24px; display: flex; flex-direction: column; gap: 10px; color: var(--text, #222); }
+    .mcp-table td a { color: inherit; text-decoration: underline; }
     .artifact-code { position: absolute; inset: 0; margin: 0; overflow: auto; padding: 14px 16px; font-size: 12.5px; line-height: 1.55; background: var(--code-bg); color: var(--text); }
     .artifact-errors {
       border-top: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border)); background: var(--danger-soft); color: var(--danger);
@@ -1218,6 +1232,7 @@
         <div class="artifact-body">
           <iframe id="artifact-frame" title="Artifact preview" sandbox="allow-scripts allow-pointer-lock allow-modals"></iframe>
           <pre id="artifact-code" class="artifact-code" hidden></pre>
+          <div id="artifact-doc" class="artifact-doc" hidden></div>
         </div>
         <div id="artifact-errors" class="artifact-errors" hidden></div>
       </aside>
@@ -2513,7 +2528,7 @@ function videoActive() { return prefs.videoGen !== false && videoGen.enabled; }
 const mcpRuntime = { toolMap: new Map(), defaults: [] }; // safeToolName -> { server, toolName }
 function mcpSlug(s) { return String(s || 'srv').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || 'srv'; }
 function isMcpToolName(name) { return typeof name === 'string' && name.startsWith('mcp__') && mcpRuntime.toolMap.has(name); }
-function isManagedTool(name) { return WEB_TOOL_NAMES.has(name) || isMcpToolName(name); }
+function isManagedTool(name) { return WEB_TOOL_NAMES.has(name) || isMcpToolName(name) || isMcpHelperTool(name); }
 function allMcpServers() {
   const disabled = new Set(Array.isArray(prefs.mcpDefaultDisabled) ? prefs.mcpDefaultDisabled : []);
   const defs = mcpRuntime.defaults.map((d) => ({ ...d, enabled: !disabled.has(d.id) }));
@@ -2541,12 +2556,29 @@ function rebuildMcpToolMap() {
     txt.textContent = total > 0 ? 'MCP (' + total + ')' : 'MCP';
   }
 }
+// Drops "null" from union types (`"type": ["null", "array"]`, which Go MCP SDKs emit for slices):
+// optional is already expressed by `required`, and with one such parameter in the tool list Qwen4
+// called tools only 4–6 times in 10 instead of 10/10.
+function modelFriendlySchema(s) {
+  if (Array.isArray(s)) return s.map(modelFriendlySchema);
+  if (!s || typeof s !== 'object') return s;
+  const out = {};
+  for (const [k, v] of Object.entries(s)) {
+    if (k === 'type' && Array.isArray(v) && v.includes('null') && v.length > 1) {
+      const rest = v.filter((t) => t !== 'null');
+      out.type = rest.length === 1 ? rest[0] : rest;
+    } else {
+      out[k] = modelFriendlySchema(v);
+    }
+  }
+  return out;
+}
 function mcpToolsForRequest() {
   rebuildMcpToolMap();
   const out = [];
   for (const [safe, entry] of mcpRuntime.toolMap.entries()) {
     const schema = entry.spec?.inputSchema && typeof entry.spec.inputSchema === 'object'
-      ? entry.spec.inputSchema
+      ? modelFriendlySchema(entry.spec.inputSchema)
       : { type: 'object', properties: {} };
     out.push({
       type: 'function',
@@ -2592,7 +2624,38 @@ async function syncMcpServer(srv, quiet = false) {
     return false;
   }
 }
-async function loadDefaultMcpServers() {
+// Resolves once the server-default MCP servers have synced their tool lists; requests wait on it
+// (bounded) so a message sent right after page load still carries the MCP tools.
+function mcpDefaultsReady(timeoutMs = 15000) {
+  if (!mcpRuntime.loading) return Promise.resolve();
+  return Promise.race([mcpRuntime.loading, new Promise((r) => setTimeout(r, timeoutMs))]);
+}
+// Re-syncs enabled default servers whose last sync failed (e.g. the MCP binary was being rebuilt).
+async function retryFailedMcpDefaults() {
+  const disabled = new Set(Array.isArray(prefs.mcpDefaultDisabled) ? prefs.mcpDefaultDisabled : []);
+  const now = Date.now();
+  const failed = mcpRuntime.defaults.filter((d) => !disabled.has(d.id) && d.lastError && !(d.tools || []).length && now - (d.retriedAt || 0) > 60000);
+  failed.forEach((d) => { d.retriedAt = now; });
+  if (failed.length) await Promise.race([Promise.all(failed.map((d) => syncMcpServer(d, true))), new Promise((r) => setTimeout(r, 15000))]);
+}
+function mcpSystemHint() {
+  const names = [...new Set([...mcpRuntime.toolMap.values()].map((e) => e.server.name || e.server.id || 'MCP'))];
+  if (!names.length) return '';
+  // Without this, the model often answers questions about internal data (e.g. "list payor kita")
+  // from imagination instead of calling the tool (~5/10 on Qwen4, thinking off); the "MUST start
+  // with a tool call" phrasing is the one that measured reliable. Wording changes need re-testing.
+  return 'You are connected to MCP server(s): ' + names.join(', ') + ', which hold this organization\'s real internal data, exposed as the mcp__* tools. '
+    + 'RULE: if the user\'s request is about that data, your reply MUST start with a tool call to the matching mcp__ tool — do not write any answer text before the tool result arrives. '
+    + 'Never invent records, names or codes; if a tool fails or returns nothing, say so. If a required argument (e.g. a card number) is missing, ask the user for it. '
+    // Without "You CAN open documents … never say you cannot", ~1/3 of runs refused ("I can't open PDFs").
+    + 'You CAN open documents: when the user asks to open, read, extract or summarize a linked document (PDF, Word, Excel, e.g. a document_url), '
+    + 'call ' + DOC_TOOL + ' with its exact URL. Never say you cannot open or read a document, and never guess its contents.';
+}
+function loadDefaultMcpServers() {
+  mcpRuntime.loading = loadDefaultMcpServersInner().finally(() => { mcpRuntime.loading = null; });
+  return mcpRuntime.loading;
+}
+async function loadDefaultMcpServersInner() {
   try {
     const r = await studioFetch('GET', '/studio/v1/mcp/defaults');
     const list = Array.isArray(r?.servers) ? r.servers : [];
@@ -2825,10 +2888,12 @@ function webSystemHint() {
     + 'never say you cannot browse or access the internet. Skip the tools for things that do not change (math, code, definitions). '
     + 'Answer in the user\'s language and cite the sources you used as markdown links.';
 }
-async function execWebTool(tc) {
+async function execWebTool(tc, thread) {
   let args;
   try { args = JSON.parse(tc.args || '{}'); } catch (_) { return 'Error: the tool arguments are not valid JSON.'; }
   try {
+    if (tc.name === MCP_QUERY_TOOL) return runMcpQuery(thread, args);
+    if (tc.name === DOC_TOOL) return await runReadDocument(thread, args);
     if (tc.name === 'generate_image') {
       const r = await studioFetch('POST', '/studio/v1/images/generate', {
         prompt: String(args.prompt || ''),
@@ -2846,7 +2911,18 @@ async function execWebTool(tc) {
         name: entry.toolName,
         arguments: args,
       });
-      return (r.isError ? 'Error: ' : '') + String(r.content || '');
+      const text = (r.isError ? 'Error: ' : '') + String(r.content || '');
+      const rows = r.isError ? null : mcpRowsOf(text);
+      if (rows && rows.length > MCP_TABLE_NOTE_MIN) {
+        // "Do NOT group into categories" + verbatim examples: with a looser "short summary" wording
+        // the model grouped the rows itself and named organizations that are not in the data.
+        return text + MCP_NOTE_MARK + 'This result has exactly ' + rows.length + ' records, and all of them are already shown to the user '
+          + 'as a full, searchable table under the tool call. Do NOT retype the list and do NOT group it into categories. '
+          + 'Reply briefly: state the exact total (' + rows.length + '), mention that the full table is shown above, and if you give examples, '
+          + 'give at most 5 rows copied verbatim from the data. If the user asked for specific rows, list only those, copied exactly. '
+          + 'Do not name any organization, person or code that does not appear literally in the data.';
+      }
+      return text;
     }
     if (tc.name === 'compose_story_video') {
       const r = await studioFetch('POST', '/studio/v1/video/compose', {
@@ -2892,9 +2968,10 @@ async function execWebTool(tc) {
 async function runWebTools(thread, msg) {
   const v = cur(msg);
   rebuildMcpToolMap();
-  if ((!webActive() && !imgActive() && !audioActive() && !videoActive() && mcpRuntime.toolMap.size === 0) || v.error || v.meta === 'Stopped') return;
+  if ((!webActive() && !imgActive() && !audioActive() && !videoActive() && mcpRuntime.toolMap.size === 0 && !threadHasCondensedMcp(thread)) || v.error || v.meta === 'Stopped') return;
   const allowed = (name) => (
-    name === 'generate_image' ? imgActive()
+    isMcpHelperTool(name) ? true
+    : name === 'generate_image' ? imgActive()
     : name === 'generate_audio' ? audioActive()
     : (name === 'generate_video' || name === 'compose_story_video') ? videoActive()
     : isMcpToolName(name) ? true
@@ -2910,12 +2987,12 @@ async function runWebTools(thread, msg) {
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
   const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
-  const hasMcp = calls.some((tc) => isMcpToolName(tc.name));
+  const hasMcp = calls.some((tc) => isMcpToolName(tc.name) || isMcpHelperTool(tc.name));
   $('live-tps-pill').textContent = hasMcp ? 'running MCP tool…' : (hasVid ? 'generating video…' : (hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…')));
   calls.forEach((tc) => web.running.add(tc.id));
   renderMessages();
   let results;
-  try { results = await Promise.all(calls.map(execWebTool)); } finally { calls.forEach((tc) => web.running.delete(tc.id)); }
+  try { results = await Promise.all(calls.map((tc) => execWebTool(tc, thread))); } finally { calls.forEach((tc) => web.running.delete(tc.id)); }
   // continue only in the chat on screen (runCompletion renders into it)
   if (state.abortCtrl || !thread.messages.includes(msg) || getActiveThread() !== thread) return;
   calls.forEach((tc, i) => submitToolResult(thread, msg, tc, results[i]));
@@ -5035,14 +5112,282 @@ function parseSearchResults(text) {
   while ((m = re.exec(text || ''))) out.push({ title: m[2], url: m[3] });
   return out;
 }
+// MCP results holding a list are shown to the user as a full table built straight from the tool
+// output, so a long list never depends on the model retyping it (with 804 payors it added made-up
+// rows and wrong totals). The model gets a note saying the rows are already on screen.
+const MCP_NOTE_MARK = '\n\n[cmod-studio note] ';
+const MCP_TABLE_NOTE_MIN = 30;
+const MCP_TABLE_MAX_ROWS = 2000;
+function mcpRowsOf(content) {
+  let v;
+  try { v = JSON.parse(String(content || '').split(MCP_NOTE_MARK)[0]); } catch (_) { return null; }
+  let best = null;
+  const walk = (x, depth) => {
+    if (depth > 3 || x == null || typeof x !== 'object') return;
+    if (Array.isArray(x)) {
+      const rows = x.length && x.every((r) => r && typeof r === 'object' && !Array.isArray(r));
+      if (rows && (!best || x.length > best.length)) best = x;
+      return;
+    }
+    for (const k of Object.keys(x)) walk(x[k], depth + 1);
+  };
+  walk(v, 0);
+  return best;
+}
+function mcpCellText(v) { return v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); }
+
+// MCP results bigger than this many characters (~20K tokens) are condensed before they go to the
+// model; the full rows stay in the thread for the table and for mcp_result_query (get_corporate
+// returns 10,658 rows / 1.1M chars, which overflowed the 131K-token context).
+const MCP_MODEL_BUDGET = 60000;
+const MCP_QUERY_TOOL = 'mcp_result_query';
+// read_document: reads a document (PDF, Word, Excel…) by URL through /studio/v1/docs/fetch, e.g. a
+// claim-document link an MCP tool returned. Only URLs that appear literally in this chat (a tool
+// result or a user message) are read, so the model can't invent or redirect links.
+const DOC_TOOL = 'read_document';
+const DOC_MODEL_CHARS = 40000;
+const DOC_TOOL_MAX_IMAGES = 10;
+function isMcpHelperTool(name) { return name === MCP_QUERY_TOOL || name === DOC_TOOL; }
+function docToolDef() {
+  return {
+    type: 'function',
+    function: {
+      name: DOC_TOOL,
+      description: 'Open a document and return its text. Read the text of a document (PDF, Word, Excel, PowerPoint) from a URL that appeared in a tool result or in the user\'s message, '
+        + 'e.g. a document_url returned by an MCP tool. Use it whenever the user asks what a linked document says. Copy the URL exactly as it was given.',
+      parameters: { type: 'object', properties: { url: { type: 'string', description: 'The document URL, copied exactly' } }, required: ['url'] },
+    },
+  };
+}
+function docUrlKey(u) {
+  // JSON from Go escapes "/" in some encoders and "&", "<", ">" as \u0026… by default.
+  let t = String(u || '').trim().replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/\\u003c/gi, '<').replace(/\\u003e/gi, '>');
+  try { t = decodeURI(t); } catch (_) {}
+  return t.replace(/ /g, '%20');
+}
+function urlSeenInThread(thread, url) {
+  const key = docUrlKey(url);
+  if (!/^https?:\/\//i.test(key)) return false;
+  for (const m of thread?.messages || []) {
+    const text = m.role === 'user' ? userApiText(m) : (m.role === 'tool' ? m.content : '');
+    if (!text) continue;
+    // the whole link, not a prefix of a longer one (e.g. its folder)
+    const hay = docUrlKey(text);
+    for (let i = hay.indexOf(key); i >= 0; i = hay.indexOf(key, i + 1)) {
+      const next = hay.charAt(i + key.length);
+      if (!next || /[\s"'<>()\[\]{},\\|^`]/.test(next)) return true;
+    }
+  }
+  return false;
+}
+async function runReadDocument(thread, args) {
+  const url = String(args.url || '').trim();
+  if (!url) return 'Error: url is required.';
+  if (!urlSeenInThread(thread, url)) {
+    return 'Error: this URL does not appear in the conversation. Only document links given by a tool result or by the user can be read; copy the link exactly as it appears there.';
+  }
+  const maxImages = state.isMultimodal ? DOC_TOOL_MAX_IMAGES : 0;
+  const r = await studioFetch('POST', '/studio/v1/docs/fetch', { url, max_chars: DOC_MODEL_CHARS, max_images: maxImages });
+  const pages = r.units ? ', ' + r.units + (r.kind === 'PDF' ? ' pages' : ' parts') : '';
+  const imgs = Array.isArray(r.images) ? r.images.filter((im) => im && im.data_url) : [];
+  const imgNote = imgs.length ? ', ' + imgs.length + ' page image' + (imgs.length === 1 ? '' : 's') + ' attached' : '';
+  const text = 'Document: ' + (r.name || url) + ' (' + r.kind + pages + ', ' + r.chars + ' characters' + imgNote
+    + (r.truncated ? ', truncated to the first ' + DOC_MODEL_CHARS : '') + ')\n'
+    + (imgs.length
+      ? 'Read both the extracted text and the attached page images carefully. Copy names, numbers and amounts exactly as written; if something is not in the document, say so.\n\n'
+      : 'Answer only from this text. Copy names, numbers and amounts exactly as written; if something is not in the text, say it is not in the document.\n\n')
+    + (r.text || '');
+  if (imgs.length) {
+    return {
+      content: text,
+      images: imgs.map((im) => ({ name: (r.name || 'document') + ' p.' + (im.page || 1), dataUrl: im.data_url })),
+    };
+  }
+  return text;
+}
+const mcpRowsCache = new Map(); // toolCallId -> { len, rows }
+function mcpToolMsgRows(m) {
+  if (!m || m.role !== 'tool' || !String(m.name || '').startsWith('mcp__')) return null;
+  const c = m.content || '';
+  const hit = mcpRowsCache.get(m.toolCallId);
+  if (hit && hit.len === c.length) return hit.rows;
+  const rows = mcpRowsOf(c);
+  mcpRowsCache.set(m.toolCallId, { len: c.length, rows });
+  return rows;
+}
+function mcpIsCondensed(m) { return (m.content || '').length > MCP_MODEL_BUDGET && !!mcpToolMsgRows(m); }
+function mcpColumns(rows) {
+  const cols = [];
+  for (const r of rows.slice(0, 200)) for (const k of Object.keys(r)) if (!cols.includes(k)) cols.push(k);
+  return cols;
+}
+function mcpJsonWithin(rows, budget) {
+  let out = [];
+  let size = 2;
+  for (const r of rows) {
+    const s = JSON.stringify(r);
+    if (size + s.length + 1 > budget) break;
+    out.push(r);
+    size += s.length + 1;
+  }
+  return out;
+}
+// What the model sees instead of a too-large MCP result.
+function mcpModelContent(m) {
+  const c = m.content || '';
+  if (c.length <= MCP_MODEL_BUDGET || /^Error/.test(c)) return c;
+  const rows = mcpToolMsgRows(m);
+  if (!rows) {
+    return c.slice(0, MCP_MODEL_BUDGET) + '\n\n[cmod-studio note] Output truncated: you only see the first ' + MCP_MODEL_BUDGET
+      + ' of ' + c.length + ' characters. Do not guess about the part you cannot see.';
+  }
+  const cols = mcpColumns(rows);
+  const summary = [];
+  for (const col of cols) {
+    const counts = new Map();
+    for (const r of rows) { const k = mcpCellText(r[col]); counts.set(k, (counts.get(k) || 0) + 1); }
+    if (counts.size === rows.length) { summary.push(col + ': unique per row'); continue; }
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12)
+      .map(([v, n]) => (v === '' ? '(empty)' : v) + ' ' + n).join(', ');
+    summary.push(col + ': ' + counts.size + ' distinct values; most common: ' + top);
+  }
+  const sample = mcpJsonWithin(rows, Math.min(12000, MCP_MODEL_BUDGET / 4)).slice(0, 25);
+  return '[cmod-studio note] This MCP result is too large for your context, so you only see a summary. '
+    + 'The FULL result has exactly ' + rows.length + ' rows (columns: ' + cols.join(', ') + ') and is shown to the user as a searchable table. '
+    + 'You can see only the ' + sample.length + ' sample rows below. For any question about other rows (find, filter, list a subset, count), '
+    + 'call ' + MCP_QUERY_TOOL + ' with result_id "' + m.toolCallId + '" instead of guessing; never invent rows, names, codes or counts. '
+    + 'Do not group the data into categories of your own; any example you give must be copied verbatim from rows you were shown.\n'
+    + 'Column summary (exact, over all ' + rows.length + ' rows):\n- ' + summary.join('\n- ') + '\n'
+    + 'Sample rows (first ' + sample.length + '):\n' + JSON.stringify(sample);
+}
+function mcpQueryToolDef() {
+  return {
+    type: 'function',
+    function: {
+      name: MCP_QUERY_TOOL,
+      description: 'Search, filter or count the rows of a large MCP result that was condensed for you (the user sees the full table). '
+        + 'Use it for any question about rows you were not shown: e.g. corporates of one payor (column "payor_code", equals "ALLIANZ"), '
+        + 'names containing a word (contains "BANK", column "name"), or how many rows per value (count_by "payor_code"). '
+        + 'Returns the exact number of matches and up to `limit` matching rows.',
+      parameters: {
+        type: 'object',
+        properties: {
+          result_id: { type: 'string', description: 'result_id from the condensed-result note; defaults to the most recent large result' },
+          column: { type: 'string', description: 'Column that contains / equals applies to; omit to search every column' },
+          contains: { type: 'string', description: 'Case-insensitive substring to match' },
+          equals: { type: 'string', description: 'Case-insensitive exact value to match' },
+          count_by: { type: 'string', description: 'Column to group the matching rows by; returns the count per value' },
+          limit: { type: 'integer', description: 'Max rows to return (default 50, max 200)' },
+        },
+      },
+    },
+  };
+}
+function threadHasCondensedMcp(thread) { return (thread?.messages || []).some((m) => m.role === 'tool' && mcpIsCondensed(m)); }
+function runMcpQuery(thread, args) {
+  const tools = (thread?.messages || []).filter((m) => m.role === 'tool' && mcpToolMsgRows(m));
+  const src = (args.result_id && tools.find((m) => m.toolCallId === args.result_id))
+    || [...tools].reverse().find((m) => mcpIsCondensed(m)) || tools[tools.length - 1];
+  if (!src) return 'Error: there is no MCP result with rows in this chat to query.';
+  const rows = mcpToolMsgRows(src);
+  const cols = mcpColumns(rows);
+  const col = args.column ? String(args.column) : '';
+  if (col && !cols.includes(col)) return 'Error: unknown column "' + col + '". Columns: ' + cols.join(', ');
+  if (args.count_by && !cols.includes(String(args.count_by))) return 'Error: unknown count_by column "' + args.count_by + '". Columns: ' + cols.join(', ');
+  const has = args.contains != null && String(args.contains) !== '' ? String(args.contains).toLowerCase() : null;
+  const eq = args.equals != null && String(args.equals) !== '' ? String(args.equals).toLowerCase() : null;
+  const fields = (r) => (col ? [r[col]] : cols.map((c) => r[c])).map((v) => mcpCellText(v).toLowerCase());
+  const matches = rows.filter((r) => {
+    const f = fields(r);
+    return (has == null || f.some((x) => x.includes(has))) && (eq == null || f.some((x) => x === eq));
+  });
+  const limit = Math.max(1, Math.min(200, Number(args.limit) || 50));
+  const out = { result_id: src.toolCallId, total_rows: rows.length, matches: matches.length };
+  if (args.count_by) {
+    const counts = new Map();
+    for (const r of matches) { const k = mcpCellText(r[args.count_by]); counts.set(k, (counts.get(k) || 0) + 1); }
+    out.distinct_values = counts.size;
+    out.counts = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 200).map(([value, count]) => ({ value, count }));
+  } else {
+    out.rows = mcpJsonWithin(matches.slice(0, limit), MCP_MODEL_BUDGET - 2000);
+    out.rows_returned = out.rows.length;
+    if (out.rows_returned < matches.length) out.note = 'Only the first ' + out.rows_returned + ' of ' + matches.length + ' matches are included; say so, and do not guess the rest.';
+  }
+  return JSON.stringify(out);
+}
+function csvCell(s) { return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+function mcpTableCard(rows, title) {
+  const cols = [];
+  for (const r of rows.slice(0, 200)) for (const k of Object.keys(r)) if (!cols.includes(k)) cols.push(k);
+  const card = el('div', 'mcp-table-card');
+  const bar = el('div', 'mcp-table-bar');
+  const count = el('span', 'mcp-table-count');
+  const search = el('input');
+  search.type = 'search';
+  search.placeholder = 'Search rows…';
+  const dl = el('button', 'action-btn');
+  dl.type = 'button';
+  dl.title = 'Download the visible rows as CSV';
+  dl.append(icon('download', 'i sm'), 'CSV');
+  bar.append(icon('plug', 'i sm'), el('span', 'mcp-table-title', title), count, search, dl);
+  const scroller = el('div', 'mcp-table-scroll');
+  const table = el('table', 'mcp-table');
+  const hr = el('tr');
+  hr.append(el('th', null, '#'));
+  for (const c of cols) hr.append(el('th', null, c));
+  const thead = el('thead');
+  thead.append(hr);
+  const tbody = el('tbody');
+  table.append(thead, tbody);
+  scroller.append(table);
+  let shown = rows;
+  const render = () => {
+    const q = search.value.trim().toLowerCase();
+    shown = q ? rows.filter((r) => cols.some((c) => mcpCellText(r[c]).toLowerCase().includes(q))) : rows;
+    const frag = document.createDocumentFragment();
+    shown.slice(0, MCP_TABLE_MAX_ROWS).forEach((r, i) => {
+      const tr = el('tr');
+      tr.append(el('td', 'muted', String(i + 1)));
+      for (const c of cols) {
+        const txt = mcpCellText(r[c]);
+        const td = el('td');
+        if (/^https?:\/\/\S+$/.test(txt)) {
+          const a = el('a', null, isDocLink(txt) ? docNameOf(txt) : txt);
+          a.href = txt; a.target = '_blank'; a.rel = 'noopener noreferrer';
+          td.append(a);
+        } else td.textContent = txt;
+        td.title = txt;
+        tr.append(td);
+      }
+      frag.append(tr);
+    });
+    tbody.replaceChildren(frag);
+    count.textContent = (q ? shown.length + ' of ' : '') + rows.length + (rows.length === 1 ? ' row' : ' rows')
+      + (shown.length > MCP_TABLE_MAX_ROWS ? ' · first ' + MCP_TABLE_MAX_ROWS + ' shown, search to narrow' : '');
+  };
+  search.addEventListener('input', render);
+  dl.addEventListener('click', () => {
+    const lines = [cols.map(csvCell).join(',')]
+      .concat(shown.map((r) => cols.map((c) => csvCell(mcpCellText(r[c]))).join(',')));
+    const a = el('a');
+    a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+    a.download = (title.replace(/[^\w.-]+/g, '_') || 'mcp-result') + '.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+  render();
+  card.append(bar, scroller);
+  return card;
+}
 function webActivityDom(thread, msg, calls, streaming) {
+  const dataCards = [];
   const box = el('details', 'think-box web-box');
   const sum = el('summary');
   const label = el('span', 't-label');
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
   const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
-  const hasMcp = calls.some((tc) => isMcpToolName(tc.name));
+  const hasMcp = calls.some((tc) => isMcpToolName(tc.name) || isMcpHelperTool(tc.name));
   sum.append(icon(hasMcp ? 'plug' : (hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search'))), 'i sm'), label, icon('chev', 'i sm chev'));
   const list = el('div', 'web-steps');
   let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, videos = 0, mcps = 0, reading = false, generating = false, speaking = false, filming = false, callingMcp = false;
@@ -5060,13 +5405,37 @@ function webActivityDom(thread, msg, calls, streaming) {
       if (isMcpToolName(tc.name)) callingMcp = true;
     }
     const step = el('div', 'web-step');
-    if (isMcpToolName(tc.name)) {
+    if (tc.name === DOC_TOOL) {
+      mcps++;
+      if (!res) callingMcp = true;
+      let name = '';
+      try { name = decodeURIComponent(String(args.url || '').split(/[?#]/)[0].split('/').pop() || ''); } catch (_) { name = String(args.url || ''); }
+      const a = el('a', null, name || hostOf(args.url));
+      a.href = args.url || '#'; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = args.url || '';
+      step.append(icon('file', 'i sm'), el('span', null, 'Read document'), a);
+      const meta = res && !failed ? (res.content || '').match(/^Document: .* \(([^)]*)\)/) : null;
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : (meta ? meta[1] : 'done')));
+      list.append(step);
+    } else if (tc.name === MCP_QUERY_TOOL) {
+      mcps++;
+      const what = [args.column && 'column ' + args.column, args.equals && '= "' + args.equals + '"', args.contains && 'contains "' + args.contains + '"', args.count_by && 'count by ' + args.count_by]
+        .filter(Boolean).join(' · ') || 'all rows';
+      step.append(icon('search', 'i sm'), el('span', null, 'Query MCP result: ' + what));
+      let q = null;
+      try { q = res && !failed ? JSON.parse(res.content) : null; } catch (_) {}
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : (q ? q.matches + ' of ' + q.total_rows + ' rows' : 'done')));
+      list.append(step);
+      const qRows = q && (q.counts || q.rows);
+      if (qRows && qRows.length >= 2) dataCards.push(mcpTableCard(qRows, q.counts ? 'Count by ' + args.count_by : 'Query result'));
+    } else if (isMcpToolName(tc.name)) {
       mcps++;
       const entry = mcpRuntime.toolMap.get(tc.name);
       const disp = (entry?.server?.name ? entry.server.name + ' · ' : '') + (entry?.toolName || tc.name);
       step.append(icon('plug', 'i sm'), el('span', null, disp));
-      if (res) step.append(el('span', 'muted', failed ? 'failed' : 'done'));
+      const rows = res && !failed ? mcpRowsOf(res.content) : null;
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : (rows ? rows.length + (rows.length === 1 ? ' row' : ' rows') : 'done')));
       list.append(step);
+      if (rows && rows.length >= 2) dataCards.push(mcpTableCard(rows, disp));
     } else if (tc.name === 'generate_video' || tc.name === 'compose_story_video') {
       videos++;
       const rawDesc = tc.name === 'compose_story_video'
@@ -5150,7 +5519,11 @@ function webActivityDom(thread, msg, calls, streaming) {
     list.append(b);
     box.open = true;
   }
-  return box;
+  if (!dataCards.length) return box;
+  // Outside the (collapsed) details box so the data is visible without a click.
+  const frag = document.createDocumentFragment();
+  frag.append(box, ...dataCards);
+  return frag;
 }
 
 // Results answering assistant message `msg`'s tool calls: the tool messages right after it (ids
@@ -5384,12 +5757,21 @@ function deleteMessage(idx) {
   renderMessages();
   scheduleCtxMeter();
 }
-function submitToolResult(thread, assistantMsg, tc, content) {
+function submitToolResult(thread, assistantMsg, tc, result) {
   if (state.abortCtrl) return;
   const idx = thread.messages.indexOf(assistantMsg);
   let insertAt = idx + 1;
   while (thread.messages[insertAt]?.role === 'tool') insertAt++;
-  thread.messages.splice(insertAt, 0, { role: 'tool', toolCallId: tc.id, name: tc.name, content: content.trim() || '(empty result)' });
+  const isObj = result && typeof result === 'object';
+  const rawContent = isObj ? String(result.content || '') : String(result || '');
+  const images = isObj && Array.isArray(result.images) ? result.images.filter((i) => i && i.dataUrl) : [];
+  thread.messages.splice(insertAt, 0, {
+    role: 'tool',
+    toolCallId: tc.id,
+    name: tc.name,
+    content: rawContent.trim() || '(empty result)',
+    ...(images.length ? { images } : {}),
+  });
   saveThreads();
   const pending = cur(assistantMsg).toolCalls.filter((t) => t.id && !hasToolResult(thread, t.id, assistantMsg));
   if (pending.length) { renderMessages(); return; }
@@ -5453,13 +5835,18 @@ function userApiText(m) {
   return text;
 }
 function fullSystem(thread) {
-  let s = threadSystem(thread).trim();
+  // MCP hint goes first on purpose: after the image/audio/video "ALWAYS call ..." hints the model
+  // skipped the MCP tool and invented data in most runs; first, it called it 10/10 in every config.
+  rebuildMcpToolMap();
+  let s = mcpSystemHint();
+  const own = threadSystem(thread).trim();
+  if (own) s = (s ? s + '\n\n' : '') + own;
   if (webActive()) s = (s ? s + '\n\n' : '') + webSystemHint();
   if (imgActive()) s = (s ? s + '\n\n' : '') + imageSystemHint();
   if (audioActive()) s = (s ? s + '\n\n' : '') + audioSystemHint();
   if (videoActive()) s = (s ? s + '\n\n' : '') + videoSystemHint();
-  if (!prefs.artifactHints) return s;
-  return (s ? s + '\n\n' : '') + artifactHint();
+  if (prefs.artifactHints) s = (s ? s + '\n\n' : '') + artifactHint();
+  return s;
 }
 function buildApiMessages(thread, upto) {
   const out = [];
@@ -5478,7 +5865,16 @@ function buildApiMessages(thread, upto) {
       if (v.toolCalls?.length) o.tool_calls = v.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.args || '{}' } }));
       out.push(o);
     } else if (m.role === 'tool') {
-      out.push({ role: 'tool', tool_call_id: m.toolCallId, content: m.content || '' });
+      const imgs = state.isMultimodal ? (m.images || []).filter((i) => i && i.dataUrl) : [];
+      if (imgs.length) {
+        out.push({
+          role: 'tool',
+          tool_call_id: m.toolCallId,
+          content: [{ type: 'text', text: mcpModelContent(m) }, ...imgs.map((i) => ({ type: 'image_url', image_url: { url: i.dataUrl } }))],
+        });
+      } else {
+        out.push({ role: 'tool', tool_call_id: m.toolCallId, content: mcpModelContent(m) });
+      }
     }
   }
   return out;
@@ -5510,6 +5906,8 @@ function buildRequestBody(thread, upto) {
     ...(audioActive() ? [AUDIO_TOOL] : []),
     ...(videoActive() ? [VIDEO_TOOL, COMPOSE_VIDEO_TOOL] : []),
     ...mcpToolsForRequest(),
+    ...(threadHasCondensedMcp(thread) ? [mcpQueryToolDef()] : []),
+    ...(mcpRuntime.toolMap.size > 0 ? [docToolDef()] : []),
   ];
   const builtInNames = new Set(builtIn.map((t) => t.function?.name));
   const allTools = builtIn.length ? [...userTools.filter((t) => !builtInNames.has(t.function?.name)), ...builtIn] : userTools;
@@ -5538,13 +5936,16 @@ async function runCompletion(thread, msg, opts = {}) {
   const ui = state.handles[idx];
   const v = cur(msg);
   const headers = authHeaders({ 'Content-Type': 'application/json', 'X-Cmod-Priority': prefs.lane });
+  state.abortCtrl = new AbortController();
+  setBusy(true);
+  if (mcpRuntime.loading) $('live-tps-pill').textContent = 'connecting MCP…';
+  await mcpDefaultsReady();
+  await retryFailedMcpDefaults();
   const reqBody = buildRequestBody(thread, idx);
   if (opts.cont) {
     reqBody.messages.push({ role: 'assistant', content: v.text });
     v.finish = null;
   }
-  state.abortCtrl = new AbortController();
-  setBusy(true);
   $('live-tps-pill').textContent = 'waiting…';
   state.stick = true;
   ui.refresh(true);
@@ -7175,10 +7576,99 @@ function artifactDoc(a, token) {
   if (/<html[\s>]/i.test(doc)) return doc.replace(/<html[^>]*>/i, (m) => m + probe);
   return probe + doc;
 }
+// Document preview: PDF / image links (in answers, tool steps and MCP tables) open in this panel
+// instead of a new tab. The file comes through /studio/v1/docs/raw (internal hosts, API key) and
+// is shown from a blob URL; the server only returns PDFs and raster images, sniffed from the bytes.
+const DOC_LINK_RE = /\.(pdf|png|jpe?g|gif|webp|tiff?)$/i;
+const DOC_VIEW_TYPES = /^(application\/pdf|image\/(png|jpeg|gif|webp))$/;
+function isDocLink(href) {
+  let u;
+  try { u = new URL(href, location.href); } catch (_) { return false; }
+  return /^https?:$/.test(u.protocol) && u.origin !== location.origin && DOC_LINK_RE.test(u.pathname);
+}
+function docNameOf(url) {
+  try { return decodeURIComponent(new URL(url).pathname.split('/').pop()) || url; } catch (_) { return url; }
+}
+function setArtifactMode(doc) {
+  $('artifact-tabs').hidden = doc;
+  $('artifact-copy').title = doc ? 'Copy link' : 'Copy code';
+  $('artifact-frame').hidden = doc;
+  $('artifact-code').hidden = true;
+  $('artifact-doc').hidden = !doc;
+  if (doc) $('artifact-errors').hidden = true;
+}
+function releaseDocPreview() {
+  const a = state.artifact;
+  if (a && a.kind === 'doc' && a.blobUrl) { URL.revokeObjectURL(a.blobUrl); a.blobUrl = null; }
+  $('artifact-doc').replaceChildren();
+}
+function openDocPreview(url) {
+  releaseDocPreview();
+  const a = { kind: 'doc', url, title: docNameOf(url), h: 'doc:' + url, code: '' };
+  state.artifact = a;
+  state.artifactToken = null;
+  $('artifact-frame').removeAttribute('srcdoc');
+  $('artifact-frame').src = 'about:blank';
+  setArtifactMode(true);
+  $('artifact-title').textContent = a.title;
+  $('artifact-meta').textContent = 'loading…';
+  $('artifact-panel').classList.remove('hidden');
+  if (window.innerWidth < 1280) setDrawer(false);
+  document.querySelectorAll('.artifact-card.active').forEach((c) => c.classList.remove('active'));
+  loadDocPreview(a);
+}
+async function loadDocPreview(a) {
+  const box = $('artifact-doc');
+  box.replaceChildren(el('div', 'doc-msg muted', 'Loading document…'));
+  try {
+    const r = await fetch('/studio/v1/docs/raw', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ url: a.url }) });
+    if (!r.ok) {
+      let m = 'HTTP ' + r.status;
+      try { const j = await r.json(); m = (j.error && (j.error.message || j.error)) || m; } catch (_) {}
+      throw new Error(m);
+    }
+    const type = (r.headers.get('content-type') || '').split(';')[0].trim();
+    if (!DOC_VIEW_TYPES.test(type)) throw new Error('unsupported file type ' + type);
+    const blob = new Blob([await r.arrayBuffer()], { type });
+    if (state.artifact !== a) return;
+    if (a.blobUrl) URL.revokeObjectURL(a.blobUrl);
+    a.blobUrl = URL.createObjectURL(blob);
+    a.mime = type;
+    $('artifact-meta').textContent = (type === 'application/pdf' ? 'PDF' : type.slice(6).toUpperCase()) + ' · ' + fmtBytes(blob.size);
+    if (type === 'application/pdf') {
+      const f = el('iframe');
+      f.title = a.title;
+      f.src = a.blobUrl;
+      box.replaceChildren(f);
+    } else {
+      const img = el('img');
+      img.alt = a.title;
+      img.src = a.blobUrl;
+      box.replaceChildren(img);
+    }
+  } catch (e) {
+    if (state.artifact !== a) return;
+    $('artifact-meta').textContent = 'preview failed';
+    const msg = el('div', 'doc-msg');
+    const o = el('a', null, 'Open the original link in a new tab');
+    o.href = a.url; o.target = '_blank'; o.rel = 'noopener noreferrer';
+    msg.append(el('div', null, 'Could not preview this document: ' + e.message), o);
+    box.replaceChildren(msg);
+  }
+}
+$('messages').addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const link = e.target.closest && e.target.closest('a[href]');
+  if (!link || link.hasAttribute('download') || !isDocLink(link.href)) return;
+  e.preventDefault();
+  openDocPreview(link.href);
+});
 function openArtifact(a) {
   a.h = hashStr(a.code);
   a.title = artifactTitle(a.kind, a.code);
+  releaseDocPreview();
   state.artifact = a;
+  setArtifactMode(false);
   $('artifact-title').textContent = a.title;
   $('artifact-meta').textContent = `${a.kind} · ${a.code.split('\n').length} lines · sandboxed`;
   $('artifact-panel').classList.remove('hidden');
@@ -7190,6 +7680,7 @@ function openArtifact(a) {
 function loadArtifact() {
   const a = state.artifact;
   if (!a) return;
+  if (a.kind === 'doc') { loadDocPreview(a); return; }
   state.artifactToken = Math.random().toString(36).slice(2) + Date.now().toString(36);
   state.artifactErrors = [];
   renderArtifactErrors();
@@ -7197,6 +7688,7 @@ function loadArtifact() {
 }
 function closeArtifact() {
   if (!state.artifact) return;
+  releaseDocPreview();
   state.artifact = null;
   state.artifactToken = null;
   $('artifact-panel').classList.add('hidden');
@@ -7249,15 +7741,24 @@ window.addEventListener('message', (e) => {
 segBind('artifact-tabs', 'v', setArtifactTab);
 $('artifact-reload').addEventListener('click', loadArtifact);
 $('artifact-close').addEventListener('click', closeArtifact);
-$('artifact-copy').addEventListener('click', () => state.artifact && copyText(state.artifact.code, $('artifact-copy')));
+$('artifact-copy').addEventListener('click', () => state.artifact && copyText(state.artifact.kind === 'doc' ? state.artifact.url : state.artifact.code, $('artifact-copy')));
 $('artifact-download').addEventListener('click', () => {
   const a = state.artifact;
   if (!a) return;
+  if (a.kind === 'doc') {
+    if (!a.blobUrl) return;
+    const x = el('a');
+    x.href = a.blobUrl;
+    x.download = a.mime === 'image/png' && !/\.png$/i.test(a.title) ? a.title.replace(/\.[^.]*$/, '') + '.png' : a.title;
+    x.click();
+    return;
+  }
   download(safeName(a.title) + (a.kind === 'svg' ? '.svg' : '.html'), a.code, a.kind === 'svg' ? 'image/svg+xml' : 'text/html');
 });
 $('artifact-open').addEventListener('click', () => {
   const a = state.artifact;
   if (!a) return;
+  if (a.kind === 'doc') { window.open(a.blobUrl || a.url, '_blank', 'noopener'); return; }
   // The new tab hosts only our wrapper; the model's code still runs inside a sandboxed
   // (opaque-origin) iframe, so it cannot reach this app's storage or API key.
   const esc = (t) => t.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));

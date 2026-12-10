@@ -481,8 +481,10 @@ pub async fn messages(
     if canonical.stream {
         let fallback_id = canonical.request_id.clone();
         let fallback_model = canonical.model.clone();
+        // Repair tool-call args the native parser typed as numbers where the schema wants strings.
+        let mut arg_fix = crate::ir::tool_args::ToolArgCoercer::new(&canonical.tools);
         let stream = match state.backend.chat_stream(canonical).await {
-            Ok(s) => s,
+            Ok(s) => Box::pin(s.map(move |r| r.map(|ev| arg_fix.fix_event(ev)))) as crate::backend::EventStream,
             Err(err) => {
                 if record_proto_telemetry {
                     state.telemetry.record_request(crate::telemetry::make_request_record(
@@ -764,8 +766,10 @@ pub async fn messages(
         let thinking_enabled = !canonical.sampling.non_thinking;
         let assigned_slot = canonical.assigned_slot;
         let prefix_hash = canonical.prefix_hash.clone();
+        let arg_fix = crate::ir::tool_args::ToolArgCoercer::new(&canonical.tools);
         match state.backend.chat_complete(canonical).await {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                resp.tool_calls.iter_mut().for_each(|tc| arg_fix.fix_call(tc));
                 let elapsed_ms = started_at.elapsed().as_millis() as u64;
                 if record_proto_telemetry {
                     let tps = if elapsed_ms > 0 {

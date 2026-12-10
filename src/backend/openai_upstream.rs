@@ -134,6 +134,20 @@ impl OpenAiUpstreamBackend {
                     messages.push(Value::Object(obj));
                 }
                 Role::Tool => {
+                    let images: Vec<Value> = msg
+                        .parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Image { mime_type, base64 } => Some(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{mime_type};base64,{base64}")
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut attached_images = false;
                     for part in &msg.parts {
                         if let ContentPart::ToolResult {
                             tool_call_id,
@@ -141,11 +155,22 @@ impl OpenAiUpstreamBackend {
                             ..
                         } = part
                         {
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": tool_call_id,
-                                "content": content,
-                            }));
+                            if !images.is_empty() && !attached_images {
+                                let mut arr = vec![json!({ "type": "text", "text": content })];
+                                arr.extend(images.clone());
+                                attached_images = true;
+                                messages.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": tool_call_id,
+                                    "content": arr,
+                                }));
+                            } else {
+                                messages.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": tool_call_id,
+                                    "content": content,
+                                }));
+                            }
                         }
                     }
                 }

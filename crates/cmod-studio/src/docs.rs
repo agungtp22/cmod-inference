@@ -44,6 +44,7 @@ const MIN_PAGE_TEXT: usize = 20;
 pub const PAGE_MAX_SIDE: u32 = 2400;
 const DEFAULT_MAX_IMAGES: usize = 20;
 const MAX_IMAGES: usize = 60;
+const MAX_OCR_PAGES: usize = 20;
 /// Documents parsed at the same time; more wait for a slot.
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -55,6 +56,7 @@ pub enum Kind {
     Sheet,
     Odt,
     Odp,
+    Image,
 }
 
 impl Kind {
@@ -68,15 +70,17 @@ impl Kind {
             "xlsx" | "xlsm" | "xlsb" | "xls" | "xla" | "xlam" | "ods" => Kind::Sheet,
             "odt" | "ott" => Kind::Odt,
             "odp" | "otp" => Kind::Odp,
+            "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" => Kind::Image,
             "doc" | "dot" => return Err("legacy .doc files are not supported: save it as .docx or PDF and attach it again".into()),
             "ppt" | "pps" | "pot" => return Err("legacy .ppt files are not supported: save it as .pptx or PDF and attach it again".into()),
-            _ => return Err(format!("unsupported document type .{ext} (PDF, Word, Excel, PowerPoint and OpenDocument are supported)")),
+            _ => return Err(format!("unsupported document type .{ext} (PDF, Word, Excel, PowerPoint, OpenDocument and images are supported)")),
         };
         let zip = data.starts_with(b"PK\x03\x04");
         let ok = match kind {
             Kind::Pdf => data.len() >= 5 && data[..data.len().min(1024)].windows(5).any(|w| w == b"%PDF-"),
             // .xls is OLE2, the rest of the spreadsheets are zips.
             Kind::Sheet => zip || data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]),
+            Kind::Image => is_image_magic(data),
             _ => zip,
         };
         if ok {
@@ -94,8 +98,17 @@ impl Kind {
             Kind::Sheet => "spreadsheet",
             Kind::Odt => "OpenDocument text",
             Kind::Odp => "OpenDocument presentation",
+            Kind::Image => "image",
         }
     }
+}
+
+fn is_image_magic(b: &[u8]) -> bool {
+    b.starts_with(b"\x89PNG\r\n\x1a\n")
+        || b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP")
+        || b.starts_with(b"II*\0")
+        || b.starts_with(b"MM\0*")
 }
 
 /// Text of a document, plus how many pages / slides / sheets it had, and for PDFs the images of
@@ -109,6 +122,8 @@ pub struct Extracted {
     pub skipped: Vec<u32>,
     /// Scanned pages left out because of the image limit.
     pub over_limit: Vec<u32>,
+    /// Scanned pages queued for local OCR fallback (when `max_images == 0` or beyond `max_images`).
+    pub ocr_candidates: Vec<PageImage>,
 }
 
 /// A scanned PDF page as a JPEG.
@@ -132,6 +147,7 @@ pub fn extract_doc_with(kind: Kind, data: &[u8], max_images: usize) -> Result<Ex
         Kind::Sheet => sheet(data)?,
         Kind::Odt => odf(data, false)?,
         Kind::Odp => odf(data, true)?,
+        Kind::Image => standalone_image(data, max_images)?,
     };
     out.text = tidy(&out.text);
     Ok(out)
@@ -152,9 +168,6 @@ pub async fn extract(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     s.tenant(&headers)?;
-    if body.is_empty() {
-        return Err(ApiError::bad_request("empty document"));
-    }
     if body.len() > MAX_DOC_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -162,30 +175,238 @@ pub async fn extract(
             format!("document is larger than {} MB", MAX_DOC_BYTES >> 20),
         ));
     }
-    let unreadable = |m: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request_error", m);
-    let kind = Kind::detect(&q.name, &body).map_err(unreadable)?;
     let max_chars = q.max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(1_000, MAX_CHARS);
     let max_images = q.max_images.unwrap_or(DEFAULT_MAX_IMAGES).min(MAX_IMAGES);
+    extract_json(&s.ocr, q.name, body.to_vec(), max_chars, max_images).await.map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct FetchDocReq {
+    url: String,
+    max_chars: Option<usize>,
+    max_images: Option<usize>,
+}
+
+/// `POST /studio/v1/docs/fetch`: downloads a document by URL (for the UI's `read_document` tool,
+/// e.g. a claim document link an MCP tool returned) and extracts it like `/studio/v1/extract`.
+/// Public hosts only, plus the internal hosts listed in `CMOD_DOC_FETCH_HOSTS`.
+pub async fn fetch(
+    State(s): State<Arc<Studio>>,
+    headers: HeaderMap,
+    Json(req): Json<FetchDocReq>,
+) -> ApiResult<Json<Value>> {
+    s.tenant(&headers)?;
+    let dl = crate::web::download(&req.url, MAX_DOC_BYTES, &crate::web::private_doc_hosts()).await?;
+    let name = doc_name(&dl.url, &dl.content_type);
+    let max_chars = req.max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(1_000, MAX_CHARS);
+    let max_images = req.max_images.unwrap_or(0).min(MAX_IMAGES);
+    let mut v = extract_json(&s.ocr, name, dl.bytes, max_chars, max_images).await?;
+    v["url"] = json!(dl.url.as_str());
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub struct RawDocReq {
+    url: String,
+}
+
+/// `POST /studio/v1/docs/raw`: the file at `url` itself, for the UI's document preview panel
+/// (the browser can't load an internal host or send the API key from an `<iframe src>`). Only
+/// PDFs and images are served, with the type sniffed from the bytes (never the upstream header),
+/// so the page can't be handed HTML or SVG to run. TIFF (common for faxed documents) becomes PNG.
+pub async fn raw(State(s): State<Arc<Studio>>, headers: HeaderMap, Json(req): Json<RawDocReq>) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    s.tenant(&headers)?;
+    let dl = crate::web::download(&req.url, MAX_DOC_BYTES, &crate::web::private_doc_hosts()).await?;
+    let _slot = SLOTS.acquire().await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
+    let (mime, bytes) = match tokio::task::spawn_blocking(move || viewable(dl.bytes)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(m)) => return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request_error", m)),
+        Err(_) => return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request_error", "could not read this file")),
+    };
+    use axum::http::header;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_DISPOSITION, "inline"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `(content type, bytes)` of a file the preview panel can show: PDF, PNG, JPEG, GIF, WebP as
+/// they are; TIFF converted to PNG (first page).
+fn viewable(b: Vec<u8>) -> Result<(&'static str, Vec<u8>), String> {
+    let head = &b[..b.len().min(1024)];
+    if head.windows(5).any(|w| w == b"%PDF-") {
+        return Ok(("application/pdf", b));
+    }
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(("image/png", b));
+    }
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok(("image/jpeg", b));
+    }
+    if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        return Ok(("image/gif", b));
+    }
+    if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        return Ok(("image/webp", b));
+    }
+    if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+        let img = image::load_from_memory_with_format(&b, image::ImageFormat::Tiff).map_err(|e| format!("could not read this TIFF: {e}"))?;
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        return Ok(("image/png", out.into_inner()));
+    }
+    Err("this file can't be previewed (only PDF and images are shown here)".into())
+}
+
+/// File name for a downloaded document: the URL's last path segment (percent-decoded), with an
+/// extension taken from the content type when the name has no known one.
+fn doc_name(url: &reqwest::Url, content_type: &str) -> String {
+    let last = url.path_segments().and_then(|mut p| p.next_back()).unwrap_or_default();
+    let mut name = percent_decode(last);
+    if name.is_empty() {
+        name = "document".into();
+    }
+    let ext_known = Kind::detect(&name, b"").map_or_else(|e| !e.starts_with("unsupported document type"), |_| true);
+    if !ext_known {
+        let ct = content_type.split(';').next().unwrap_or("").trim();
+        let ext = match ct {
+            "application/pdf" => "pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+            "application/vnd.ms-excel" => "xls",
+            "application/vnd.oasis.opendocument.text" => "odt",
+            "application/vnd.oasis.opendocument.presentation" => "odp",
+            "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/tiff" => "tiff",
+            _ => "",
+        };
+        if !ext.is_empty() {
+            name = format!("{name}.{ext}");
+        }
+    }
+    name
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extracts `body` (named `name`) into the JSON the UI gets from `/studio/v1/extract`.
+async fn extract_json(
+    ocr: &crate::ocr::OcrEngine,
+    name: String,
+    body: Vec<u8>,
+    max_chars: usize,
+    max_images: usize,
+) -> ApiResult<Value> {
+    if body.is_empty() {
+        return Err(ApiError::bad_request("empty document"));
+    }
+    let unreadable = |m: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request_error", m);
+    let kind = Kind::detect(&name, &body).map_err(unreadable)?;
 
     let _slot = SLOTS.acquire().await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
     let job = tokio::task::spawn_blocking(move || extract_doc_with(kind, &body, max_images));
-    let out = match tokio::time::timeout(TIMEOUT, job).await {
+    let mut out = match tokio::time::timeout(TIMEOUT, job).await {
         Err(_) => return Err(unreadable(format!("reading this {} took too long", kind.label()))),
         // A parser panic (malformed file) ends up here, not in the server.
         Ok(Err(_)) => return Err(unreadable(format!("could not read this {} (the file may be damaged)", kind.label()))),
         Ok(Ok(Err(e))) => return Err(unreadable(format!("could not read this {}: {e}", kind.label()))),
         Ok(Ok(Ok(out))) => out,
     };
+
+    // Local OCR fallback (ONNX PP-OCRv6 medium) for scanned pages / images not sent to a vision model.
+    let mut ocr_pages_done = 0usize;
+    let mut ocr_error: Option<String> = None;
+    if !out.ocr_candidates.is_empty() && ocr.config.enabled {
+        let candidates = std::mem::take(&mut out.ocr_candidates);
+        let mut ocr_sections = Vec::new();
+        let mut ocr_succeeded_pages = Vec::new();
+        for im in candidates {
+            match ocr.recognize_bytes(im.jpeg).await {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        ocr_sections.push(format!("--- Page {} (OCR) ---\n{trimmed}", im.page));
+                        ocr_succeeded_pages.push(im.page);
+                        ocr_pages_done += 1;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(page = im.page, error = %e, "cmod-studio: local OCR failed on page");
+                    if ocr_error.is_none() {
+                        ocr_error = Some(e);
+                    }
+                    break;
+                }
+            }
+        }
+        if !ocr_succeeded_pages.is_empty() {
+            out.over_limit.retain(|p| !ocr_succeeded_pages.contains(p));
+            // Strip any stale "(Scanned pages not included: ...)" footer and rebuild if needed.
+            let stripped: Vec<&str> = out
+                .text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("(Scanned pages not included:"))
+                .collect();
+            let mut combined = stripped.join("\n");
+            for sec in ocr_sections {
+                if !combined.is_empty() {
+                    combined.push_str("\n\n");
+                }
+                combined.push_str(&sec);
+            }
+            let mut missing: Vec<u32> = out.skipped.iter().chain(&out.over_limit).copied().collect();
+            missing.sort_unstable();
+            if !missing.is_empty() {
+                let list: Vec<String> = missing.iter().map(u32::to_string).collect();
+                combined.push_str(&format!("\n\n(Scanned pages not included: {})", list.join(", ")));
+            }
+            out.text = tidy(&combined);
+        }
+    }
+
     let only_index = out.images.is_empty() && out.text.lines().all(|l| l.trim().is_empty() || l.starts_with("(Scanned pages"));
     if only_index {
         return Err(unreadable(match kind {
-            Kind::Pdf if !out.over_limit.is_empty() && max_images == 0 => {
-                "this PDF is scanned (no text layer): reading it needs a vision model (start cmod serve with --mmproj)".into()
+            Kind::Pdf | Kind::Image if !out.over_limit.is_empty() && max_images == 0 => {
+                if let Some(err) = ocr_error {
+                    format!("this {} is scanned (no text layer) and local OCR failed ({err}); reading it needs a vision model (start cmod serve with --mmproj) or working PP-OCRv6 ONNX models", kind.label())
+                } else {
+                    format!("this {} is scanned (no text layer): reading it needs a vision model (start cmod serve with --mmproj) or local OCR", kind.label())
+                }
             }
             Kind::Pdf if !out.skipped.is_empty() => {
                 "this PDF is scanned, but its page images use a format that can't be read here (JPEG 2000, JBIG2 or CCITT); export the pages as JPEG/PNG images and attach those".into()
             }
             Kind::Pdf => "this PDF has no text and no page images".into(),
+            Kind::Image => "this image has no readable text".into(),
             _ => format!("this {} has no text", kind.label()),
         }));
     }
@@ -210,17 +431,18 @@ pub async fn extract(
             })
         })
         .collect();
-    Ok(Json(json!({
-        "name": q.name,
+    Ok(json!({
+        "name": name,
         "kind": kind.label(),
         "units": out.units,
         "chars": total,
         "truncated": truncated,
         "text": text,
         "images": images,
+        "ocr_pages": ocr_pages_done,
         "skipped_pages": out.skipped,
         "over_limit_pages": out.over_limit,
-    })))
+    }))
 }
 
 // ───────────────────────────── PDF ─────────────────────────────
@@ -253,6 +475,11 @@ fn pdf(data: &[u8], max_images: usize) -> Result<Extracted, String> {
         if out.images.len() >= max_images {
             push_text(&mut out);
             out.over_limit.push(num);
+            if out.ocr_candidates.len() < MAX_OCR_PAGES {
+                if let Some((width, height, jpeg)) = page_image(&doc, page_id) {
+                    out.ocr_candidates.push(PageImage { page: num, width, height, jpeg });
+                }
+            }
             continue;
         }
         match page_image(&doc, page_id) {
@@ -271,6 +498,30 @@ fn pdf(data: &[u8], max_images: usize) -> Result<Extracted, String> {
     if !missing.is_empty() {
         let list: Vec<String> = missing.iter().map(u32::to_string).collect();
         out.text.push_str(&format!("\n\n(Scanned pages not included: {})\n", list.join(", ")));
+    }
+    Ok(out)
+}
+
+fn standalone_image(data: &[u8], max_images: usize) -> Result<Extracted, String> {
+    let img = image::load_from_memory(data).map_err(|e| format!("could not decode image: {e}"))?;
+    let img = if img.width().max(img.height()) > PAGE_MAX_SIDE {
+        img.resize(PAGE_MAX_SIDE, PAGE_MAX_SIDE, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgb = img.to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 88)
+        .encode_image(&rgb)
+        .map_err(|e| format!("could not encode JPEG: {e}"))?;
+    let page_img = PageImage { page: 1, width: rgb.width(), height: rgb.height(), jpeg };
+    let mut out = Extracted { units: 1, ..Default::default() };
+    if max_images > 0 {
+        out.text.push_str("--- Page 1: image attached (page 1) ---");
+        out.images.push(page_img);
+    } else {
+        out.over_limit.push(1);
+        out.ocr_candidates.push(page_img);
     }
     Ok(out)
 }
@@ -665,6 +916,31 @@ fn tidy(s: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn viewable_sniffs_bytes_not_names() {
+        assert_eq!(viewable(b"%PDF-1.4 x".to_vec()).unwrap().0, "application/pdf");
+        assert_eq!(viewable(vec![0xFF, 0xD8, 0xFF, 0xE0]).unwrap().0, "image/jpeg");
+        assert!(viewable(b"<html><script>alert(1)</script>".to_vec()).is_err());
+        assert!(viewable(b"<svg onload=alert(1)>".to_vec()).is_err());
+        let mut tif = Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(3, 2).write_to(&mut tif, image::ImageFormat::Tiff).unwrap();
+        let (mime, png) = viewable(tif.into_inner()).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), 3);
+    }
+
+    #[test]
+    fn doc_name_from_url_and_content_type() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert_eq!(doc_name(&u("https://h/a/1~X~BILLING%20AKHIR.pdf"), ""), "1~X~BILLING AKHIR.pdf");
+        assert_eq!(doc_name(&u("https://h/get?id=7"), "application/pdf"), "get.pdf");
+        assert_eq!(doc_name(&u("https://h/"), "application/pdf; charset=binary"), "document.pdf");
+        assert_eq!(doc_name(&u("https://h/a.docx"), "application/octet-stream"), "a.docx");
+        assert_eq!(doc_name(&u("https://h/scan.jpg"), "image/jpeg"), "scan.jpg");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("%E2%9C%93ok%zz"), "\u{2713}ok%zz");
+    }
 
     fn zip_of(parts: &[(&str, &str)]) -> Vec<u8> {
         let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));

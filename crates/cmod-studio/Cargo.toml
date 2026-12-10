@@ -51,8 +51,9 @@ sha2 = "0.10"
 pdf-extract = "0.12"
 # Page images of scanned PDFs (same lopdf as pdf-extract), re-encoded as JPEG for the vision model.
 lopdf = "0.42"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 base64 = "0.22"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "copy-dylibs"] }
 calamine = { version = "0.35", features = ["dates"] }
 zip = { version = "7", default-features = false, features = ["deflate"] }
 quick-xml = "0.39"

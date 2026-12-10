@@ -15,6 +15,7 @@ pub mod docs;
 pub mod images;
 pub mod login;
 pub mod mcp;
+pub mod ocr;
 #[cfg(feature = "standalone")]
 pub mod proxy;
 pub mod usage;
@@ -61,6 +62,7 @@ pub struct Studio {
     images: images::ImageConfig,
     audio: audio::AudioConfig,
     video: video::VideoConfig,
+    ocr: Arc<ocr::OcrEngine>,
     login: Option<login::Login>,
 }
 
@@ -127,7 +129,8 @@ fn build(cfg: StudioConfig) -> Studio {
     let images = images::ImageConfig::from_env(cfg.data_dir.as_deref());
     let audio = audio::AudioConfig::from_env(&data_dir);
     let video = video::VideoConfig::from_env(&data_dir);
-    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, video, login }
+    let ocr = Arc::new(ocr::OcrEngine::new(ocr::OcrConfig::from_env(&data_dir)));
+    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, video, ocr, login }
 }
 
 #[cfg(test)]
@@ -174,6 +177,9 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/mcp/tools", post(mcp::list_tools))
         .route("/studio/v1/mcp/call", post(mcp::call_tool))
         .route("/studio/v1/extract", post(docs::extract))
+        .route("/studio/v1/docs/fetch", post(docs::fetch))
+        .route("/studio/v1/docs/raw", post(docs::raw))
+        .route("/studio/v1/ocr/status", get(ocr::status))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(studio)
@@ -209,6 +215,7 @@ mod tests {
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: None,
         })
     }
@@ -309,6 +316,7 @@ mod tests {
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -527,6 +535,7 @@ mod tests {
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust", "max_results": 1}))).await;
@@ -545,6 +554,7 @@ mod tests {
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: None,
         });
         let (s, r) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -557,6 +567,7 @@ mod tests {
             images: images::ImageConfig::default(),
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: None,
         });
         let (s, _) = call(&app, "POST", "/studio/v1/web/search", None, Some(json!({"query": "rust"}))).await;
@@ -577,6 +588,7 @@ mod tests {
             images: Default::default(),
             audio: Default::default(),
             video: Default::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -770,6 +782,7 @@ mod tests {
             images: Default::default(),
             audio: Default::default(),
             video: Default::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
                 engine_key: "engine-key".into(),
@@ -911,6 +924,7 @@ mod tests {
             },
             audio: Default::default(),
             video: Default::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
             login: None,
         });
         let (st, info) = call(&app, "GET", "/studio/v1/images/status", None, None).await;

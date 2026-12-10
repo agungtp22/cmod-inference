@@ -285,6 +285,12 @@ pub async fn fetch(
 /// The address to connect to for `url`, if it is `http(s)` and every address its host resolves
 /// to is public.
 async fn public_addr(url: &reqwest::Url) -> ApiResult<SocketAddr> {
+    checked_addr(url, false).await
+}
+
+/// The address to connect to for `url` (`http(s)` only). Unless `allow_private`, every address
+/// the host resolves to must be public.
+async fn checked_addr(url: &reqwest::Url, allow_private: bool) -> ApiResult<SocketAddr> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ApiError::bad_request("only http and https URLs can be fetched"));
     }
@@ -298,7 +304,7 @@ async fn public_addr(url: &reqwest::Url) -> ApiResult<SocketAddr> {
     if addrs.is_empty() {
         return Err(ApiError::bad_request(format!("cannot resolve {host}")));
     }
-    if let Some(a) = addrs.iter().find(|a| !is_public(a.ip())) {
+    if let Some(a) = addrs.iter().find(|a| !allow_private && !is_public(a.ip())) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "permission_error",
@@ -306,6 +312,74 @@ async fn public_addr(url: &reqwest::Url) -> ApiResult<SocketAddr> {
         ));
     }
     Ok(addrs[0])
+}
+
+/// Hosts that may be downloaded from even though they resolve to a private address
+/// (`CMOD_DOC_FETCH_HOSTS`, comma separated), e.g. an internal document server whose links an MCP
+/// tool returns. Matched exactly, case-insensitively.
+pub fn private_doc_hosts() -> Vec<String> {
+    std::env::var("CMOD_DOC_FETCH_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+/// A file downloaded by [`download`].
+pub struct Download {
+    pub url: reqwest::Url,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Downloads `url` (following up to [`MAX_REDIRECTS`] redirects, each one checked): public hosts,
+/// plus the hosts in `private_ok` at any address. Fails if the body is larger than `max_bytes`.
+pub async fn download(url: &str, max_bytes: usize, private_ok: &[String]) -> ApiResult<Download> {
+    let mut url = reqwest::Url::parse(url.trim()).map_err(|e| ApiError::bad_request(format!("invalid url: {e}")))?;
+    for _ in 0..=MAX_REDIRECTS {
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
+        let addr = checked_addr(&url, private_ok.iter().any(|h| *h == host)).await?;
+        let c = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(url.host_str().unwrap_or_default(), addr)
+            .build()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()))?;
+        let mut resp = c.get(url.clone()).send().await.map_err(upstream)?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| upstream("redirect without location"))?;
+            url = url.join(loc).map_err(upstream)?;
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(upstream(format!("{} answered {}", url, resp.status())));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(upstream)? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > max_bytes {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request_error",
+                    format!("the file is larger than {} MB", max_bytes >> 20),
+                ));
+            }
+        }
+        return Ok(Download { url, content_type, bytes });
+    }
+    Err(upstream("too many redirects"))
 }
 
 fn is_public(ip: IpAddr) -> bool {
@@ -445,6 +519,25 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn download_needs_allowlist_for_private_hosts() {
+        let app = axum::Router::new().route(
+            "/f/doc.pdf",
+            axum::routing::get(|| async { ([(reqwest::header::CONTENT_TYPE, "application/pdf")], "%PDF-1.4 hi") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://localhost:{port}/f/doc.pdf");
+        let err = download(&url, 1 << 20, &[]).await.err().expect("private host refused");
+        assert!(err.message().contains("non-public"), "{}", err.message());
+        let d = download(&url, 1 << 20, &["localhost".into()]).await.unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(d.bytes, b"%PDF-1.4 hi");
+        assert_eq!(d.content_type, "application/pdf");
+        let big = download(&url, 4, &["localhost".into()]).await.err().expect("size limit");
+        assert!(big.message().contains("larger"), "{}", big.message());
+    }
 
     #[test]
     fn html_to_text_keeps_content_only() {

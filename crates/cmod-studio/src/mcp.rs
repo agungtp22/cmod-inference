@@ -491,6 +491,38 @@ pub async fn list_tools(
     })))
 }
 
+/// Re-serializes pretty-printed JSON tool output compactly: it goes straight into the model's
+/// prompt, and indentation alone is ~30% of the tokens (e.g. 804 payors: 68K -> 47K chars).
+/// Only whitespace outside strings is dropped, so numbers and strings stay byte-exact.
+/// Non-JSON text is returned unchanged.
+fn compact_json_text(t: &str) -> String {
+    let trimmed = t.trim_start();
+    let looks_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+    if !looks_json || serde_json::from_str::<serde::de::IgnoredAny>(t).is_err() {
+        return t.to_string();
+    }
+    let mut out = String::with_capacity(t.len());
+    let (mut in_str, mut escaped) = (false, false);
+    for c in t.chars() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn format_mcp_result(result: &Value) -> (String, bool) {
     let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
@@ -500,7 +532,7 @@ fn format_mcp_result(result: &Value) -> (String, bool) {
             match ty {
                 "text" => {
                     if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        parts.push(t.to_string());
+                        parts.push(compact_json_text(t));
                     }
                 }
                 "resource" => {
@@ -619,5 +651,20 @@ mod tests {
         let (txt, is_err) = format_mcp_result(&res);
         assert_eq!(txt, "hello\n\nworld");
         assert!(!is_err);
+    }
+
+    #[test]
+    fn compacts_pretty_json_text_content() {
+        let res = json!({
+            "content": [{ "type": "text", "text": "{\n  \"code\": 200,\n  \"data\": [\n    { \"payor_code\": \"AIAF\" }\n  ]\n}" }]
+        });
+        let (txt, _) = format_mcp_result(&res);
+        assert_eq!(txt, r#"{"code":200,"data":[{"payor_code":"AIAF"}]}"#);
+        assert_eq!(
+            compact_json_text("{ \"n\": 123456789012345678901234567890, \"s\": \"a \\\" b  c\" }"),
+            r#"{"n":123456789012345678901234567890,"s":"a \" b  c"}"#
+        );
+        assert_eq!(compact_json_text("{not json"), "{not json");
+        assert_eq!(compact_json_text("plain text"), "plain text");
     }
 }

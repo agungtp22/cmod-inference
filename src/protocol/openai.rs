@@ -157,14 +157,25 @@ fn parse_openai_to_canonical(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let content = extract_text_content(raw.get("content"));
+                let parsed = parse_openai_content_parts(raw.get("content"))?;
+                let mut texts = Vec::new();
+                let mut images = Vec::new();
+                for p in parsed {
+                    match p {
+                        ContentPart::Text { text } => texts.push(text),
+                        img @ ContentPart::Image { .. } => images.push(img),
+                        _ => {}
+                    }
+                }
+                let mut parts = vec![ContentPart::ToolResult {
+                    tool_call_id,
+                    content: texts.join("\n"),
+                    is_error: false,
+                }];
+                parts.extend(images);
                 messages.push(CanonicalMessage {
                     role: Role::Tool,
-                    parts: vec![ContentPart::ToolResult {
-                        tool_call_id,
-                        content,
-                        is_error: false,
-                    }],
+                    parts,
                 });
             }
             other => {
@@ -523,8 +534,10 @@ pub async fn chat_completions(
     if canonical.stream {
         let model_name = canonical.model.clone();
         let req_id = canonical.request_id.clone();
+        // Repair tool-call args the native parser typed as numbers where the schema wants strings.
+        let mut arg_fix = crate::ir::tool_args::ToolArgCoercer::new(&canonical.tools);
         let stream = match state.backend.chat_stream(canonical).await {
-            Ok(s) => s,
+            Ok(s) => Box::pin(s.map(move |r| r.map(|ev| arg_fix.fix_event(ev)))) as crate::backend::EventStream,
             Err(err) => {
                 if record_proto_telemetry {
                     state.telemetry.record_request(crate::telemetry::make_request_record(
@@ -764,8 +777,10 @@ pub async fn chat_completions(
         let thinking_enabled = !canonical.sampling.non_thinking;
         let assigned_slot = canonical.assigned_slot;
         let prefix_hash = canonical.prefix_hash.clone();
+        let arg_fix = crate::ir::tool_args::ToolArgCoercer::new(&canonical.tools);
         match state.backend.chat_complete(canonical).await {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                resp.tool_calls.iter_mut().for_each(|tc| arg_fix.fix_call(tc));
                 let elapsed_ms = started_at.elapsed().as_millis() as u64;
                 if record_proto_telemetry {
                     let tps = if elapsed_ms > 0 {
