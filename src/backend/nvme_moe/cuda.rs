@@ -975,11 +975,18 @@ pub struct RoutedExperts {
     perm: CudaSlice<u32>,
     tiles: CudaSlice<u32>,
     max_tiles: u32,
+    /// Per-layer packed VRAM buffers owned by this routing table (used for mixed-quant MoE models
+    /// where fixed max-slot sizing would waste gigabytes of VRAM on padding).
+    _packed_bufs: Vec<CudaSlice<u8>>,
 }
 
 impl RoutedExperts {
     pub fn has_layer(&self, layer: usize) -> bool {
         self.offsets.get(layer).is_some_and(|o| o.is_some())
+    }
+
+    pub fn attach_packed_bufs(&mut self, bufs: Vec<CudaSlice<u8>>) {
+        self._packed_bufs = bufs;
     }
 }
 
@@ -1440,6 +1447,7 @@ impl CudaMoeDevice {
             up: self.alloc_f32(k_ff)?,
             hidden: self.alloc_f32(k_ff)?,
             down: self.alloc_f32(rk * self.max_embd.max(1))?,
+            _packed_bufs: Vec::new(),
         })
     }
 
@@ -2956,6 +2964,9 @@ impl CudaMoeDevice {
     }
     pub fn htod_u32(&self, src: &[u32], dst: &impl DevAddr) -> Result<()> {
         self.htod_raw(src, dst.addr())
+    }
+    pub fn htod_u8_at(&self, src: &[u8], dst: u64) -> Result<()> {
+        self.htod_raw(src, dst)
     }
     fn htod_raw<T: cudarc::driver::DeviceRepr>(&self, src: &[T], dst: u64) -> Result<()> {
         use cudarc::driver::result;
