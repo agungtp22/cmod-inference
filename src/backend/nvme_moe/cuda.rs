@@ -149,6 +149,15 @@ fn tuned_kq_col_align(t: GgmlType) -> u32 {
     if t == GgmlType::Q8_0 { 128 } else { 256 }
 }
 
+/// Quant types with fused, deduplicated multi-expert `multi_dd` / `multi_dd_gu` kernels.
+fn tuned_moe_dd(t: GgmlType) -> Option<&'static str> {
+    if t == GgmlType::IQ4XS {
+        Some("iq4_xs")
+    } else {
+        tuned_kq(t)
+    }
+}
+
 /// Q4_K matrices whose shape the warp-per-row kernels serve badly: one 256-block per row
 /// (half-warp per row, `matvec_q4_k_hw_b*`) or few long rows (block per row, `matvec_q4_k_split_b*`).
 /// Returns the kernel prefix and launch config of the `_b{n}` kernels (MVB arguments).
@@ -715,6 +724,14 @@ const KERNELS: &[&str] = &[
     "matvec_q8_0_multi_dd2_gu_sh",
     "matvec_q8_0_multi_dd_sh",
     "matvec_q8_0_multi_dd2_sh",
+    "matvec_iq4_xs_multi_dd",
+    "matvec_iq4_xs_multi_dd2",
+    "matvec_iq4_xs_multi_dd_gu",
+    "matvec_iq4_xs_multi_dd2_gu",
+    "matvec_iq4_xs_multi_dd_gu_sh",
+    "matvec_iq4_xs_multi_dd2_gu_sh",
+    "matvec_iq4_xs_multi_dd_sh",
+    "matvec_iq4_xs_multi_dd2_sh",
     "router_topk_softmax",
     "topk_pass",
     "swiglu_fused_multi",
@@ -798,6 +815,18 @@ const KERNELS: &[&str] = &[
     "matvec_q6_k_idx_b2",
     "matvec_q6_k_idx_b3",
     "matvec_q6_k_idx_b4",
+    "matvec_q8_0_idx_b1",
+    "matvec_q8_0_idx_b2",
+    "matvec_q8_0_idx_b3",
+    "matvec_q8_0_idx_b4",
+    "matvec_q4_k_idx_b1",
+    "matvec_q4_k_idx_b2",
+    "matvec_q4_k_idx_b3",
+    "matvec_q4_k_idx_b4",
+    "matvec_q5_k_idx_b1",
+    "matvec_q5_k_idx_b2",
+    "matvec_q5_k_idx_b3",
+    "matvec_q5_k_idx_b4",
     "matvec_q6_k_seg_r2_b2",
     "matvec_q6_k_seg_r2_b3",
     "matvec_q6_k_seg_r2_b4",
@@ -1583,7 +1612,7 @@ impl CudaMoeDevice {
             return unsafe { b.launch(cfg) }.map(|_| ()).map_err(|e| anyhow!("launch {kname} gagal: {e:?}"));
         }
         // A few rows (MTP verify, small batches) share many experts: read each one once.
-        let kq_dd = tuned_kq(t).filter(|_| {
+        let kq_dd = tuned_moe_dd(t).filter(|_| {
             t != GgmlType::Q6K && cols % tuned_kq_col_align(t) == 0 && off % 2 == 0
                 && x.addr() % 16 == 0 && x_stride % 4 == 0
         });
@@ -1723,11 +1752,17 @@ impl CudaMoeDevice {
         Ok(())
     }
 
-    /// Indexed Q6_K matvec for 1..=4 rows (script-filtered `lm_head` / MTP head).
-    /// Picks 2-rows/warp on small-L2 GPUs (RTX 3090) and 1-row/warp on large-L2/Blackwell (RTX 5080).
+    /// True if `launch_matvec_indexed_rows` supports this quantization type.
+    pub fn supports_indexed_matvec(ty: GgmlType) -> bool {
+        matches!(ty, GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K)
+    }
+
+    /// Indexed matvec for 1..=4 rows (script-filtered `lm_head` / MTP head) for Q6_K, Q8_0, Q4_K, Q5_K.
+    /// For Q6_K, picks 2-rows/warp on small-L2 GPUs (RTX 3090) and 1-row/warp on large-L2/Blackwell (RTX 5080).
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_matvec_q6k_indexed_rows(
+    pub fn launch_matvec_indexed_rows(
         &self,
+        ty: GgmlType,
         w_buf: &CudaSlice<u8>,
         w_off: u64,
         cols: u32,
@@ -1741,13 +1776,21 @@ impl CudaMoeDevice {
     ) -> Result<()> {
         debug_assert!((1..=4).contains(&n_rows));
         let (xa, xs, ya, ys) = (x.addr(), x_stride as u64, y.addr(), y_stride as u64);
-        let r2 = q6k_r2_ok(n_rows, w_off, xa, xs, self.l2_bytes);
-        let name = if r2 {
-            format!("matvec_q6_k_idx_r2_b{n_rows}")
-        } else {
-            format!("matvec_q6_k_idx_b{n_rows}")
+        let (name, rows_per_blk) = match ty {
+            GgmlType::Q6K => {
+                let r2 = q6k_r2_ok(n_rows, w_off, xa, xs, self.l2_bytes);
+                let name = if r2 {
+                    format!("matvec_q6_k_idx_r2_b{n_rows}")
+                } else {
+                    format!("matvec_q6_k_idx_b{n_rows}")
+                };
+                (name, if r2 { ROWS_PER_BLOCK * 2 } else { ROWS_PER_BLOCK })
+            }
+            GgmlType::Q8_0 => (format!("matvec_q8_0_idx_b{n_rows}"), ROWS_PER_BLOCK),
+            GgmlType::Q4K => (format!("matvec_q4_k_idx_b{n_rows}"), ROWS_PER_BLOCK),
+            GgmlType::Q5K => (format!("matvec_q5_k_idx_b{n_rows}"), ROWS_PER_BLOCK),
+            other => bail!("launch_matvec_indexed_rows: unsupported quant {other:?}"),
         };
-        let rows_per_blk = if r2 { ROWS_PER_BLOCK * 2 } else { ROWS_PER_BLOCK };
         let cfg = LaunchConfig {
             grid_dim: (n_ids.div_ceil(rows_per_blk), 1, 1),
             block_dim: (32 * ROWS_PER_BLOCK, 1, 1),
@@ -1770,8 +1813,8 @@ impl CudaMoeDevice {
         };
         let grouped = self.has_mma && n_rows >= MMA_MIN_MOE_ROWS && r.n_expert <= 1024;
         let min_rows = if gate.ggml_type == GgmlType::Q6K && down.ggml_type == GgmlType::Q6K { 2 } else { 1 };
-        let ok = use_swiglu && !grouped && !dd_gu_off() && tuned_kq(gate.ggml_type).is_some()
-            && up.ggml_type == gate.ggml_type && tuned_kq(down.ggml_type).is_some() && up.rows == gate.rows
+        let ok = use_swiglu && !grouped && !dd_gu_off() && tuned_moe_dd(gate.ggml_type).is_some()
+            && up.ggml_type == gate.ggml_type && tuned_moe_dd(down.ggml_type).is_some() && up.rows == gate.rows
             && gate.cols == up.cols && gate.cols == embd && gate.cols % tuned_kq_col_align(gate.ggml_type) == 0
             && down.cols == gate.rows && down.cols % tuned_kq_col_align(down.ggml_type) == 0 && down.rows == embd
             && gate.rows <= r.max_ff
@@ -1810,8 +1853,8 @@ impl CudaMoeDevice {
         let (xa, ha, xs, cols) = (moe_in.addr(), r.hidden.addr(), embd as u64, embd);
         let (go, uo) = (g_off as u64, u_off as u64);
         let d2 = n_rows <= 2;
-        let gq = tuned_kq(gu_t).ok_or_else(|| anyhow!("dd_gu: tipe {gu_t:?}"))?;
-        let dq = tuned_kq(down.ggml_type).ok_or_else(|| anyhow!("dd_gu: tipe {:?}", down.ggml_type))?;
+        let gq = tuned_moe_dd(gu_t).ok_or_else(|| anyhow!("dd_gu: tipe {gu_t:?}"))?;
+        let dq = tuned_moe_dd(down.ggml_type).ok_or_else(|| anyhow!("dd_gu: tipe {:?}", down.ggml_type))?;
         let use_dp4a_moe = match dp4a_mode() {
             Dp4aMode::Off => false,
             Dp4aMode::Force => true,

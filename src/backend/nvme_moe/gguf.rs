@@ -566,7 +566,24 @@ impl GgufIndex {
                 .unwrap_or(0) as usize
         };
 
-        let block_count = get_arch_u64("block_count");
+        let raw_block_count = get_arch_u64("block_count");
+        let nextn_predict_layers = get_arch_u64("nextn_predict_layers");
+        // Unsloth GGUFs embed the MTP block inside the main file and include it in `block_count`
+        // (e.g. block_count=41, nextn_predict_layers=1 with blk.40.nextn.eh_proj.weight).
+        // Keep only the true transformer layers in `plan.block_count`; the MTP loader picks up blk.40.
+        let block_count = if nextn_predict_layers > 0
+            && raw_block_count > nextn_predict_layers
+            && self.tensors.iter().any(|t| {
+                t.name
+                    == format!(
+                        "blk.{}.nextn.eh_proj.weight",
+                        raw_block_count - nextn_predict_layers
+                    )
+            }) {
+            raw_block_count - nextn_predict_layers
+        } else {
+            raw_block_count
+        };
         let embedding_length = get_arch_u64("embedding_length");
         let expert_count = get_arch_u64("expert_count");
         let expert_used_count = get_arch_u64("expert_used_count");

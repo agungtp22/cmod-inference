@@ -1143,8 +1143,9 @@ mod imp {
         kv_q8: bool,
     ) -> usize {
         let mut total = 0usize;
+        let mtp_prefix = format!("blk.{}.", plan.block_count);
         for t in &ix.tensors {
-            if t.name == "token_embd.weight" || t.name == "output.weight" {
+            if !t.name.starts_with(&mtp_prefix) {
                 continue;
             }
             total += packed_tensor_bytes(&t.name, t) + RESIDENT_ALIGN;
@@ -1415,19 +1416,32 @@ mod imp {
             };
 
             // MTP sidecar (`--mtp`): its block drafts tokens that one batched step then verifies.
+            // Supports both an external sidecar (`MTP/*mtp*.gguf` / `--draft-model`) and an
+            // embedded MTP block inside the main GGUF (e.g. Unsloth `nextn_predict_layers = 1`).
             let mtp_idx = if cfg.enable_mtp {
-                match find_mtp_sidecar(cfg, path) {
-                    Some(p) => match GgufIndex::open(&p) {
+                let embedded_mtp_name = format!("blk.{n_layer}.nextn.eh_proj.weight");
+                if let Some(p) = find_mtp_sidecar(cfg, path) {
+                    match GgufIndex::open(&p) {
                         Ok(ix) => Some(ix),
                         Err(e) => {
                             warn!(path = %p.display(), "MTP sidecar tidak bisa dibaca, MTP nonaktif: {e:#}");
                             None
                         }
-                    },
-                    None => {
-                        warn!("--mtp: file MTP sidecar tidak ditemukan (MTP/*mtp*.gguf di samping model, atau --draft-model)");
-                        None
                     }
+                } else if idx.tensors.iter().any(|t| t.name == embedded_mtp_name) {
+                    match GgufIndex::open(path) {
+                        Ok(ix) => {
+                            info!(path = %path.display(), layer = n_layer, "MTP embedded ditemukan di dalam GGUF utama");
+                            Some(ix)
+                        }
+                        Err(e) => {
+                            warn!(path = %path.display(), "MTP embedded tidak bisa dibaca, MTP nonaktif: {e:#}");
+                            None
+                        }
+                    }
+                } else {
+                    warn!("--mtp: file MTP sidecar tidak ditemukan (MTP/*mtp*.gguf di samping model, atau --draft-model)");
+                    None
                 }
             } else {
                 None
@@ -2152,7 +2166,7 @@ mod imp {
                 let v = vocab_model.vocab();
                 (0..v.n_tokens()).map(|t| script::token_mask(&v.token_to_piece(LlamaToken(t), true, None))).collect()
             };
-            let latin_vocab_host: Vec<u32> = if script_filter_on() && output_type == GgmlType::Q6K {
+            let latin_vocab_host: Vec<u32> = if script_filter_on() && CudaMoeDevice::supports_indexed_matvec(output_type) {
                 (0..hparams.n_vocab as usize)
                     .filter(|&i| token_scripts.get(i).copied().unwrap_or(0) == 0)
                     .map(|i| i as u32)
@@ -3854,7 +3868,7 @@ mod imp {
             }
             let use_latin_head = n_mb == 1
                 && all_latin
-                && inner.output_type == GgmlType::Q6K
+                && CudaMoeDevice::supports_indexed_matvec(inner.output_type)
                 && inner.latin_vocab_dev.is_some()
                 && (1..=4).contains(&n_l);
             if use_latin_head {
@@ -3871,7 +3885,8 @@ mod imp {
                 }
                 let eff_vocab = if let (true, Some(lids)) = (use_latin_head, inner.latin_vocab_dev.as_ref()) {
                     let nl_ids = inner.latin_vocab_host.len() as u32;
-                    m.launch_matvec_q6k_indexed_rows(
+                    m.launch_matvec_indexed_rows(
+                        inner.output_type,
                         &inner.output_buf,
                         0,
                         hp.n_embd,
@@ -4110,7 +4125,7 @@ mod imp {
             let lb = grp.lt_base;
             let nl = lsel.len();
             let use_latin_mtp = all_latin
-                && inner.output_type == GgmlType::Q6K
+                && CudaMoeDevice::supports_indexed_matvec(inner.output_type)
                 && inner.latin_mtp_dev.is_some()
                 && (1..=4).contains(&nl);
             let mut chunk_remapped = false;
@@ -4265,7 +4280,8 @@ mod imp {
                     // Draft over the first `nv` tokens only (or Latin-only subset when script filter is on).
                     let eff_nv = if let (true, Some(lids)) = (use_latin_mtp, inner.latin_mtp_dev.as_ref()) {
                         let nl_ids = inner.latin_mtp_host.len() as u32;
-                        m.launch_matvec_q6k_indexed_rows(
+                        m.launch_matvec_indexed_rows(
+                            inner.output_type,
                             out_buf,
                             0,
                             hp.n_embd,
@@ -4332,7 +4348,10 @@ mod imp {
         }
         m.record_event()?.synchronize().map_err(|e| anyhow!("sync MTP gagal: {e:?}"))?;
         // candidates are sorted by logit: the first is the greedy token
-        let use_latin_remap = all_latin && inner.output_type == GgmlType::Q6K && inner.latin_mtp_dev.is_some() && (1..=4).contains(&n_keep);
+        let use_latin_remap = all_latin
+            && CudaMoeDevice::supports_indexed_matvec(inner.output_type)
+            && inner.latin_mtp_dev.is_some()
+            && (1..=4).contains(&n_keep);
         Ok((0..n_keep)
             .map(|k| {
                 let raw = grp.top_i.as_slice()[k * LOGITS_TOPK];
