@@ -2968,6 +2968,15 @@ impl CudaMoeDevice {
     pub fn htod_u8_at(&self, src: &[u8], dst: u64) -> Result<()> {
         self.htod_raw(src, dst)
     }
+    /// Releases the device expert slot pool (used after packed per-layer preload succeeds,
+    /// freeing ~205 MB VRAM per GPU for vision / KV headroom).
+    pub fn release_slots(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.slots.clear();
+        st.slots.shrink_to_fit();
+        st.resident.clear();
+        st.resident.shrink_to_fit();
+    }
     fn htod_raw<T: cudarc::driver::DeviceRepr>(&self, src: &[T], dst: u64) -> Result<()> {
         use cudarc::driver::result;
         if src.is_empty() {

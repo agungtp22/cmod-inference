@@ -2809,6 +2809,9 @@ mod imp {
             };
             match preload() {
                 Ok(r) => {
+                    if g.packed_experts {
+                        g.dev.release_slots();
+                    }
                     info!(
                         gpu = g.ordinal,
                         experts = need,
