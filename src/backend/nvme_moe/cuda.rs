@@ -1867,8 +1867,8 @@ impl CudaMoeDevice {
             Dp4aMode::Off => false,
             Dp4aMode::Force => true,
             Dp4aMode::Auto => self.l2_bytes < (24 << 20)
-                && matches!(gu_t, GgmlType::Q4K | GgmlType::Q5K)
-                && matches!(down.ggml_type, GgmlType::Q4K | GgmlType::Q5K),
+                && matches!(gu_t, GgmlType::Q5K)
+                && matches!(down.ggml_type, GgmlType::Q5K),
         };
         if self.has_mma && use_dp4a_moe && ff % 32 == 0
             && (!matches!(gu_t, GgmlType::Q4K | GgmlType::Q5K) || (g_off % 4 == 0 && u_off % 4 == 0))
