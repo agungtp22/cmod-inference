@@ -1808,6 +1808,8 @@ Cara mengganti kata sandi akun saya</textarea>
               <input id="user-new-pass" type="text" minlength="6" maxlength="128" placeholder="Password (min 6 chars)" autocomplete="new-password" required style="min-width:160px">
               <select id="user-new-role" style="height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
                 <option value="user">user</option>
+                <option value="manager">manager</option>
+                <option value="sysadmin">sysadmin</option>
                 <option value="admin">admin</option>
               </select>
               <button id="user-gen-pass" type="button" class="btn sm" title="Generate random password">Random</button>
@@ -1825,6 +1827,67 @@ Cara mengganti kata sandi akun saya</textarea>
                 </thead>
                 <tbody></tbody>
               </table>
+            </div>
+          </div>
+
+          <div class="card" id="mcp-priv-card" hidden>
+            <div class="card-h" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              MCP Servers &amp; Privileges<span class="muted" style="font-weight:400;font-size:12px">Manage server MCPs, credentials, role matrix &amp; per-user overrides</span>
+              <span style="flex:1"></span>
+              <button id="mcp-srv-add-toggle" class="btn sm primary"><svg class="i sm"><use href="#i-plus"/></svg>Add MCP server</button>
+              <button id="mcp-priv-refresh" class="btn sm">Refresh</button>
+            </div>
+            <form id="mcp-srv-form" hidden style="display:grid;grid-template-columns:1fr 1fr 120px auto;gap:8px;margin-bottom:12px;padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border)" autocomplete="off">
+              <input id="mcp-srv-id" type="text" maxlength="64" placeholder="ID slug (e.g. rancher)" required style="padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
+              <input id="mcp-srv-name" type="text" maxlength="80" placeholder="Display name (e.g. Rancher)" required style="padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
+              <select id="mcp-srv-transport" style="height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
+                <option value="stdio">stdio</option>
+                <option value="http">http</option>
+              </select>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;white-space:nowrap"><input id="mcp-srv-enabled" type="checkbox" checked>Enabled</label>
+              <input id="mcp-srv-url" type="url" placeholder="HTTP URL (e.g. https://mcp.example.com/mcp)" style="grid-column:1/-1;padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)" hidden>
+              <textarea id="mcp-srv-headers" rows="2" placeholder="HTTP Headers (Key: Value per line, or JSON)" style="grid-column:1/-1;padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);font-family:var(--mono);font-size:12px" hidden></textarea>
+              <input id="mcp-srv-cmd" type="text" placeholder="stdio command (e.g. /home/dev/.local/bin/mcp-rancher)" style="grid-column:1/3;padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
+              <input id="mcp-srv-args" type="text" placeholder="Args (space-separated, e.g. serve --stdio --insecure)" style="grid-column:3/-1;padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
+              <textarea id="mcp-srv-env" rows="3" placeholder="Environment variables (KEY=VALUE per line, e.g.&#10;RANCHER_URL=https://rancher.example.com&#10;RANCHER_TOKEN=token-xxxxx:yyyyy)" style="grid-column:1/-1;padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);font-family:var(--mono);font-size:12px"></textarea>
+              <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px">
+                <button type="button" id="mcp-srv-cancel" class="btn sm">Cancel</button>
+                <button type="submit" class="btn primary sm">Save MCP server</button>
+              </div>
+            </form>
+            <div style="overflow-x:auto;margin-bottom:14px">
+              <table class="data" id="mcp-srv-table">
+                <thead><tr><th>Server</th><th>Transport</th><th>Source</th><th>Enabled</th><th>Target / Env keys</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:14px">
+              <div style="font-weight:600;font-size:12.5px;margin-bottom:8px">Role privilege matrix</div>
+              <div style="overflow-x:auto">
+                <table class="data" id="mcp-role-matrix">
+                  <thead><tr><th>Role</th></tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+            <div style="border-top:1px solid var(--border);padding-top:12px">
+              <div style="font-weight:600;font-size:12.5px;margin-bottom:8px">Per-user overrides <span class="muted" style="font-weight:400">(overrides role default; remove to inherit from role)</span></div>
+              <form id="mcp-override-form" class="key-new" style="margin-bottom:10px;padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border)">
+                <select id="mcp-ov-user" required style="height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);min-width:150px"></select>
+                <select id="mcp-ov-target" required style="height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);min-width:160px"></select>
+                <select id="mcp-ov-allow" style="height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)">
+                  <option value="allow">Allow</option>
+                  <option value="deny">Deny</option>
+                </select>
+                <button type="submit" class="btn primary sm">Save override</button>
+              </form>
+              <div id="mcp-override-empty" class="muted" style="font-size:12px">No per-user overrides configured. All users follow their role matrix above.</div>
+              <div style="overflow-x:auto">
+                <table class="data" id="mcp-override-table" hidden>
+                  <thead><tr><th>User</th><th>MCP Target</th><th>Access</th><th></th></tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
             </div>
           </div>
 
@@ -1973,6 +2036,7 @@ Cara mengganti kata sandi akun saya</textarea>
       <button type="button" id="mcp-close" class="icon-btn sm" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
     </div>
     <div id="mcp-list" class="mcp-list"></div>
+    <p id="mcp-no-custom-note" class="muted" style="font-size:12px;margin:8px 0 0" hidden>Adding custom MCP servers is disabled for your account role.</p>
     <form id="mcp-form" class="mcp-form" autocomplete="off">
       <input id="mcp-name" type="text" placeholder="Server name (e.g. github, jira, local-fs)" required>
       <select id="mcp-transport">
@@ -2541,14 +2605,18 @@ function webActive() { return !!prefs.webSearch && web.enabled; }
 function imgActive() { return prefs.imageGen !== false && imgGen.enabled; }
 function audioActive() { return prefs.audioGen !== false && audioGen.enabled; }
 function videoActive() { return prefs.videoGen !== false && videoGen.enabled; }
-const mcpRuntime = { toolMap: new Map(), defaults: [] }; // safeToolName -> { server, toolName }
+const mcpRuntime = { toolMap: new Map(), defaults: [], privileges: { custom_http: true, custom_stdio: false } }; // safeToolName -> { server, toolName }
 function mcpSlug(s) { return String(s || 'srv').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || 'srv'; }
 function isMcpToolName(name) { return typeof name === 'string' && name.startsWith('mcp__') && mcpRuntime.toolMap.has(name); }
 function isManagedTool(name) { return WEB_TOOL_NAMES.has(name) || isMcpToolName(name) || isMcpHelperTool(name); }
 function allMcpServers() {
   const disabled = new Set(Array.isArray(prefs.mcpDefaultDisabled) ? prefs.mcpDefaultDisabled : []);
   const defs = mcpRuntime.defaults.map((d) => ({ ...d, enabled: !disabled.has(d.id) }));
-  const custom = Array.isArray(prefs.mcpServers) ? prefs.mcpServers : [];
+  const priv = mcpRuntime.privileges || {};
+  const custom = (Array.isArray(prefs.mcpServers) ? prefs.mcpServers : []).filter((s) => {
+    const tr = (s?.transport || 'http').toLowerCase();
+    return tr === 'stdio' ? !!priv.custom_stdio : !!priv.custom_http;
+  });
   return [...defs, ...custom];
 }
 function rebuildMcpToolMap() {
@@ -2568,6 +2636,9 @@ function rebuildMcpToolMap() {
   const chip = $('mcp-chip');
   const txt = $('mcp-chip-text');
   if (chip && txt) {
+    const priv = mcpRuntime.privileges || {};
+    const anyAccess = mcpRuntime.defaults.length > 0 || !!priv.custom_http || !!priv.custom_stdio;
+    chip.hidden = !anyAccess;
     chip.classList.toggle('active', total > 0);
     txt.textContent = total > 0 ? 'MCP (' + total + ')' : 'MCP';
   }
@@ -2675,6 +2746,12 @@ async function loadDefaultMcpServersInner() {
   try {
     const r = await studioFetch('GET', '/studio/v1/mcp/defaults');
     const list = Array.isArray(r?.servers) ? r.servers : [];
+    if (r?.privileges) {
+      mcpRuntime.privileges = {
+        custom_http: !!r.privileges.custom_http,
+        custom_stdio: !!r.privileges.custom_stdio,
+      };
+    }
     mcpRuntime.defaults = list.map((d) => ({ ...d, default: true, tools: [] }));
     const disabled = new Set(Array.isArray(prefs.mcpDefaultDisabled) ? prefs.mcpDefaultDisabled : []);
     await Promise.all(mcpRuntime.defaults.filter((d) => !disabled.has(d.id)).map((d) => syncMcpServer(d, true)));
@@ -2736,7 +2813,20 @@ function renderMcpList() {
   }
 }
 function updateMcpFormMode() {
-  const isStdio = $('mcp-transport')?.value === 'stdio';
+  const priv = mcpRuntime.privileges || {};
+  const canAny = !!priv.custom_http || !!priv.custom_stdio;
+  if ($('mcp-form')) $('mcp-form').hidden = !canAny;
+  if ($('mcp-no-custom-note')) $('mcp-no-custom-note').hidden = canAny;
+  const sel = $('mcp-transport');
+  if (sel) {
+    const optHttp = sel.querySelector('option[value="http"]');
+    const optStdio = sel.querySelector('option[value="stdio"]');
+    if (optHttp) optHttp.hidden = !priv.custom_http;
+    if (optStdio) optStdio.hidden = !priv.custom_stdio;
+    if (sel.value === 'stdio' && !priv.custom_stdio && priv.custom_http) sel.value = 'http';
+    if (sel.value === 'http' && !priv.custom_http && priv.custom_stdio) sel.value = 'stdio';
+  }
+  const isStdio = sel?.value === 'stdio';
   if ($('mcp-url')) $('mcp-url').hidden = isStdio;
   if ($('mcp-token')) $('mcp-token').hidden = isStdio;
   if ($('mcp-cmd')) $('mcp-cmd').hidden = !isStdio;
@@ -3246,17 +3336,23 @@ async function signOut() {
 // Monitor and Models are for admins when people sign in; API-key mode shows everything.
 const ADMIN_TABS = ['monitor', 'models'];
 function isAdmin() { return !auth.login || (auth.user && auth.user.role === 'admin'); }
+const STUDIO_ROLES = ['user', 'manager', 'sysadmin', 'admin'];
 function applyRole() {
   const admin = isAdmin();
   document.querySelectorAll('.nav-item').forEach((b) => { if (ADMIN_TABS.includes(b.dataset.tab)) b.hidden = !admin; });
-  $('users-card').hidden = !(auth.login && auth.user && auth.user.role === 'admin');
+  const showAdminCards = !!(auth.login && auth.user && auth.user.role === 'admin');
+  $('users-card').hidden = !showAdminCards;
+  if ($('mcp-priv-card')) $('mcp-priv-card').hidden = !showAdminCards;
   if (!admin && ADMIN_TABS.some((t) => $('tab-' + t).classList.contains('active'))) switchTab('chat');
 }
 let usersRange = 'all';
+let cachedUsersList = [];
 async function loadUsers() {
   const tb = $('users-table').querySelector('tbody');
   let data;
   try { data = await studioFetch('GET', '/studio/v1/users?range=' + encodeURIComponent(usersRange)); } catch (e) { tb.replaceChildren(); toast('Users: ' + e.message, 'error'); return; }
+  cachedUsersList = data.users || [];
+  populateOverrideUserSelect();
   const fixed = new Set(data.configured_admins || []);
   const tot = data.totals || {};
   $('users-usage-summary').textContent = tot.total_tokens > 0
@@ -3275,7 +3371,7 @@ async function loadUsers() {
     };
     const self = auth.user && u.username === auth.user.user;
     const role = document.createElement('select');
-    for (const r of ['user', 'admin']) { const o = document.createElement('option'); o.value = r; o.textContent = r; role.append(o); }
+    for (const r of STUDIO_ROLES) { const o = document.createElement('option'); o.value = r; o.textContent = r; role.append(o); }
     role.value = u.role;
     role.disabled = self || fixed.has(u.username);
     if (fixed.has(u.username)) role.title = 'Admin set on the server (--studio-admin)';
@@ -3383,6 +3479,303 @@ $('user-new-form').addEventListener('submit', async (e) => {
     toast(err.message, 'error');
   }
 });
+function populateOverrideUserSelect() {
+  const sel = $('mcp-ov-user');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.replaceChildren();
+  const nonAdmins = cachedUsersList.filter((u) => u.role !== 'admin');
+  const list = nonAdmins.length ? nonAdmins : cachedUsersList;
+  if (!list.length) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = 'No users yet';
+    sel.append(o);
+    return;
+  }
+  for (const u of list) {
+    const o = document.createElement('option');
+    o.value = u.username;
+    o.textContent = `${u.username} (${u.role})`;
+    sel.append(o);
+  }
+  if (prev && list.some((u) => u.username === prev)) sel.value = prev;
+}
+let cachedMcpTargets = [];
+let cachedManagedMcpServers = [];
+function updateAdminMcpFormMode() {
+  const isStdio = ($('mcp-srv-transport')?.value || 'stdio') === 'stdio';
+  if ($('mcp-srv-url')) $('mcp-srv-url').hidden = isStdio;
+  if ($('mcp-srv-headers')) $('mcp-srv-headers').hidden = isStdio;
+  if ($('mcp-srv-cmd')) $('mcp-srv-cmd').hidden = !isStdio;
+  if ($('mcp-srv-args')) $('mcp-srv-args').hidden = !isStdio;
+  if ($('mcp-srv-env')) $('mcp-srv-env').hidden = !isStdio;
+}
+function parseKeyValLines(raw, sep = '=') {
+  const s = String(raw || '').trim();
+  if (!s) return {};
+  if (s.startsWith('{')) {
+    const obj = JSON.parse(s);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('Expected JSON object');
+    return obj;
+  }
+  const out = {};
+  for (const line of s.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const idx = t.indexOf(sep);
+    if (idx <= 0) throw new Error(`Invalid line "${t}" (expected KEY${sep}VALUE)`);
+    out[t.slice(0, idx).trim()] = t.slice(idx + 1).trim();
+  }
+  return out;
+}
+function formatKeyValLines(obj, sep = '=') {
+  return Object.entries(obj || {}).map(([k, v]) => `${k}${sep}${v}`).join('\n');
+}
+function openAdminMcpForm(srv = null) {
+  const f = $('mcp-srv-form');
+  if (!f) return;
+  f.hidden = false;
+  $('mcp-srv-id').value = srv?.id || '';
+  $('mcp-srv-id').readOnly = !!srv;
+  $('mcp-srv-name').value = srv?.name || '';
+  $('mcp-srv-transport').value = srv?.transport || 'stdio';
+  $('mcp-srv-enabled').checked = srv ? srv.enabled !== false : true;
+  $('mcp-srv-url').value = srv?.url || '';
+  $('mcp-srv-headers').value = formatKeyValLines(srv?.headers, ': ');
+  $('mcp-srv-cmd').value = srv?.command || '';
+  $('mcp-srv-args').value = Array.isArray(srv?.args) ? srv.args.join(' ') : '';
+  $('mcp-srv-env').value = formatKeyValLines(srv?.env, '=');
+  updateAdminMcpFormMode();
+  (srv ? $('mcp-srv-env') : $('mcp-srv-id')).focus();
+}
+async function loadManagedMcpServers() {
+  const tb = $('mcp-srv-table')?.querySelector('tbody');
+  if (!tb) return;
+  let data;
+  try { data = await studioFetch('GET', '/studio/v1/mcp/servers'); } catch (e) { tb.replaceChildren(); toast('MCP Servers: ' + e.message, 'error'); return; }
+  const list = data.servers || [];
+  cachedManagedMcpServers = list;
+  tb.replaceChildren(...list.map((srv) => {
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    tdName.append(el('strong', null, srv.name), document.createTextNode(' '), el('span', 'mono muted', `(${srv.id})`));
+    const tdTr = document.createElement('td');
+    tdTr.append(el('span', 'mcp-badge', srv.transport || 'http'));
+    const tdSrc = document.createElement('td');
+    tdSrc.append(el('span', 'u-pill ' + (srv.source === 'db' ? 'ok' : 'muted'), srv.source === 'db' ? 'DB' : 'Env'));
+    const tdEn = document.createElement('td');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = srv.enabled !== false;
+    cb.addEventListener('change', async () => {
+      cb.disabled = true;
+      try {
+        await studioFetch('PUT', '/studio/v1/mcp/servers/' + encodeURIComponent(srv.id), { ...srv, enabled: cb.checked });
+        toast(`MCP "${srv.name}" ${cb.checked ? 'enabled' : 'disabled'}`);
+        loadMcpPrivileges();
+        loadDefaultMcpServers();
+      } catch (err) { cb.checked = !cb.checked; toast(err.message, 'error'); }
+      finally { cb.disabled = false; }
+    });
+    tdEn.append(cb);
+    const tdCfg = document.createElement('td');
+    tdCfg.className = 'mono muted';
+    tdCfg.style.fontSize = '11.5px';
+    if (srv.transport === 'stdio') {
+      const envKeys = Object.entries(srv.env || {}).map(([k, v]) => `${k}=${v ? '•••' : '(empty)'}`).join(', ');
+      tdCfg.textContent = [srv.command, ...(srv.args || [])].join(' ') + (envKeys ? ` · ${envKeys}` : '');
+    } else {
+      tdCfg.textContent = srv.url || '';
+    }
+    const tdAct = document.createElement('td');
+    const acts = el('span');
+    acts.style.cssText = 'display:inline-flex;gap:4px;white-space:nowrap';
+    const editBtn = el('button', 'btn sm', 'Edit');
+    editBtn.addEventListener('click', () => openAdminMcpForm(srv));
+    const testBtn = el('button', 'btn sm', 'Test');
+    testBtn.addEventListener('click', async () => {
+      testBtn.disabled = true;
+      try {
+        const r = await studioFetch('POST', '/studio/v1/mcp/tools', { default_id: srv.id });
+        toast(`MCP "${srv.name}": ${(r.tools || []).length} tools OK`);
+      } catch (err) { toast(`MCP "${srv.name}" error: ${err.message}`, 'error'); }
+      finally { testBtn.disabled = false; }
+    });
+    acts.append(editBtn, testBtn);
+    if (srv.source === 'db') {
+      const delBtn = el('button', 'btn sm danger', srv.in_env ? 'Reset' : 'Delete');
+      delBtn.addEventListener('click', async () => {
+        if (!confirm(`${srv.in_env ? 'Reset' : 'Delete'} MCP server "${srv.id}"?`)) return;
+        try {
+          await studioFetch('DELETE', '/studio/v1/mcp/servers/' + encodeURIComponent(srv.id));
+          toast(`Removed DB config for ${srv.id}`);
+          loadMcpPrivileges();
+          loadDefaultMcpServers();
+        } catch (err) { toast(err.message, 'error'); }
+      });
+      acts.append(delBtn);
+    }
+    tdAct.append(acts);
+    tr.append(tdName, tdTr, tdSrc, tdEn, tdCfg, tdAct);
+    return tr;
+  }));
+}
+$('mcp-srv-add-toggle')?.addEventListener('click', () => {
+  const f = $('mcp-srv-form');
+  if (f.hidden) openAdminMcpForm(null); else f.hidden = true;
+});
+$('mcp-srv-cancel')?.addEventListener('click', () => { $('mcp-srv-form').hidden = true; });
+$('mcp-srv-transport')?.addEventListener('change', updateAdminMcpFormMode);
+$('mcp-srv-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = ($('mcp-srv-id').value || '').trim().toLowerCase();
+  const name = ($('mcp-srv-name').value || '').trim();
+  const transport = $('mcp-srv-transport').value || 'stdio';
+  const enabled = $('mcp-srv-enabled').checked;
+  let headers = {}, env = {};
+  try {
+    if (transport === 'http') headers = parseKeyValLines($('mcp-srv-headers').value, ':');
+    else env = parseKeyValLines($('mcp-srv-env').value, '=');
+  } catch (err) { toast(err.message, 'error'); return; }
+  const payload = {
+    name,
+    transport,
+    enabled,
+    url: transport === 'http' ? ($('mcp-srv-url').value || '').trim() : '',
+    headers,
+    command: transport === 'stdio' ? ($('mcp-srv-cmd').value || '').trim() : '',
+    args: transport === 'stdio' ? (($('mcp-srv-args').value || '').trim().split(/\s+/).filter(Boolean)) : [],
+    env,
+  };
+  try {
+    await studioFetch('PUT', '/studio/v1/mcp/servers/' + encodeURIComponent(id), payload);
+    toast(`Saved MCP server "${name}"`);
+    $('mcp-srv-form').hidden = true;
+    await loadMcpPrivileges();
+    loadDefaultMcpServers();
+  } catch (err) { toast(err.message, 'error'); }
+});
+async function loadMcpPrivileges() {
+  const card = $('mcp-priv-card');
+  if (!card || card.hidden) return;
+  loadManagedMcpServers();
+  let data;
+  try { data = await studioFetch('GET', '/studio/v1/mcp/privileges'); } catch (e) { toast('MCP Privileges: ' + e.message, 'error'); return; }
+  const roles = data.roles || ['admin', 'sysadmin', 'manager', 'user'];
+  const targets = data.targets || [];
+  cachedMcpTargets = targets;
+  const matrix = data.role_matrix || {};
+  const targetMap = new Map(targets.map((t) => [t.id, t]));
+
+  // Render role matrix table
+  const tbl = $('mcp-role-matrix');
+  const thead = tbl.querySelector('thead');
+  const tbody = tbl.querySelector('tbody');
+  const hdrRow = document.createElement('tr');
+  const thRole = document.createElement('th');
+  thRole.textContent = 'Role';
+  hdrRow.append(thRole);
+  for (const t of targets) {
+    const th = document.createElement('th');
+    th.style.textAlign = 'center';
+    th.textContent = t.name;
+    th.title = t.id;
+    hdrRow.append(th);
+  }
+  thead.replaceChildren(hdrRow);
+  tbody.replaceChildren(...roles.map((r) => {
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    tdName.append(el('span', 'u-pill ' + (r === 'admin' ? 'brand' : r === 'sysadmin' ? 'ok' : 'muted'), r));
+    tr.append(tdName);
+    const rowVals = matrix[r] || {};
+    for (const t of targets) {
+      const td = document.createElement('td');
+      td.style.textAlign = 'center';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = r === 'admin' ? true : !!rowVals[t.id];
+      if (r === 'admin') {
+        cb.disabled = true;
+        cb.title = 'Admin always has full MCP access';
+      } else {
+        cb.addEventListener('change', async () => {
+          cb.disabled = true;
+          try {
+            await studioFetch('PUT', '/studio/v1/mcp/privileges/role', { role: r, target: t.id, allowed: cb.checked });
+            toast(`MCP: ${r} → ${t.name} ${cb.checked ? 'allowed' : 'denied'}`);
+          } catch (err) {
+            cb.checked = !cb.checked;
+            toast(err.message, 'error');
+          } finally {
+            cb.disabled = false;
+          }
+        });
+      }
+      td.append(cb);
+      tr.append(td);
+    }
+    return tr;
+  }));
+
+  // Populate override target select
+  const tSel = $('mcp-ov-target');
+  if (tSel) {
+    const prev = tSel.value;
+    tSel.replaceChildren(...targets.map((t) => {
+      const o = document.createElement('option');
+      o.value = t.id;
+      o.textContent = t.name;
+      return o;
+    }));
+    if (prev && targets.some((t) => t.id === prev)) tSel.value = prev;
+  }
+  populateOverrideUserSelect();
+
+  // Render per-user overrides
+  const ovs = data.user_overrides || [];
+  $('mcp-override-empty').hidden = ovs.length > 0;
+  $('mcp-override-table').hidden = !ovs.length;
+  $('mcp-override-table').querySelector('tbody').replaceChildren(...ovs.map((ov) => {
+    const tr = document.createElement('tr');
+    const tdU = document.createElement('td');
+    tdU.className = 'mono';
+    tdU.textContent = ov.username;
+    const tdT = document.createElement('td');
+    tdT.textContent = targetMap.get(ov.target)?.name || ov.target;
+    const tdA = document.createElement('td');
+    tdA.append(el('span', 'u-pill ' + (ov.allowed ? 'ok' : 'err'), ov.allowed ? 'Allow' : 'Deny'));
+    const tdAct = document.createElement('td');
+    const rmBtn = el('button', 'btn sm', 'Inherit');
+    rmBtn.title = 'Remove override and inherit from role';
+    rmBtn.addEventListener('click', async () => {
+      try {
+        await studioFetch('PUT', '/studio/v1/mcp/privileges/user', { username: ov.username, target: ov.target, allowed: null });
+        toast(`Removed override for ${ov.username}`);
+        loadMcpPrivileges();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+    tdAct.append(rmBtn);
+    tr.append(tdU, tdT, tdA, tdAct);
+    return tr;
+  }));
+}
+$('mcp-priv-refresh')?.addEventListener('click', loadMcpPrivileges);
+$('mcp-override-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = $('mcp-ov-user')?.value;
+  const target = $('mcp-ov-target')?.value;
+  const allowed = $('mcp-ov-allow')?.value === 'allow';
+  if (!username || !target) { toast('Select a user and MCP target', 'error'); return; }
+  try {
+    await studioFetch('PUT', '/studio/v1/mcp/privileges/user', { username, target, allowed });
+    toast(`Saved override for ${username}`);
+    loadMcpPrivileges();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
 async function loadKeys() {
   $('keys-card').hidden = false;
   let data;
@@ -3458,7 +3851,7 @@ function switchTab(tab) {
   if (tab === 'models') loadModels();
   if (tab === 'setup') { renderSnippets(); if (auth.login && auth.user) loadKeys(); }
   if (tab === 'monitor') { pollStatus(); loadHardware(); }
-  if (tab === 'settings') { renderSettingsInfo(); if (!$('users-card').hidden) loadUsers(); }
+  if (tab === 'settings') { renderSettingsInfo(); if (!$('users-card').hidden) { loadUsers(); loadMcpPrivileges(); } }
   if (tab === 'playground' && !state.consoleInit) { state.consoleInit = true; setConsoleEndpoint(0); }
   if (MOBILE.matches) setSidebar(false);
 }

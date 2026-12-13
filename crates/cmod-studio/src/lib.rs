@@ -179,6 +179,14 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/mcp/defaults", get(mcp::list_defaults))
         .route("/studio/v1/mcp/tools", post(mcp::list_tools))
         .route("/studio/v1/mcp/call", post(mcp::call_tool))
+        .route("/studio/v1/mcp/servers", get(mcp::list_managed_servers))
+        .route(
+            "/studio/v1/mcp/servers/{id}",
+            axum::routing::put(mcp::upsert_managed_server).delete(mcp::delete_managed_server),
+        )
+        .route("/studio/v1/mcp/privileges", get(mcp::get_privileges))
+        .route("/studio/v1/mcp/privileges/role", axum::routing::put(mcp::set_role_privilege))
+        .route("/studio/v1/mcp/privileges/user", axum::routing::put(mcp::set_user_override))
         .route("/studio/v1/extract", post(docs::extract))
         .route("/studio/v1/docs/fetch", post(docs::fetch))
         .route("/studio/v1/docs/raw", post(docs::raw))

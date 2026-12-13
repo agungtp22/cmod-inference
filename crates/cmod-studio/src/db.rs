@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 8;
 /// Upper bound on the text indexed per thread, so one huge paste can't bloat the FTS index.
 const MAX_INDEXED_CHARS: usize = 200_000;
 /// Markers around matched terms in search snippets; the UI turns them into <mark>.
@@ -52,6 +52,36 @@ pub struct KeyRow {
     pub prefix: String,
     pub created: i64,
     pub last_used: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct McpServerRow {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub url: String,
+    pub headers_json: String,
+    pub command: String,
+    pub args_json: String,
+    pub env_json: String,
+    pub enabled: bool,
+    pub updated: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct McpRolePolicyRow {
+    pub role: String,
+    pub target: String,
+    pub allowed: bool,
+    pub updated: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct McpUserOverrideRow {
+    pub username: String,
+    pub target: String,
+    pub allowed: bool,
+    pub updated: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -286,6 +316,48 @@ impl Db {
                  COMMIT;",
             )?;
         }
+        if version < 7 {
+            // MCP access privileges: per-role matrix + per-user overrides.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS mcp_role_policies(
+                     role    TEXT    NOT NULL,
+                     target  TEXT    NOT NULL,
+                     allowed INTEGER NOT NULL DEFAULT 1,
+                     updated INTEGER NOT NULL,
+                     PRIMARY KEY (role, target)
+                 );
+                 CREATE TABLE IF NOT EXISTS mcp_user_overrides(
+                     username TEXT    NOT NULL,
+                     target   TEXT    NOT NULL,
+                     allowed  INTEGER NOT NULL,
+                     updated  INTEGER NOT NULL,
+                     PRIMARY KEY (username, target)
+                 );
+                 PRAGMA user_version = 7;
+                 COMMIT;",
+            )?;
+        }
+        if version < 8 {
+            // Admin-managed MCP servers stored in SQLite (can add/edit/configure credentials from Studio UI).
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS mcp_servers(
+                     id           TEXT    PRIMARY KEY,
+                     name         TEXT    NOT NULL,
+                     transport    TEXT    NOT NULL DEFAULT 'http',
+                     url          TEXT    NOT NULL DEFAULT '',
+                     headers_json TEXT    NOT NULL DEFAULT '{}',
+                     command      TEXT    NOT NULL DEFAULT '',
+                     args_json    TEXT    NOT NULL DEFAULT '[]',
+                     env_json     TEXT    NOT NULL DEFAULT '{}',
+                     enabled      INTEGER NOT NULL DEFAULT 1,
+                     updated      INTEGER NOT NULL
+                 );
+                 PRAGMA user_version = 8;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -417,6 +489,7 @@ impl Db {
         if n > 0 {
             tx.execute("DELETE FROM sessions WHERE username = ?1", [username])?;
             tx.execute("DELETE FROM api_keys WHERE username = ?1", [username])?;
+            tx.execute("DELETE FROM mcp_user_overrides WHERE username = ?1", [username])?;
         }
         tx.commit()?;
         Ok(n > 0)
@@ -440,6 +513,150 @@ impl Db {
             n = tx.query_row("SELECT COUNT(*) FROM users WHERE username = ?1", [username], |r| r.get::<_, i64>(0))? as usize;
         }
         tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn mcp_role_policies(&self) -> Result<Vec<McpRolePolicyRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached(
+            "SELECT role, target, allowed, updated FROM mcp_role_policies ORDER BY role, target",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(McpRolePolicyRow {
+                role: r.get(0)?,
+                target: r.get(1)?,
+                allowed: r.get::<_, i64>(2)? != 0,
+                updated: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mcp_role_policy_get(&self, role: &str, target: &str) -> Result<Option<bool>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT allowed FROM mcp_role_policies WHERE role = ?1 AND target = ?2",
+                params![role, target],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()?)
+    }
+
+    pub fn mcp_role_policy_set(&self, role: &str, target: &str, allowed: bool, now: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO mcp_role_policies(role, target, allowed, updated) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(role, target) DO UPDATE SET allowed = excluded.allowed, updated = excluded.updated",
+            params![role, target, allowed as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mcp_user_overrides(&self) -> Result<Vec<McpUserOverrideRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached(
+            "SELECT username, target, allowed, updated FROM mcp_user_overrides ORDER BY username, target",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(McpUserOverrideRow {
+                username: r.get(0)?,
+                target: r.get(1)?,
+                allowed: r.get::<_, i64>(2)? != 0,
+                updated: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mcp_user_override_get(&self, username: &str, target: &str) -> Result<Option<bool>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT allowed FROM mcp_user_overrides WHERE username = ?1 AND target = ?2",
+                params![username, target],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()?)
+    }
+
+    pub fn mcp_user_override_set(&self, username: &str, target: &str, allowed: Option<bool>, now: i64) -> Result<()> {
+        let conn = self.conn();
+        match allowed {
+            Some(a) => {
+                conn.execute(
+                    "INSERT INTO mcp_user_overrides(username, target, allowed, updated) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(username, target) DO UPDATE SET allowed = excluded.allowed, updated = excluded.updated",
+                    params![username, target, a as i64, now],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM mcp_user_overrides WHERE username = ?1 AND target = ?2",
+                    params![username, target],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mcp_servers(&self) -> Result<Vec<McpServerRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached(
+            "SELECT id, name, transport, url, headers_json, command, args_json, env_json, enabled, updated
+             FROM mcp_servers ORDER BY name ASC, id ASC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(McpServerRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                transport: r.get(2)?,
+                url: r.get(3)?,
+                headers_json: r.get(4)?,
+                command: r.get(5)?,
+                args_json: r.get(6)?,
+                env_json: r.get(7)?,
+                enabled: r.get::<_, i64>(8)? != 0,
+                updated: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mcp_server_upsert(&self, row: &McpServerRow) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO mcp_servers(id, name, transport, url, headers_json, command, args_json, env_json, enabled, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 transport = excluded.transport,
+                 url = excluded.url,
+                 headers_json = excluded.headers_json,
+                 command = excluded.command,
+                 args_json = excluded.args_json,
+                 env_json = excluded.env_json,
+                 enabled = excluded.enabled,
+                 updated = excluded.updated",
+            params![
+                row.id,
+                row.name,
+                row.transport,
+                row.url,
+                row.headers_json,
+                row.command,
+                row.args_json,
+                row.env_json,
+                row.enabled as i64,
+                row.updated,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mcp_server_delete(&self, id: &str) -> Result<bool> {
+        let conn = self.conn();
+        let n = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", [id])?;
         Ok(n > 0)
     }
 

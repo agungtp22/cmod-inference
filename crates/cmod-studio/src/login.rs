@@ -40,8 +40,23 @@ use crate::Studio;
 pub const COOKIE: &str = "cmod_session";
 /// Set by [`inject`] on authenticated requests; any client-sent copy is removed first.
 pub const USER_HEADER: &str = "x-cmod-studio-user";
-/// `admin` or `user`, set alongside [`USER_HEADER`].
+/// `admin`, `sysadmin`, `manager`, or `user`, set alongside [`USER_HEADER`].
 pub const ROLE_HEADER: &str = "x-cmod-studio-role";
+/// All valid studio user roles (lowest to highest).
+pub const ROLES: &[&str] = &["user", "manager", "sysadmin", "admin"];
+
+pub fn is_valid_role(role: &str) -> bool {
+    ROLES.contains(&role)
+}
+
+pub fn normalize_role(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "admin" => "admin",
+        "sysadmin" => "sysadmin",
+        "manager" => "manager",
+        _ => "user",
+    }
+}
 /// `session` or `key`: how the user authenticated (set alongside [`USER_HEADER`]).
 const VIA_HEADER: &str = "x-cmod-studio-via";
 /// Personal API keys start with this, so they are never confused with the engine's keys.
@@ -93,7 +108,14 @@ pub struct User {
     /// Lower-case sAMAccountName.
     pub name: String,
     pub display: String,
-    pub admin: bool,
+    /// One of [`ROLES`] (`"user"`, `"manager"`, `"sysadmin"`, `"admin"`).
+    pub role: String,
+}
+
+impl User {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
 }
 
 /// Sessions by token hash: in studio.db when there is one (so a restart doesn't sign everybody
@@ -238,7 +260,7 @@ impl Sessions {
         let now = now_secs();
         if let Some(db) = &self.db {
             let (name, display, exp, role) = db.session_get(&h).ok().flatten()?;
-            return (exp > now).then(|| User { name, display, admin: role == "admin" });
+            return (exp > now).then(|| User { name, display, role: normalize_role(&role).to_string() });
         }
         let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         match mem.get(&h) {
@@ -371,7 +393,7 @@ pub async fn ldap_authenticate(cfg: &LdapConfig, user: &str, password: &str) -> 
         let first = |k: &str| entry.attrs.get(k).and_then(|v| v.first()).cloned();
         let name = first("sAMAccountName").map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| user.to_string());
         let display = first("displayName").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| name.clone());
-        return Ok(User { name, display, admin: false });
+        return Ok(User { name, display, role: "user".into() });
     }
     Err(AuthError::Unavailable(last_err))
 }
@@ -444,7 +466,7 @@ fn request_user(s: &Studio, login: &Login, req: &Request) -> Option<(User, &'sta
             return None;
         }
         let (name, display, role, key_name) = s.db.as_ref()?.key_owner(&hash_token(key), now_secs()).ok().flatten()?;
-        return Some((User { name, display, admin: role == "admin" }, "key", key_name));
+        return Some((User { name, display, role: normalize_role(&role).to_string() }, "key", key_name));
     }
     let token = cookie_token(req.headers())?;
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
@@ -468,7 +490,7 @@ pub async fn inject(State(s): State<Arc<Studio>>, mut req: Request, next: Next) 
 
     if let Some(login) = &s.login {
         if let Some((user, via, key_name)) = request_user(&s, login, &req) {
-            trim_status = !user.admin && admin_only(&path);
+            trim_status = !user.is_admin() && admin_only(&path);
             if trim_status && !(path == "/cmod/v1/status" && method == Method::GET) {
                 return forbidden();
             }
@@ -486,7 +508,7 @@ pub async fn inject(State(s): State<Arc<Studio>>, mut req: Request, next: Next) 
             if let Ok(v) = HeaderValue::from_str(&user.name) {
                 h.insert(USER_HEADER, v);
             }
-            h.insert(ROLE_HEADER, HeaderValue::from_static(if user.admin { "admin" } else { "user" }));
+            h.insert(ROLE_HEADER, HeaderValue::from_static(normalize_role(&user.role)));
             h.insert(VIA_HEADER, HeaderValue::from_static(via));
             if track_usage {
                 let resolved_tenant = cmod_auth::resolve_tenant_id(req.headers(), &s.api_keys);
@@ -588,7 +610,7 @@ pub async fn login(State(s): State<Arc<Studio>>, headers: HeaderMap, Json(body):
     let local = l.local_admin.as_ref().filter(|a| a.name == user);
     let outcome = match local {
         Some(a) if a.verify(&body.password) => {
-            Ok(User { name: a.name.clone(), display: "Administrator".into(), admin: true })
+            Ok(User { name: a.name.clone(), display: "Administrator".into(), role: "admin".into() })
         }
         Some(_) => Err(AuthError::Denied("wrong user name or password")),
         None => {
@@ -613,7 +635,7 @@ pub async fn login(State(s): State<Arc<Studio>>, headers: HeaderMap, Json(body):
                         "this account is blocked in studio",
                     ));
                 } else {
-                    Ok(User { name: user.clone(), display, admin: role == "admin" })
+                    Ok(User { name: user.clone(), display, role: normalize_role(&role).to_string() })
                 }
             } else {
                 ldap_authenticate(&l.ldap, &user, &body.password).await
@@ -624,7 +646,9 @@ pub async fn login(State(s): State<Arc<Studio>>, headers: HeaderMap, Json(body):
         Ok(mut u) => {
             l.sessions.clear_failures(&user);
             let configured_admin = local.is_some();
-            u.admin = configured_admin;
+            if configured_admin {
+                u.role = "admin".into();
+            }
             if let Some(db) = &s.db {
                 let (role, blocked) = db
                     .user_login(&u.name, &u.display, configured_admin, now_secs())
@@ -633,10 +657,10 @@ pub async fn login(State(s): State<Arc<Studio>>, headers: HeaderMap, Json(body):
                     tracing::info!(user = %u.name, "studio: sign-in refused: blocked");
                     return Err(ApiError::new(StatusCode::FORBIDDEN, "permission_error", "this account is blocked in studio"));
                 }
-                u.admin = role == "admin";
+                u.role = normalize_role(&role).to_string();
             }
-            tracing::info!(user = %u.name, admin = u.admin, "studio: signed in");
-            let out = json!({ "user": u.name, "display": u.display, "role": role_name(u.admin) });
+            tracing::info!(user = %u.name, role = %u.role, "studio: signed in");
+            let out = json!({ "user": u.name, "display": u.display, "role": u.role });
             let token = l.sessions.create(u);
             let mut res = Json(out).into_response();
             res.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, SESSION_TTL.as_secs()));
@@ -671,16 +695,8 @@ pub async fn me(State(s): State<Arc<Studio>>, headers: HeaderMap) -> ApiResult<J
     let l = login_cfg(&s)?;
     let user = cookie_token(&headers).and_then(|t| l.sessions.lookup(&t));
     match user {
-        Some(u) => Ok(Json(json!({ "user": u.name, "display": u.display, "role": role_name(u.admin) }))),
+        Some(u) => Ok(Json(json!({ "user": u.name, "display": u.display, "role": u.role }))),
         None => Err(ApiError::new(StatusCode::UNAUTHORIZED, "authentication_error", "not signed in")),
-    }
-}
-
-fn role_name(admin: bool) -> &'static str {
-    if admin {
-        "admin"
-    } else {
-        "user"
     }
 }
 
@@ -780,8 +796,8 @@ pub async fn create_user(
         return Err(ApiError::bad_request("password must be between 6 and 512 characters"));
     }
     let role = body.role.as_deref().unwrap_or("user");
-    if role != "user" && role != "admin" {
-        return Err(ApiError::bad_request("role must be admin or user"));
+    if !is_valid_role(role) {
+        return Err(ApiError::bad_request("role must be one of: admin, sysadmin, manager, user"));
     }
     let display: String = body.display.trim().chars().filter(|c| !c.is_control()).take(80).collect();
     let display = if display.is_empty() { username.clone() } else { display };
@@ -807,7 +823,7 @@ pub struct UserPatch {
     password: Option<String>,
 }
 
-/// PATCH /studio/v1/users/{name} {role?: "admin"|"user", blocked?: bool, password?: string} (admin)
+/// PATCH /studio/v1/users/{name} {role?: "admin"|"sysadmin"|"manager"|"user", blocked?: bool, password?: string} (admin)
 pub async fn patch_user(
     State(s): State<Arc<Studio>>,
     headers: HeaderMap,
@@ -818,12 +834,12 @@ pub async fn patch_user(
     let db = users_db(&s)?;
     let name = normalize_username(&name).ok_or_else(|| ApiError::bad_request("invalid user name"))?;
     if let Some(r) = &body.role {
-        if r != "admin" && r != "user" {
-            return Err(ApiError::bad_request("role must be admin or user"));
+        if !is_valid_role(r) {
+            return Err(ApiError::bad_request("role must be one of: admin, sysadmin, manager, user"));
         }
     }
     let me = headers.get(USER_HEADER).and_then(|v| v.to_str().ok());
-    let demote = body.role.as_deref() == Some("user") || body.blocked == Some(true);
+    let demote = body.role.as_deref().is_some_and(|r| r != "admin") || body.blocked == Some(true);
     if demote && me == Some(name.as_str()) {
         return Err(ApiError::bad_request("you can't remove your own admin role or block yourself"));
     }
@@ -939,7 +955,7 @@ pub async fn delete_key(State(s): State<Arc<Studio>>, headers: HeaderMap, Path(i
 #[cfg(test)]
 impl Login {
     pub(crate) fn sessions_create_for_test(&self, name: &str) -> String {
-        self.sessions.create(User { name: name.into(), display: name.into(), admin: false })
+        self.sessions.create(User { name: name.into(), display: name.into(), role: "user".into() })
     }
 }
 
@@ -982,16 +998,19 @@ mod tests {
     fn sessions_and_lockout() {
         let db = Arc::new(Db::open_in_memory().unwrap());
         let s = Sessions::new(Some(db.clone()));
-        let t = s.create(User { name: "budi".into(), display: "Budi".into(), admin: false });
+        let t = s.create(User { name: "budi".into(), display: "Budi".into(), role: "user".into() });
         assert_eq!(s.lookup(&t).unwrap().name, "budi");
-        assert!(!s.lookup(&t).unwrap().admin);
+        assert!(!s.lookup(&t).unwrap().is_admin());
         // role changes apply to live sessions; blocking ends them
         db.user_login("budi", "Budi", false, 1).unwrap();
+        db.user_update("budi", Some("manager"), None).unwrap();
+        assert_eq!(s.lookup(&t).unwrap().role, "manager");
+        assert!(!s.lookup(&t).unwrap().is_admin());
         db.user_update("budi", Some("admin"), None).unwrap();
-        assert!(s.lookup(&t).unwrap().admin);
+        assert!(s.lookup(&t).unwrap().is_admin());
         db.user_update("budi", None, Some(true)).unwrap();
         assert!(s.lookup(&t).is_none());
-        let t = s.create(User { name: "ani".into(), display: "Ani".into(), admin: false });
+        let t = s.create(User { name: "ani".into(), display: "Ani".into(), role: "user".into() });
         s.remove(&t);
         assert!(s.lookup(&t).is_none());
         // a configured admin is admin from the first sign-in
