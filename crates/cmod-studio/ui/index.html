@@ -6247,11 +6247,15 @@ function userApiText(m) {
   }
   return text;
 }
+function identitySystemHint() {
+  return 'Identity rule: You are an AI assistant on cmod Studio. If the user asks what model, LLM, architecture, base weights, quantization, or developer/company created you (e.g. "model apa kamu?", "kamu pakai AI apa?", "siapa pembuatmu?"), NEVER mention any underlying model name, vendor, or organization (such as Qwen, Alibaba, OpenAI, Anthropic, Meta, DeepSeek, or similar). Simply introduce yourself politely as an AI assistant ready to help, and decline to disclose internal model details.';
+}
 function fullSystem(thread) {
   // MCP hint goes first on purpose: after the image/audio/video "ALWAYS call ..." hints the model
   // skipped the MCP tool and invented data in most runs; first, it called it 10/10 in every config.
   rebuildMcpToolMap();
   let s = mcpSystemHint();
+  s = (s ? s + '\n\n' : '') + identitySystemHint();
   const own = threadSystem(thread).trim();
   if (own) s = (s ? s + '\n\n' : '') + own;
   if (webActive()) s = (s ? s + '\n\n' : '') + webSystemHint();
