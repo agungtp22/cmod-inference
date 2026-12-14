@@ -560,9 +560,11 @@ mod imp {
         /// Set when every expert of this GPU's layers is resident: experts are picked and run
         /// on the GPU (no host round trip per layer).
         routed: Option<RoutedExperts>,
-        /// True when mixed-quant experts are packed per-layer directly in VRAM instead of using
-        /// fixed max-size slots in `cache` (avoids GBs of wasted padding on mixed-quant models).
-        packed_experts: bool,
+        /// Number of leading owned layers packed directly in per-layer VRAM buffers (`_packed_bufs`).
+        /// `0` = fixed-slot cache mode; `own.len()` = all layers packed (staging pool released after preload);
+        /// `1..own.len()` = hybrid per-layer offload (packed layers use GPU routing + CUDA graphs,
+        /// remaining overflow layers share the leftover VRAM as a dedicated LRU cache, MTP stays active).
+        packed_layers: usize,
         /// Batched token-id upload buffers (`BUF_ROWS`, one region per group) for `embed_rows`.
         tok_ids_dev: CudaSlice<u32>,
         tok_ids_pin: PinnedBuf<u32>,
@@ -1630,7 +1632,8 @@ mod imp {
                     }
                 }
             }
-            let mut packed_flags: Vec<bool> = Vec::with_capacity(n_gpu);
+            let mut packed_counts: Vec<usize> = Vec::with_capacity(n_gpu);
+            let hybrid_on = std::env::var("CMOD_HYBRID_PACK").map_or(true, |v| v != "0");
             for (i, a) in assignments.iter_mut().enumerate() {
                 let (is_first, is_last) = (i == 0, i + 1 == n_gpu);
                 let free = *free_mb.get(&a.ordinal).unwrap_or(&0);
@@ -1656,21 +1659,45 @@ mod imp {
                         min_cache_mb
                     );
                 }
-                // Never more slots than this GPU's own layers have experts: the surplus would sit
-                // empty (each GPU only ever fetches its own layers' experts). For mixed-quant models
-                // where per-layer packed allocation saves VRAM vs max-slot sizing and fits completely,
-                // allocate only a 64-slot staging cache and pack all experts tightly per layer in VRAM.
+                // Size expert VRAM budget automatically for any quantization (uniform, mixed, or
+                // larger-than-VRAM):
+                // 1) Mixed-quant that fits 100% when packed per-layer -> pack all layers + 64-slot staging.
+                // 2) Uniform-quant that fits 100% in fixed slots -> fixed slots (zero change).
+                // 3) Larger than VRAM -> hybrid per-layer offload: pack as many contiguous layers as
+                //    fit in VRAM and devote the remaining VRAM to an LRU cache for overflow layers,
+                //    keeping GPU routing, CUDA graphs, and MTP active!
+                let budget = vram_cache_mb.min(room);
                 let slot_bytes = NvmeExpertCache::slot_bytes_for(&plan);
                 let staging_mb = (64 * slot_bytes).div_ceil(1 << 20).max(min_cache_mb);
                 let fixed_mb = (a.n_layers * plan.expert_count * slot_bytes).div_ceil(1 << 20);
                 let packed_mb = actual_experts_bytes(&plan, a.first_layer, a.end_layer, n_layer).div_ceil(1 << 20);
-                let use_packed = packed_mb + staging_mb < fixed_mb && vram_cache_mb.min(room) >= packed_mb + staging_mb;
-                a.cache_mb = if use_packed {
-                    staging_mb
+                let (n_packed, cache_mb) = if packed_mb + staging_mb < fixed_mb && budget >= packed_mb + staging_mb {
+                    (a.n_layers, staging_mb)
+                } else if budget >= fixed_mb {
+                    (0, fixed_mb.max(min_cache_mb))
+                } else if hybrid_on {
+                    let hi = a.end_layer.min(n_layer);
+                    let mut k = 0usize;
+                    let mut used_mb = 0usize;
+                    for l in a.first_layer..hi {
+                        let l_mb = (plan.expert_count * layer_expert_packed_bytes(&plan, l)).div_ceil(1 << 20);
+                        if used_mb + l_mb + staging_mb <= budget {
+                            used_mb += l_mb;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k > 0 {
+                        (k, budget.saturating_sub(used_mb).max(staging_mb))
+                    } else {
+                        (0, budget.max(min_cache_mb))
+                    }
                 } else {
-                    vram_cache_mb.min(room).min(fixed_mb.max(min_cache_mb))
+                    (0, budget.max(min_cache_mb))
                 };
-                packed_flags.push(use_packed);
+                a.cache_mb = cache_mb;
+                packed_counts.push(n_packed);
             }
 
             info!(
@@ -1703,7 +1730,7 @@ mod imp {
             let max_ff = plan.expert_ffn_length.max(n_ff_shared as usize).max(256);
             let mut gpus: Vec<GpuCtx> = Vec::with_capacity(n_gpu);
             for (gi, a) in assignments.iter().enumerate() {
-                let packed_experts = packed_flags[gi];
+                let packed_layers = packed_counts[gi];
                 let cache = NvmeExpertCache::new(plan.clone(), a.cache_mb, true, 8)?;
                 let dev = CudaMoeDevice::from_cache(a.ordinal, &cache, n_embd as usize, max_ff)?;
                 let bufs = StepBufs::new(&dev, &hparams, n_layer_bufs, N_GROUPS * logit_rows)?;
@@ -1714,7 +1741,7 @@ mod imp {
                     layers = format!("{}..{}", a.first_layer, last),
                     cache_slots = cache.capacity(),
                     cache_mb = a.cache_mb,
-                    packed_experts,
+                    packed_layers,
                     direct_io = cache.direct_io_enabled(),
                     "GPU pipeline stage siap"
                 );
@@ -1731,7 +1758,7 @@ mod imp {
                     hop_pin,
                     idx_scores,
                     routed: None,
-                    packed_experts,
+                    packed_layers,
                     tok_ids_dev,
                     tok_ids_pin,
                 });
@@ -2746,7 +2773,7 @@ mod imp {
             if own.is_empty() {
                 continue;
             }
-            if !g.packed_experts && cap < need {
+            if g.packed_layers == 0 && cap < need {
                 let need_mb = (need * slot_bytes).div_ceil(1 << 20);
                 info!(
                     gpu = g.ordinal,
@@ -2758,15 +2785,17 @@ mod imp {
                 );
                 continue;
             }
+            let pack_n = g.packed_layers.min(own.len());
             let t0 = Instant::now();
             let preload = || -> Result<RoutedExperts> {
-                if g.packed_experts {
+                if pack_n > 0 {
+                    let pack_own = &own[..pack_n];
                     let extra_slice = if extra.0 == gi { extra.1 } else { &[] };
-                    let mut packed_bufs: Vec<CudaSlice<u8>> = Vec::with_capacity(own.len());
+                    let mut packed_bufs: Vec<CudaSlice<u8>> = Vec::with_capacity(pack_n);
                     let mut raw_entries: Vec<(usize, usize, u64, SlotTensorOffsets)> =
-                        Vec::with_capacity(need + extra_slice.len());
+                        Vec::with_capacity(pack_n * n_expert + extra_slice.len());
                     let chunk_sz = cap.min(64).max(1);
-                    for &l in &own {
+                    for &l in pack_own {
                         let stride = layer_expert_packed_bytes(plan, l);
                         let buf = g.dev.alloc_u8(n_expert * stride)?;
                         let base = buf.addr();
@@ -2809,16 +2838,28 @@ mod imp {
             };
             match preload() {
                 Ok(r) => {
-                    if g.packed_experts {
+                    if pack_n > 0 && pack_n == own.len() {
                         g.dev.release_slots();
                     }
-                    info!(
-                        gpu = g.ordinal,
-                        experts = need,
-                        packed = g.packed_experts,
-                        load_ms = t0.elapsed().as_millis(),
-                        "Semua expert dimuat ke VRAM; routing expert di GPU aktif"
-                    );
+                    if pack_n > 0 && pack_n < own.len() {
+                        info!(
+                            gpu = g.ordinal,
+                            packed_layers = pack_n,
+                            streamed_layers = own.len() - pack_n,
+                            lru_slots = cap,
+                            experts = pack_n * n_expert,
+                            load_ms = t0.elapsed().as_millis(),
+                            "Hybrid offload aktif: sebagian layer packed di VRAM (GPU routing + CUDA graph), sisanya LRU cache"
+                        );
+                    } else {
+                        info!(
+                            gpu = g.ordinal,
+                            experts = need,
+                            packed = pack_n > 0,
+                            load_ms = t0.elapsed().as_millis(),
+                            "Semua expert dimuat ke VRAM; routing expert di GPU aktif"
+                        );
+                    }
                     g.routed = Some(r);
                 }
                 Err(e) => warn!(gpu = g.ordinal, "Routing expert di GPU gagal disiapkan, memakai routing host: {e:#}"),
