@@ -3863,15 +3863,42 @@ __device__ __forceinline__ void q5k_dec(const uchar* __restrict__ blk, uint n, u
         for (uint i = 0; i < 4; i++) w[g * 4 + i] = fmaf(dl, q4_to_f(q[g], i), -ml);
     }
 }
+// Per-lane partial dots of one Q5_K row with NB x vectors (factored d/dmin, no w[16] array).
 template <int NB>
 __device__ __forceinline__ void q5k_row(const uchar* __restrict__ row_ptr, const float* const* xs, uint nb,
                                         uint lane, float* acc) {
     const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    const uint base_j = 4 * n;
     #pragma unroll 2
     for (uint b = lane >> 4; b < nb; b += 2) {
-        float w[16];
-        q5k_dec(row_ptr + (ulong)b * 176, n, l0, w);
-        q4k_dot_blk<NB>(w, xs, b * 256 + n * 128 + l0, acc);
+        const uchar* blk = row_ptr + (ulong)b * 176;
+        const float d = h2f(*(const ushort*)blk), dmin = h2f(*(const ushort*)(blk + 2));
+        const uint s0 = ld32_a2(blk + 4), s1 = ld32_a2(blk + 8), s2 = ld32_a2(blk + 12);
+        const uint h = ld32_a2(blk + 16 + l0);
+        const uint a = ld32_a2(blk + 48 + n * 64 + l0), c = ld32_a2(blk + 48 + n * 64 + 32 + l0);
+        const uint sc = n == 0 ? (s0 & 0x3F3F3F3Fu) : ((s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u));
+        const uint mn = n == 0 ? (s1 & 0x3F3F3F3Fu) : (((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u));
+        const uint q0 = (a & 0x0F0F0F0Fu) | (((h >> (base_j + 0)) & 0x01010101u) << 4);
+        const uint q1 = ((a >> 4) & 0x0F0F0F0Fu) | (((h >> (base_j + 1)) & 0x01010101u) << 4);
+        const uint q2 = (c & 0x0F0F0F0Fu) | (((h >> (base_j + 2)) & 0x01010101u) << 4);
+        const uint q3 = ((c >> 4) & 0x0F0F0F0Fu) | (((h >> (base_j + 3)) & 0x01010101u) << 4);
+        #pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float* xn = xs[t] + b * 256 + n * 128 + l0;
+            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
+            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
+            const float sx0 = (x0.x + x0.y) + (x0.z + x0.w);
+            const float sx1 = (x1.x + x1.y) + (x1.z + x1.w);
+            const float sx2 = (x2.x + x2.y) + (x2.z + x2.w);
+            const float sx3 = (x3.x + x3.y) + (x3.z + x3.w);
+            float p0 = q4_to_f(q0, 0) * x0.x + q4_to_f(q0, 1) * x0.y + q4_to_f(q0, 2) * x0.z + q4_to_f(q0, 3) * x0.w;
+            float p1 = q4_to_f(q1, 0) * x1.x + q4_to_f(q1, 1) * x1.y + q4_to_f(q1, 2) * x1.z + q4_to_f(q1, 3) * x1.w;
+            float p2 = q4_to_f(q2, 0) * x2.x + q4_to_f(q2, 1) * x2.y + q4_to_f(q2, 2) * x2.z + q4_to_f(q2, 3) * x2.w;
+            float p3 = q4_to_f(q3, 0) * x3.x + q4_to_f(q3, 1) * x3.y + q4_to_f(q3, 2) * x3.z + q4_to_f(q3, 3) * x3.w;
+            const float pos = q4_to_f(sc, 0) * p0 + q4_to_f(sc, 1) * p1 + q4_to_f(sc, 2) * p2 + q4_to_f(sc, 3) * p3;
+            const float neg = q4_to_f(mn, 0) * sx0 + q4_to_f(mn, 1) * sx1 + q4_to_f(mn, 2) * sx2 + q4_to_f(mn, 3) * sx3;
+            acc[t] += fmaf(d, pos, -dmin * neg);
+        }
     }
 }
 extern "C" __global__ void matvec_q5_k(MV_ARGS) {
@@ -3970,36 +3997,62 @@ __device__ __forceinline__ void q5k_dd_gu_rows(const uchar* __restrict__ w, cons
     const uchar* gp = w + g_off + (ulong)row * nb * 176;
     const uchar* up = w + u_off + (ulong)row * nb * 176;
     const uint sub = lane & 15, n = sub >> 3, l0 = (sub & 7) * 4;
+    const uint base_j = 4 * n;
     float ag[NB], au[NB];
     #pragma unroll
     for (int t = 0; t < NB; t++) { ag[t] = 0.0f; au[t] = 0.0f; }
     #pragma unroll 2
     for (uint b = lane >> 4; b < nb; b += 2) {
+        const uchar* gb = gp + (ulong)b * 176;
+        const uchar* ub = up + (ulong)b * 176;
+        // Issue both gate and up weight loads back-to-back to overlap DRAM latency.
+        const float gd = h2f(*(const ushort*)gb), gdmin = h2f(*(const ushort*)(gb + 2));
+        const uint gs0 = ld32_a2(gb + 4), gs1 = ld32_a2(gb + 8), gs2 = ld32_a2(gb + 12);
+        const uint gh = ld32_a2(gb + 16 + l0);
+        const uint ga = ld32_a2(gb + 48 + n * 64 + l0), gc = ld32_a2(gb + 48 + n * 64 + 32 + l0);
+        const float ud = h2f(*(const ushort*)ub), udmin = h2f(*(const ushort*)(ub + 2));
+        const uint us0 = ld32_a2(ub + 4), us1 = ld32_a2(ub + 8), us2 = ld32_a2(ub + 12);
+        const uint uh = ld32_a2(ub + 16 + l0);
+        const uint ua = ld32_a2(ub + 48 + n * 64 + l0), uc = ld32_a2(ub + 48 + n * 64 + 32 + l0);
+
+        const uint gsc = n == 0 ? (gs0 & 0x3F3F3F3Fu) : ((gs2 & 0x0F0F0F0Fu) | ((gs0 >> 2) & 0x30303030u));
+        const uint gmn = n == 0 ? (gs1 & 0x3F3F3F3Fu) : (((gs2 >> 4) & 0x0F0F0F0Fu) | ((gs1 >> 2) & 0x30303030u));
+        const uint usc = n == 0 ? (us0 & 0x3F3F3F3Fu) : ((us2 & 0x0F0F0F0Fu) | ((us0 >> 2) & 0x30303030u));
+        const uint umn = n == 0 ? (us1 & 0x3F3F3F3Fu) : (((us2 >> 4) & 0x0F0F0F0Fu) | ((us1 >> 2) & 0x30303030u));
+
+        const uint gq0 = (ga & 0x0F0F0F0Fu) | (((gh >> (base_j + 0)) & 0x01010101u) << 4);
+        const uint gq1 = ((ga >> 4) & 0x0F0F0F0Fu) | (((gh >> (base_j + 1)) & 0x01010101u) << 4);
+        const uint gq2 = (gc & 0x0F0F0F0Fu) | (((gh >> (base_j + 2)) & 0x01010101u) << 4);
+        const uint gq3 = ((gc >> 4) & 0x0F0F0F0Fu) | (((gh >> (base_j + 3)) & 0x01010101u) << 4);
+        const uint uq0 = (ua & 0x0F0F0F0Fu) | (((uh >> (base_j + 0)) & 0x01010101u) << 4);
+        const uint uq1 = ((ua >> 4) & 0x0F0F0F0Fu) | (((uh >> (base_j + 1)) & 0x01010101u) << 4);
+        const uint uq2 = (uc & 0x0F0F0F0Fu) | (((uh >> (base_j + 2)) & 0x01010101u) << 4);
+        const uint uq3 = ((uc >> 4) & 0x0F0F0F0Fu) | (((uh >> (base_j + 3)) & 0x01010101u) << 4);
+
         const uint offx = b * 256 + n * 128 + l0;
-        float w[16];
-        q5k_dec(gp + (ulong)b * 176, n, l0, w);
         #pragma unroll
         for (int t = 0; t < NB; t++) {
             const float* xn = xs[t] + offx;
             const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
             const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
-            float gs1 = w[0]*x0.x, gs2 = w[4]*x1.x, gs3 = w[8]*x2.x, gs4 = w[12]*x3.x;
-            gs1 = fmaf(w[1], x0.y, gs1); gs2 = fmaf(w[5], x1.y, gs2); gs3 = fmaf(w[9], x2.y, gs3); gs4 = fmaf(w[13], x3.y, gs4);
-            gs1 = fmaf(w[2], x0.z, gs1); gs2 = fmaf(w[6], x1.z, gs2); gs3 = fmaf(w[10], x2.z, gs3); gs4 = fmaf(w[14], x3.z, gs4);
-            gs1 = fmaf(w[3], x0.w, gs1); gs2 = fmaf(w[7], x1.w, gs2); gs3 = fmaf(w[11], x2.w, gs3); gs4 = fmaf(w[15], x3.w, gs4);
-            ag[t] += (gs1 + gs2) + (gs3 + gs4);
-        }
-        q5k_dec(up + (ulong)b * 176, n, l0, w);
-        #pragma unroll
-        for (int t = 0; t < NB; t++) {
-            const float* xn = xs[t] + offx;
-            const float4 x0 = *(const float4*)(xn), x1 = *(const float4*)(xn + 32);
-            const float4 x2 = *(const float4*)(xn + 64), x3 = *(const float4*)(xn + 96);
-            float us1 = w[0]*x0.x, us2 = w[4]*x1.x, us3 = w[8]*x2.x, us4 = w[12]*x3.x;
-            us1 = fmaf(w[1], x0.y, us1); us2 = fmaf(w[5], x1.y, us2); us3 = fmaf(w[9], x2.y, us3); us4 = fmaf(w[13], x3.y, us4);
-            us1 = fmaf(w[2], x0.z, us1); us2 = fmaf(w[6], x1.z, us2); us3 = fmaf(w[10], x2.z, us3); us4 = fmaf(w[14], x3.z, us4);
-            us1 = fmaf(w[3], x0.w, us1); us2 = fmaf(w[7], x1.w, us2); us3 = fmaf(w[11], x2.w, us3); us4 = fmaf(w[15], x3.w, us4);
-            au[t] += (us1 + us2) + (us3 + us4);
+            const float sx0 = (x0.x + x0.y) + (x0.z + x0.w);
+            const float sx1 = (x1.x + x1.y) + (x1.z + x1.w);
+            const float sx2 = (x2.x + x2.y) + (x2.z + x2.w);
+            const float sx3 = (x3.x + x3.y) + (x3.z + x3.w);
+
+            float gp0 = q4_to_f(gq0, 0) * x0.x + q4_to_f(gq0, 1) * x0.y + q4_to_f(gq0, 2) * x0.z + q4_to_f(gq0, 3) * x0.w;
+            float gp1 = q4_to_f(gq1, 0) * x1.x + q4_to_f(gq1, 1) * x1.y + q4_to_f(gq1, 2) * x1.z + q4_to_f(gq1, 3) * x1.w;
+            float gp2 = q4_to_f(gq2, 0) * x2.x + q4_to_f(gq2, 1) * x2.y + q4_to_f(gq2, 2) * x2.z + q4_to_f(gq2, 3) * x2.w;
+            float gp3 = q4_to_f(gq3, 0) * x3.x + q4_to_f(gq3, 1) * x3.y + q4_to_f(gq3, 2) * x3.z + q4_to_f(gq3, 3) * x3.w;
+            ag[t] += fmaf(gd, q4_to_f(gsc, 0) * gp0 + q4_to_f(gsc, 1) * gp1 + q4_to_f(gsc, 2) * gp2 + q4_to_f(gsc, 3) * gp3,
+                          -gdmin * (q4_to_f(gmn, 0) * sx0 + q4_to_f(gmn, 1) * sx1 + q4_to_f(gmn, 2) * sx2 + q4_to_f(gmn, 3) * sx3));
+
+            float up0 = q4_to_f(uq0, 0) * x0.x + q4_to_f(uq0, 1) * x0.y + q4_to_f(uq0, 2) * x0.z + q4_to_f(uq0, 3) * x0.w;
+            float up1 = q4_to_f(uq1, 0) * x1.x + q4_to_f(uq1, 1) * x1.y + q4_to_f(uq1, 2) * x1.z + q4_to_f(uq1, 3) * x1.w;
+            float up2 = q4_to_f(uq2, 0) * x2.x + q4_to_f(uq2, 1) * x2.y + q4_to_f(uq2, 2) * x2.z + q4_to_f(uq2, 3) * x2.w;
+            float up3 = q4_to_f(uq3, 0) * x3.x + q4_to_f(uq3, 1) * x3.y + q4_to_f(uq3, 2) * x3.z + q4_to_f(uq3, 3) * x3.w;
+            au[t] += fmaf(ud, q4_to_f(usc, 0) * up0 + q4_to_f(usc, 1) * up1 + q4_to_f(usc, 2) * up2 + q4_to_f(usc, 3) * up3,
+                          -udmin * (q4_to_f(umn, 0) * sx0 + q4_to_f(umn, 1) * sx1 + q4_to_f(umn, 2) * sx2 + q4_to_f(umn, 3) * sx3));
         }
     }
     #pragma unroll
@@ -4039,13 +4092,13 @@ __device__ __forceinline__ void q5k_multi_dd_body(MVM_ARGS, const DdShared* sh =
     const uint m = __popc(mask);
     Q4K_DISPATCH(q5k_dd_rows, m, w, x, x_stride, x_group, y, y_stride, cols, off, mask, row, lane)
 }
-extern "C" __global__ void matvec_q5_k_multi_dd2(MVM_ARGS) { q5k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group); }
-extern "C" __global__ void matvec_q5_k_multi_dd(MVM_ARGS) { q5k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group); }
-extern "C" __global__ void matvec_q5_k_multi_dd2_sh(MVM_ARGS, DD_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd2(MVM_ARGS) { q5k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group); }
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd(MVM_ARGS) { q5k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group); }
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd2_sh(MVM_ARGS, DD_SH_ARGS) {
     const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
     q5k_multi_dd_body<2>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
 }
-extern "C" __global__ void matvec_q5_k_multi_dd_sh(MVM_ARGS, DD_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd_sh(MVM_ARGS, DD_SH_ARGS) {
     const DdShared sh = {sh_w, sh_off, sh_x, sh_y, sh_xs, sh_ys, sh_n};
     q5k_multi_dd_body<4>(table, table_base, sel, x, x_stride, y, y_stride, rows, cols, off, x_group, &sh);
 }
@@ -4078,13 +4131,13 @@ __device__ __forceinline__ void q5k_multi_dd_gu_body(const ulong* __restrict__ t
     const uint m = __popc(mask);
     Q4K_DISPATCH(q5k_dd_gu_rows, m, w, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, mask, row, lane)
 }
-extern "C" __global__ void matvec_q5_k_multi_dd2_gu(DD_GU_ARGS) { q5k_multi_dd_gu_body<2>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit); }
-extern "C" __global__ void matvec_q5_k_multi_dd_gu(DD_GU_ARGS) { q5k_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit); }
-extern "C" __global__ void matvec_q5_k_multi_dd2_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd2_gu(DD_GU_ARGS) { q5k_multi_dd_gu_body<2>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit); }
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd_gu(DD_GU_ARGS) { q5k_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit); }
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd2_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
     const DdGuShared sh = {sh_w, sh_g, sh_u, sh_mid, sh_n};
     q5k_multi_dd_gu_body<2>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, &sh);
 }
-extern "C" __global__ void matvec_q5_k_multi_dd_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
+extern "C" __global__ void __launch_bounds__(128) matvec_q5_k_multi_dd_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
     const DdGuShared sh = {sh_w, sh_g, sh_u, sh_mid, sh_n};
     q5k_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, &sh);
 }
