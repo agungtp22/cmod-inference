@@ -103,7 +103,7 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         .telemetry
         .snapshot(sc.interactive_queued + sc.batch_queued);
 
-    let body = format!(
+    let mut body = format!(
         "# HELP cmod_inference_ready Whether the inference backend is ready (1=ready, 0=not ready)\n\
          # TYPE cmod_inference_ready gauge\n\
          cmod_inference_ready{{backend=\"{}\",model=\"{}\"}} {}\n\
@@ -175,6 +175,94 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         tm.system.cpu_load_pct,
         tm.system.process_rss_mb,
     );
+
+    if let Some(pool) = &tm.kv_pool {
+        use std::fmt::Write as _;
+        let _ = write!(
+            body,
+            "# HELP cmod_inference_kv_pool_pages Paged KV pool pages by state\n\
+             # TYPE cmod_inference_kv_pool_pages gauge\n\
+             cmod_inference_kv_pool_pages{{state=\"total\"}} {}\n\
+             cmod_inference_kv_pool_pages{{state=\"used\"}} {}\n\
+             cmod_inference_kv_pool_pages{{state=\"reserved\"}} {}\n\
+             cmod_inference_kv_pool_pages{{state=\"free\"}} {}\n\
+             # HELP cmod_inference_kv_admission_pending Jobs waiting for KV pool admission\n\
+             # TYPE cmod_inference_kv_admission_pending gauge\n\
+             cmod_inference_kv_admission_pending {}\n\
+             # HELP cmod_inference_kv_admission_deferred_total Admissions deferred due to KV pool capacity\n\
+             # TYPE cmod_inference_kv_admission_deferred_total counter\n\
+             cmod_inference_kv_admission_deferred_total {}\n\
+             # HELP cmod_inference_kv_quota_deferred_total Admissions deferred due to per-user KV quota\n\
+             # TYPE cmod_inference_kv_quota_deferred_total counter\n\
+             cmod_inference_kv_quota_deferred_total {}\n\
+             # HELP cmod_inference_kv_preemptions_total Sequences preempted due to KV pool exhaustion\n\
+             # TYPE cmod_inference_kv_preemptions_total counter\n\
+             cmod_inference_kv_preemptions_total {}\n",
+            pool.total_pages,
+            pool.used_pages,
+            pool.reserved_pages,
+            pool.free_pages,
+            pool.pending_jobs,
+            pool.admission_deferred_total,
+            pool.quota_deferred_total,
+            pool.preemptions_total,
+        );
+    }
+
+    if !tm.tenants.is_empty() {
+        use std::fmt::Write as _;
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+        body.push_str(
+            "# HELP cmod_inference_tenant_active_requests Active requests per tenant\n\
+             # TYPE cmod_inference_tenant_active_requests gauge\n",
+        );
+        for t in &tm.tenants {
+            let tid = esc(&t.tenant_id);
+            let _ = writeln!(body, "cmod_inference_tenant_active_requests{{tenant=\"{tid}\"}} {}", t.active_requests);
+        }
+        body.push_str(
+            "# HELP cmod_inference_tenant_kv_pages_used Active KV pages used per tenant\n\
+             # TYPE cmod_inference_tenant_kv_pages_used gauge\n",
+        );
+        for t in &tm.tenants {
+            let tid = esc(&t.tenant_id);
+            let _ = writeln!(body, "cmod_inference_tenant_kv_pages_used{{tenant=\"{tid}\"}} {}", t.kv_pages_used);
+        }
+        body.push_str(
+            "# HELP cmod_inference_tenant_kv_tokens_reserved Reserved KV tokens per tenant\n\
+             # TYPE cmod_inference_tenant_kv_tokens_reserved gauge\n",
+        );
+        for t in &tm.tenants {
+            let tid = esc(&t.tenant_id);
+            let _ = writeln!(body, "cmod_inference_tenant_kv_tokens_reserved{{tenant=\"{tid}\"}} {}", t.kv_tokens_reserved);
+        }
+        body.push_str(
+            "# HELP cmod_inference_tenant_requests_total Completed requests per tenant\n\
+             # TYPE cmod_inference_tenant_requests_total counter\n",
+        );
+        for t in &tm.tenants {
+            let tid = esc(&t.tenant_id);
+            let _ = writeln!(body, "cmod_inference_tenant_requests_total{{tenant=\"{tid}\"}} {}", t.requests_total);
+        }
+        body.push_str(
+            "# HELP cmod_inference_tenant_tokens_total Total tokens processed per tenant\n\
+             # TYPE cmod_inference_tenant_tokens_total counter\n",
+        );
+        for t in &tm.tenants {
+            let tid = esc(&t.tenant_id);
+            let _ = writeln!(body, "cmod_inference_tenant_tokens_total{{tenant=\"{tid}\",kind=\"input\"}} {}", t.input_tokens_total);
+            let _ = writeln!(body, "cmod_inference_tenant_tokens_total{{tenant=\"{tid}\",kind=\"cached\"}} {}", t.cached_tokens_total);
+            let _ = writeln!(body, "cmod_inference_tenant_tokens_total{{tenant=\"{tid}\",kind=\"output\"}} {}", t.output_tokens_total);
+        }
+        body.push_str(
+            "# HELP cmod_inference_tenant_quota_deferred_total Admissions deferred by per-user KV quota\n\
+             # TYPE cmod_inference_tenant_quota_deferred_total counter\n",
+        );
+        for t in &tm.tenants {
+            let tid = esc(&t.tenant_id);
+            let _ = writeln!(body, "cmod_inference_tenant_quota_deferred_total{{tenant=\"{tid}\"}} {}", t.quota_deferred_total);
+        }
+    }
 
     (
         StatusCode::OK,

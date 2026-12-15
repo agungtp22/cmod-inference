@@ -2063,6 +2063,102 @@ extern "C" __global__ void add_three_inplace(float* dst, const float* a, const f
     dst[i] += a[i] + b[i];
 }
 
+// Fused PLE norm(key) + norm(query) + gated + norm(gated) in one launch (grid=(hc, rows), block=256).
+// Uses the algebraic identity: dot(norm(k), norm(q)) = inv_k * inv_q * dot(k * wk, q * wq)
+// and sum((value * g)^2) = g^2 * sum(value^2), eliminating 3 launches and intermediate buffers.
+extern "C" __global__ void __launch_bounds__(256) ple_norm_gate_norm(
+        const float* __restrict__ key, const float* __restrict__ query, const float* __restrict__ value,
+        const uchar* __restrict__ w_raw, ulong wk_off, ulong wq_off, ulong wc_off,
+        float* __restrict__ gated, float* __restrict__ normed, uint embd, uint hc, float eps) {
+    __shared__ float sk[8], sq[8], sd[8], sv[8];
+    const uint c = blockIdx.x, r = blockIdx.y;
+    if (c >= hc) return;
+    const ulong base = ((ulong)r * hc + c) * embd;
+    const float* kp = key + base;
+    const float* qp = query + base;
+    const float* vp = value + (ulong)r * embd;
+    const float* wk = (const float*)(w_raw + wk_off) + (ulong)c * embd;
+    const float* wq = (const float*)(w_raw + wq_off) + (ulong)c * embd;
+    const float* wc = (const float*)(w_raw + wc_off) + (ulong)c * embd;
+
+    float lsk = 0.0f, lsq = 0.0f, lsd = 0.0f, lsv = 0.0f;
+    for (uint i = threadIdx.x; i < embd; i += 256) {
+        const float kv = kp[i];
+        const float qv = qp[i];
+        const float vv = vp[i];
+        lsk += kv * kv;
+        lsq += qv * qv;
+        lsd += (kv * wk[i]) * (qv * wq[i]);
+        lsv += vv * vv;
+    }
+    lsk = warp_sum(lsk);
+    lsq = warp_sum(lsq);
+    lsd = warp_sum(lsd);
+    lsv = warp_sum(lsv);
+    const uint wid = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) {
+        sk[wid] = lsk; sq[wid] = lsq; sd[wid] = lsd; sv[wid] = lsv;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float rk = (threadIdx.x < 8) ? sk[threadIdx.x] : 0.0f;
+        float rq = (threadIdx.x < 8) ? sq[threadIdx.x] : 0.0f;
+        float rd = (threadIdx.x < 8) ? sd[threadIdx.x] : 0.0f;
+        float rv = (threadIdx.x < 8) ? sv[threadIdx.x] : 0.0f;
+        rk = warp_sum(rk); rq = warp_sum(rq); rd = warp_sum(rd); rv = warp_sum(rv);
+        if (threadIdx.x == 0) {
+            sk[0] = rk; sq[0] = rq; sd[0] = rd; sv[0] = rv;
+        }
+    }
+    __syncthreads();
+    const float inv_embd = 1.0f / (float)embd;
+    const float inv_k = rsqrtf(sk[0] * inv_embd + eps);
+    const float inv_q = rsqrtf(sq[0] * inv_embd + eps);
+    const float s = (sd[0] * inv_k * inv_q) * rsqrtf((float)embd);
+    const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+    const float g = safe_sigmoid(sgn * sqrtf(fmaxf(fabsf(s), 1e-6f)));
+    const float inv_g = rsqrtf((g * g * sv[0]) * inv_embd + eps);
+    float* gp = gated + base;
+    float* np = normed + base;
+    for (uint i = threadIdx.x; i < embd; i += 256) {
+        const float gv = vp[i] * g;
+        gp[i] = gv;
+        np[i] = gv * inv_g * wc[i];
+    }
+}
+
+// Fused res_hc += a + b followed by pre-attention rmsnorm (grid=(hc, rows), block=256).
+extern "C" __global__ void __launch_bounds__(256) add_three_rmsnorm(
+        float* __restrict__ dst, const float* __restrict__ a, const float* __restrict__ b,
+        uint embd, uint hc, const uchar* __restrict__ w_raw, ulong w_off,
+        float* __restrict__ y, float eps) {
+    __shared__ float swarp[8];
+    const uint c = blockIdx.x, r = blockIdx.y;
+    if (c >= hc) return;
+    const ulong base = ((ulong)r * hc + c) * embd;
+    float ss = 0.0f;
+    for (uint i = threadIdx.x; i < embd; i += 256) {
+        const float v = dst[base + i] + a[base + i] + b[base + i];
+        dst[base + i] = v;
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    const uint wid = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) swarp[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (threadIdx.x < 8) ? swarp[threadIdx.x] : 0.0f;
+        tot = warp_sum(tot);
+        if (threadIdx.x == 0) swarp[0] = tot;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(swarp[0] / (float)embd + eps);
+    const float* wg = (const float*)(w_raw + w_off) + (ulong)c * embd;
+    for (uint i = threadIdx.x; i < embd; i += 256) {
+        y[base + i] = dst[base + i] * inv_rms * wg[i];
+    }
+}
+
 // ---- Logits top-k for sampling (replaces copying all n_vocab logits to the host) ----
 // One pass: block b takes [b*chunk, min(n, (b+1)*chunk)) and writes its TOPK_N best (value desc,
 // index asc on ties) to out_v/out_i[b*TOPK_N..]. Non-finite values count as -inf. Run it twice:
@@ -2922,18 +3018,19 @@ extern "C" __global__ void hc_combine_rmsnorm(float* res_hc, const float* blk, c
     for (uint i = threadIdx.x; i < embd; i += blockDim.x) y[base + i] = res_hc[base + i] * inv_rms * wg[i];
 }
 
-// MoE tail of a token row (blockIdx.y): moe_out = Σ_j w_j down_j (+ sh_down · σ(sh_scalar) when
-// sh_down != 0), then res_hc[c] += moe_out · 2σ(inject[c]/hc) for every stream c: moe_combine,
-// add_sigmoid_scalar_mul and hc_combine_add in one launch.
+// MoE tail of a token row (blockIdx.y): moe_out = Σ_j w_j down_j (+ ep_remote when != 0)
+// (+ sh_down · σ(sh_scalar) when sh_down != 0), then res_hc[c] += moe_out · 2σ(inject[c]/hc)
+// for every stream c: moe_combine, ep_add, add_sigmoid_scalar_mul and hc_combine_add in one launch.
 extern "C" __global__ void moe_tail_hc(const float* down, const float* w, uint k, uint embd,
                                        const float* sh_down, const float* sh_scalar, float* moe_out,
-                                       float* res_hc, const float* inject, uint hc) {
+                                       float* res_hc, const float* inject, uint hc, const float* ep_remote) {
     const uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= embd) return;
     const uint r = blockIdx.y;
     down += (ulong)r * k * embd; w += (ulong)r * k;
     float acc = 0.0f;
     for (uint j = 0; j < k; j++) acc += w[j] * down[(ulong)j * embd + i];
+    if (ep_remote != 0) acc += ep_remote[(ulong)r * embd + i];
     if (sh_down != 0) acc += sh_down[(ulong)r * embd + i] * safe_sigmoid(sh_scalar[r]);
     moe_out[(ulong)r * embd + i] = acc;
     res_hc += (ulong)r * hc * embd; inject += (ulong)r * hc;
@@ -2944,12 +3041,13 @@ extern "C" __global__ void moe_tail_hc(const float* down, const float* w, uint k
 }
 
 // Fused moe_tail_hc + next-layer hc_attn rmsnorm (or output hc_head rmsnorm): grid (hc, n_rows).
-// Each block handles one HC stream c of row r, accumulating down*w (+ shared expert), updating
-// res_hc[c], and RMS-normalising res_hc[c] into y[c] without a second res_hc read or extra launch.
+// Each block handles one HC stream c of row r, accumulating down*w (+ ep_remote + shared expert),
+// updating res_hc[c], and RMS-normalising res_hc[c] into y[c] without a second res_hc read.
 extern "C" __global__ void moe_tail_hc_rmsnorm(const float* down, const float* w, uint k, uint embd,
                                                const float* sh_down, const float* sh_scalar,
                                                float* res_hc, const float* inject, uint hc,
-                                               const uchar* norm_w, ulong norm_off, float* y, float eps) {
+                                               const uchar* norm_w, ulong norm_off, float* y, float eps,
+                                               const float* ep_remote) {
     __shared__ float swarp[32];
     const uint c = blockIdx.x, r = blockIdx.y;
     const ulong base = ((ulong)r * hc + c) * embd;
@@ -2961,6 +3059,7 @@ extern "C" __global__ void moe_tail_hc_rmsnorm(const float* down, const float* w
     for (uint i = threadIdx.x; i < embd; i += blockDim.x) {
         float acc = 0.0f;
         for (uint j = 0; j < k; j++) acc += w[j] * down[(ulong)j * embd + i];
+        if (ep_remote != 0) acc += ep_remote[(ulong)r * embd + i];
         if (sh_down != 0) acc += sh_down[(ulong)r * embd + i] * sh_g;
         const float v = res_hc[base + i] + acc * wc;
         res_hc[base + i] = v;
@@ -4787,4 +4886,370 @@ extern "C" __global__ void matvec_iq4_xs_multi_dd2_gu_sh(DD_GU_ARGS, DD_GU_SH_AR
 extern "C" __global__ void matvec_iq4_xs_multi_dd_gu_sh(DD_GU_ARGS, DD_GU_SH_ARGS) {
     const DdGuShared sh = {sh_w, sh_g, sh_u, sh_mid, sh_n};
     iq4xs_multi_dd_gu_body<4>(table, table_base, sel, x, x_stride, x_group, hidden, ff, cols, g_off, u_off, limit, &sh);
+}
+
+// ============================================================================
+// Gemma 4 MoE (26B-A4B) CUDA kernels
+// ============================================================================
+
+extern "C" __global__ void geglu_fused_multi(const float* gate_up, float* out, uint half_len, uint pairs) {
+    uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint total = half_len * pairs;
+    if (idx >= total) return;
+    uint j = idx / half_len;
+    uint i = idx - j * half_len;
+    float g = gate_up[(ulong)j * 2 * half_len + i];
+    float u = gate_up[(ulong)j * 2 * half_len + half_len + i];
+    out[idx] = gelu_tanh(g) * u;
+}
+
+extern "C" __global__ void router_topk_softmax_scale(const float* logits, const float* scale, uint n, uint k,
+                                                     uint* out_idx, float* out_w) {
+    const float* row = logits + (ulong)blockIdx.x * n;
+    uint* oi = out_idx + (ulong)blockIdx.x * k;
+    float* ow = out_w + (ulong)blockIdx.x * k;
+    router_topk_softmax_reg(row, n, k, oi, ow);
+    if (threadIdx.x < k && scale != 0) {
+        ow[threadIdx.x] *= scale[oi[threadIdx.x]];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemma4_rmsnorm_scaled(
+        const float* __restrict__ x, const uchar* __restrict__ w_raw, ulong w_off,
+        float* __restrict__ y, uint len, float eps, float scale) {
+    __shared__ float swarp[8];
+    const uint r = blockIdx.x;
+    const float* xr = x + (ulong)r * len;
+    float* yr = y + (ulong)r * len;
+    float ss = 0.0f;
+    for (uint i = threadIdx.x; i < len; i += 256) {
+        const float v = xr[i];
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    const uint wid = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) swarp[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (threadIdx.x < 8) ? swarp[threadIdx.x] : 0.0f;
+        tot = warp_sum(tot);
+        if (threadIdx.x == 0) swarp[0] = tot;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(swarp[0] / (float)len + eps) * scale;
+    const float* w = (w_raw != 0) ? (const float*)(w_raw + w_off) : (const float*)0;
+    for (uint i = threadIdx.x; i < len; i += 256) {
+        yr[i] = xr[i] * inv_rms * (w ? w[i] : 1.0f);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemma4_head_norm_rope(
+        float* __restrict__ vec, const uchar* __restrict__ w_raw, ulong w_off,
+        const float* __restrict__ freq_factors, uint n_heads, uint head_dim,
+        uint pos0_arg, const uint* __restrict__ d_pos, float rope_base, float eps, uint apply_rope) {
+    __shared__ float swarp[8];
+    const uint h = blockIdx.x;
+    const uint r = blockIdx.y;
+    if (h >= n_heads) return;
+    const uint pos0 = (d_pos != 0) ? *d_pos : pos0_arg;
+    float* hp = vec + ((ulong)r * n_heads + h) * head_dim;
+    float ss = 0.0f;
+    for (uint i = threadIdx.x; i < head_dim; i += 256) {
+        const float v = hp[i];
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    const uint wid = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) swarp[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (threadIdx.x < 8) ? swarp[threadIdx.x] : 0.0f;
+        tot = warp_sum(tot);
+        if (threadIdx.x == 0) swarp[0] = tot;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(swarp[0] / (float)head_dim + eps);
+    const float* w = (w_raw != 0) ? (const float*)(w_raw + w_off) : (const float*)0;
+    for (uint i = threadIdx.x; i < head_dim; i += 256) {
+        hp[i] = hp[i] * inv_rms * (w ? w[i] : 1.0f);
+    }
+    if (apply_rope != 0) {
+        __syncthreads();
+        const uint half_d = head_dim >> 1;
+        const float pos = (float)(pos0 + r);
+        for (uint i = threadIdx.x; i < half_d; i += 256) {
+            const float ff = (freq_factors != 0) ? freq_factors[i] : 1.0f;
+            const float inv_freq = powf(rope_base, -2.0f * (float)i / (float)head_dim);
+            const float theta = pos * inv_freq / ff;
+            float s, c;
+            __sincosf(theta, &s, &c);
+            const float x0 = hp[i];
+            const float x1 = hp[i + half_d];
+            hp[i]          = x0 * c - x1 * s;
+            hp[i + half_d] = x0 * s + x1 * c;
+        }
+    }
+}
+
+extern "C" __global__ void gemma4_kv_store_f16(
+        const float* __restrict__ k_src, const float* __restrict__ v_src,
+        ushort* __restrict__ k_cache, ushort* __restrict__ v_cache,
+        uint n_head_kv, uint head_dim, uint max_seq, uint pos0_arg, const uint* __restrict__ d_pos,
+        uint is_ring, uint rows) {
+    const uint total = n_head_kv * head_dim;
+    const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint r = blockIdx.y;
+    if (idx >= total || r >= rows) return;
+    const uint pos0 = (d_pos != 0) ? *d_pos : pos0_arg;
+    const uint kh = idx / head_dim;
+    const uint d  = idx - kh * head_dim;
+    const uint pos = pos0 + r;
+    const uint slot = is_ring ? (pos % max_seq) : pos;
+    const ulong src = (ulong)r * total + idx;
+    const ulong dst = ((ulong)kh * max_seq + slot) * head_dim + d;
+    k_cache[dst] = f2h(k_src[src]);
+    v_cache[dst] = f2h(v_src[src]);
+}
+
+// Fast register-resident Split-K FlashDecoding attention for Gemma 4 (head_dim <= 512, zero __syncthreads!).
+// GQA-grouped, uint4-vectorized, 4-step shared-memory-tiled FlashDecoding / Prefill Attention.
+// 1 block = `group` warps (32 * group threads) per (kv_head, split, row):
+//   grid = (n_head_kv, n_splits, rows), block = 32 * group (64 for SWA group=2, 256 for Global group=8).
+// Cooperative uint4 (8x f16) loads cut KV VRAM traffic by `group`x (8x on Global, 2x on SWA)
+// and memory instructions by 8x. Requires head_dim == 256 or 512 and group <= 8.
+__device__ __forceinline__ float gemma4_dot_u4(uint4 v, const float* rq) {
+    float d = 0.0f;
+    d = fmaf(rq[0], h2f((ushort)(v.x & 0xFFFFu)), d);
+    d = fmaf(rq[1], h2f((ushort)(v.x >> 16)), d);
+    d = fmaf(rq[2], h2f((ushort)(v.y & 0xFFFFu)), d);
+    d = fmaf(rq[3], h2f((ushort)(v.y >> 16)), d);
+    d = fmaf(rq[4], h2f((ushort)(v.z & 0xFFFFu)), d);
+    d = fmaf(rq[5], h2f((ushort)(v.z >> 16)), d);
+    d = fmaf(rq[6], h2f((ushort)(v.w & 0xFFFFu)), d);
+    d = fmaf(rq[7], h2f((ushort)(v.w >> 16)), d);
+    return d;
+}
+__device__ __forceinline__ void gemma4_acc_u4(uint4 v, float alpha, float w, float* ro) {
+    ro[0] = fmaf(w, h2f((ushort)(v.x & 0xFFFFu)), ro[0] * alpha);
+    ro[1] = fmaf(w, h2f((ushort)(v.x >> 16)), ro[1] * alpha);
+    ro[2] = fmaf(w, h2f((ushort)(v.y & 0xFFFFu)), ro[2] * alpha);
+    ro[3] = fmaf(w, h2f((ushort)(v.y >> 16)), ro[3] * alpha);
+    ro[4] = fmaf(w, h2f((ushort)(v.z & 0xFFFFu)), ro[4] * alpha);
+    ro[5] = fmaf(w, h2f((ushort)(v.z >> 16)), ro[5] * alpha);
+    ro[6] = fmaf(w, h2f((ushort)(v.w & 0xFFFFu)), ro[6] * alpha);
+    ro[7] = fmaf(w, h2f((ushort)(v.w >> 16)), ro[7] * alpha);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemma4_gqa_attn_f16_splitk(
+        const float* __restrict__ q, const ushort* __restrict__ k_cache, const ushort* __restrict__ v_cache,
+        float* __restrict__ out, float* __restrict__ part,
+        uint n_head, uint n_head_kv, uint head_dim,
+        uint max_seq, uint pos0_arg, const uint* __restrict__ d_pos,
+        uint is_ring, uint swa_window, float attn_scale, uint n_splits) {
+    __shared__ uint4 sK[4][64];
+    __shared__ uint4 sV[4][64];
+
+    const uint kh = blockIdx.x;
+    const uint sp = blockIdx.y;
+    const uint r = blockIdx.z;
+    const uint tid = threadIdx.x;
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31;
+    const uint group = n_head / n_head_kv;
+    const uint h = kh * group + warp;
+    if (kh >= n_head_kv || sp >= n_splits || h >= n_head) return;
+
+    const uint pos0 = (d_pos != 0) ? *d_pos : pos0_arg;
+    const uint pos = pos0 + r;
+    const uint total = pos + 1;
+    const uint seq_len = (is_ring != 0 && total > swa_window) ? swa_window : total;
+    const uint start_pos = total - seq_len;
+
+    const uint chunk = (seq_len + n_splits - 1) / n_splits;
+    const uint t0 = sp * chunk;
+    const uint t1 = (t0 + chunk < seq_len) ? (t0 + chunk) : seq_len;
+
+    const bool is_hd512 = (head_dim == 512);
+    const uint vecs_per_step = head_dim >> 3; // 32 for hd=256, 64 for hd=512
+    const uint n_threads = blockDim.x;
+
+    float rq[16];
+    float ro[16];
+    const float* qp = q + ((ulong)r * n_head + h) * head_dim;
+    const float4 q0 = *(const float4*)(qp + lane * 8);
+    const float4 q1 = *(const float4*)(qp + lane * 8 + 4);
+    rq[0] = q0.x; rq[1] = q0.y; rq[2] = q0.z; rq[3] = q0.w;
+    rq[4] = q1.x; rq[5] = q1.y; rq[6] = q1.z; rq[7] = q1.w;
+    if (is_hd512) {
+        const float4 q2 = *(const float4*)(qp + 256 + lane * 8);
+        const float4 q3 = *(const float4*)(qp + 256 + lane * 8 + 4);
+        rq[8]  = q2.x; rq[9]  = q2.y; rq[10] = q2.z; rq[11] = q2.w;
+        rq[12] = q3.x; rq[13] = q3.y; rq[14] = q3.z; rq[15] = q3.w;
+    }
+    #pragma unroll
+    for (uint j = 0; j < 16; j++) ro[j] = 0.0f;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    const ushort* kc = k_cache + (ulong)kh * max_seq * head_dim;
+    const ushort* vc = v_cache + (ulong)kh * max_seq * head_dim;
+
+    for (uint tb = t0; tb < t1; tb += 4) {
+        const uint cur_k = (tb + 4 <= t1) ? 4u : (t1 - tb);
+        const uint total_vecs = cur_k * vecs_per_step;
+        for (uint idx = tid; idx < total_vecs; idx += n_threads) {
+            const uint kstep = idx / vecs_per_step;
+            const uint voff = idx - kstep * vecs_per_step;
+            const uint p = start_pos + tb + kstep;
+            const uint slot = (is_ring != 0) ? (p % max_seq) : p;
+            sK[kstep][voff] = ((const uint4*)(kc + (ulong)slot * head_dim))[voff];
+            sV[kstep][voff] = ((const uint4*)(vc + (ulong)slot * head_dim))[voff];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint ks = 0; ks < 4; ks++) {
+            if (ks < cur_k) {
+                float dot = gemma4_dot_u4(sK[ks][lane], &rq[0]);
+                if (is_hd512) dot += gemma4_dot_u4(sK[ks][lane + 32], &rq[8]);
+                dot = warp_sum(dot) * attn_scale;
+                const float new_max = fmaxf(m_max, dot);
+                const float alpha = expf(m_max - new_max);
+                const float w = expf(dot - new_max);
+                l_sum = l_sum * alpha + w;
+                m_max = new_max;
+                gemma4_acc_u4(sV[ks][lane], alpha, w, &ro[0]);
+                if (is_hd512) gemma4_acc_u4(sV[ks][lane + 32], alpha, w, &ro[8]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n_splits == 1) {
+        const float inv_l = 1.0f / fmaxf(l_sum, 1e-20f);
+        float* op = out + ((ulong)r * n_head + h) * head_dim;
+        *(float4*)(op + lane * 8)     = make_float4(ro[0]*inv_l, ro[1]*inv_l, ro[2]*inv_l, ro[3]*inv_l);
+        *(float4*)(op + lane * 8 + 4) = make_float4(ro[4]*inv_l, ro[5]*inv_l, ro[6]*inv_l, ro[7]*inv_l);
+        if (is_hd512) {
+            *(float4*)(op + 256 + lane * 8)     = make_float4(ro[8]*inv_l,  ro[9]*inv_l,  ro[10]*inv_l, ro[11]*inv_l);
+            *(float4*)(op + 256 + lane * 8 + 4) = make_float4(ro[12]*inv_l, ro[13]*inv_l, ro[14]*inv_l, ro[15]*inv_l);
+        }
+    } else {
+        const ulong stride = (ulong)head_dim + 4;
+        float* pp = part + (((ulong)r * n_head + h) * n_splits + sp) * stride;
+        *(float4*)(pp + lane * 8)     = make_float4(ro[0], ro[1], ro[2], ro[3]);
+        *(float4*)(pp + lane * 8 + 4) = make_float4(ro[4], ro[5], ro[6], ro[7]);
+        if (is_hd512) {
+            *(float4*)(pp + 256 + lane * 8)     = make_float4(ro[8],  ro[9],  ro[10], ro[11]);
+            *(float4*)(pp + 256 + lane * 8 + 4) = make_float4(ro[12], ro[13], ro[14], ro[15]);
+        }
+        if (lane == 0) {
+            pp[head_dim] = m_max;
+            pp[head_dim + 1] = l_sum;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemma4_gqa_attn_f16_reduce(
+        const float* __restrict__ part, float* __restrict__ out,
+        uint n_head, uint head_dim, uint n_splits) {
+    const uint h = blockIdx.x;
+    const uint r = blockIdx.y;
+    if (h >= n_head) return;
+    const ulong stride = (ulong)head_dim + 4;
+    const float* base = part + ((ulong)r * n_head + h) * n_splits * stride;
+    float m_max = -1e30f;
+    for (uint sp = 0; sp < n_splits; sp++) {
+        const float m = base[sp * stride + head_dim];
+        if (m > m_max) m_max = m;
+    }
+    float l_sum = 0.0f;
+    for (uint sp = 0; sp < n_splits; sp++) {
+        const float l = base[sp * stride + head_dim + 1];
+        if (l > 0.0f) {
+            l_sum += l * expf(base[sp * stride + head_dim] - m_max);
+        }
+    }
+    const float inv_l = 1.0f / fmaxf(l_sum, 1e-20f);
+    float* op = out + ((ulong)r * n_head + h) * head_dim;
+    for (uint i = threadIdx.x; i < head_dim; i += 256) {
+        float acc = 0.0f;
+        for (uint sp = 0; sp < n_splits; sp++) {
+            const float l = base[sp * stride + head_dim + 1];
+            if (l > 0.0f) {
+                acc += base[sp * stride + i] * expf(base[sp * stride + head_dim] - m_max);
+            }
+        }
+        op[i] = acc * inv_l;
+    }
+}
+
+// Fused post-MoE: moe_out = rmsnorm(moe_raw, post2); ffn_post = rmsnorm(mlp_out + moe_out, post_ffw);
+// x_out = (attn_out + ffn_post) * layer_out_scale[0]
+extern "C" __global__ void __launch_bounds__(256) gemma4_post_moe(
+        const float* __restrict__ attn_out, const float* __restrict__ mlp_out,
+        const float* __restrict__ moe_raw, const uchar* __restrict__ w_raw,
+        ulong post2_off, ulong post_ffw_off, ulong out_scale_off,
+        float* __restrict__ x_out, uint embd, float eps) {
+    __shared__ float swarp[8];
+    const uint r = blockIdx.x;
+    const ulong base = (ulong)r * embd;
+    const float* mr = moe_raw + base;
+    const float* mo = mlp_out + base;
+    const float* ao = attn_out + base;
+    float* xo = x_out + base;
+    const float* w2 = (const float*)(w_raw + post2_off);
+    const float* wf = (const float*)(w_raw + post_ffw_off);
+    const float lscale = *(const float*)(w_raw + out_scale_off);
+    const uint wid = threadIdx.x >> 5;
+
+    // 1. rmsnorm(moe_raw, w2)
+    float ss1 = 0.0f;
+    for (uint i = threadIdx.x; i < embd; i += 256) {
+        const float v = mr[i];
+        ss1 += v * v;
+    }
+    ss1 = warp_sum(ss1);
+    if ((threadIdx.x & 31) == 0) swarp[wid] = ss1;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (threadIdx.x < 8) ? swarp[threadIdx.x] : 0.0f;
+        tot = warp_sum(tot);
+        if (threadIdx.x == 0) swarp[0] = tot;
+    }
+    __syncthreads();
+    const float inv1 = rsqrtf(swarp[0] / (float)embd + eps);
+
+    // 2. sum = mlp_out + moe_raw * inv1 * w2, and accumulate ss2 for post_ffw_norm
+    float ss2 = 0.0f;
+    for (uint i = threadIdx.x; i < embd; i += 256) {
+        const float s = mo[i] + mr[i] * inv1 * w2[i];
+        xo[i] = s;
+        ss2 += s * s;
+    }
+    ss2 = warp_sum(ss2);
+    if ((threadIdx.x & 31) == 0) swarp[wid] = ss2;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (threadIdx.x < 8) ? swarp[threadIdx.x] : 0.0f;
+        tot = warp_sum(tot);
+        if (threadIdx.x == 0) swarp[0] = tot;
+    }
+    __syncthreads();
+    const float inv2 = rsqrtf(swarp[0] / (float)embd + eps);
+
+    // 3. x_out = (attn_out + sum * inv2 * wf) * lscale
+    for (uint i = threadIdx.x; i < embd; i += 256) {
+        xo[i] = (ao[i] + xo[i] * inv2 * wf[i]) * lscale;
+    }
+}
+
+extern "C" __global__ void gemma4_add(const float* a, const float* b, float* out, uint len) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < len) out[i] = a[i] + b[i];
+}
+
+extern "C" __global__ void gemma4_softcap(float* logits, uint len, float cap) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < len) logits[i] = cap * tanhf(logits[i] / cap);
 }

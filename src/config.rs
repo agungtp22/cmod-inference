@@ -6,6 +6,10 @@ use std::path::PathBuf;
 
 /// Return the global default directory for local `.gguf` models: `~/.cmod/models`
 /// (falls back to `./models` only if neither `HOME` nor `USERPROFILE` is set).
+fn default_parallel_mode() -> String {
+    "pp".to_string()
+}
+
 pub fn default_models_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         if !home.is_empty() {
@@ -130,6 +134,9 @@ pub struct BackendConfig {
     pub gpus: String,
     /// NVMe-MoE on CUDA: pipeline layer split, "auto" (by free VRAM) or first layer of GPU #2.. like "24,36"
     pub layer_split: String,
+    /// NVMe-MoE on CUDA: multi-GPU parallelism mode: "pp" (pipeline, default) or "ep" (expert parallel)
+    #[serde(default = "default_parallel_mode")]
+    pub parallel_mode: String,
     /// NVMe-MoE on CUDA: "auto" (fastest GPU last) or "as-given"
     pub gpu_order: String,
     /// NVMe-MoE on CUDA: GPU ordinal for the first pipeline stage (`--primary-gpu`); overrides
@@ -178,6 +185,7 @@ impl Default for BackendConfig {
             vram_cache_mb: 4096,
             gpus: "all".to_string(),
             layer_split: "auto".to_string(),
+            parallel_mode: "pp".to_string(),
             gpu_order: "auto".to_string(),
             primary_gpu: None,
             split_mode: "layer".to_string(),

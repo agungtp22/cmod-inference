@@ -168,6 +168,10 @@ TIPS:
         #[arg(long)]
         layer_split: Option<String>,
 
+        /// Mode paralelisme multi-GPU nvme-moe (CUDA): `pp` (pipeline, default) | `ep` (expert parallel)
+        #[arg(long)]
+        parallel: Option<String>,
+
         /// Urutan GPU nvme-moe (CUDA): `auto` (tercepat paling akhir) | `as-given`
         #[arg(long)]
         gpu_order: Option<String>,
@@ -617,6 +621,7 @@ async fn main() -> Result<()> {
             vram_cache_mb,
             gpus,
             layer_split,
+            parallel,
             gpu_order,
             primary_gpu,
             split_mode,
@@ -811,6 +816,9 @@ async fn main() -> Result<()> {
             }
             if let Some(ls) = layer_split {
                 cfg.backend.layer_split = ls;
+            }
+            if let Some(pm) = parallel {
+                cfg.backend.parallel_mode = pm;
             }
             if let Some(go) = gpu_order {
                 cfg.backend.gpu_order = go;

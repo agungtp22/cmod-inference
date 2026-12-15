@@ -343,6 +343,46 @@ impl NvmeExpertCache {
         self.direct_io_enabled
     }
 
+    /// Asks the Linux kernel (`POSIX_FADV_WILLNEED`) to prefetch all expert slices of `layers`
+    /// into host RAM page cache in the background (used for hybrid-offload overflow layers when
+    /// `direct_io` is disabled). Non-blocking; no-op on non-Linux or when `direct_io` is on.
+    pub fn prewarm_layers_page_cache(&self, layers: &[usize]) {
+        #[cfg(target_os = "linux")]
+        if !self.direct_io_enabled {
+            let advise = |s: TensorSliceRef| {
+                if let Some(file) = self.files.get(s.shard_idx as usize) {
+                    unsafe {
+                        libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            s.abs_offset as libc::off_t,
+                            s.byte_len as libc::off_t,
+                            libc::POSIX_FADV_WILLNEED,
+                        );
+                    }
+                }
+            };
+            for &l in layers {
+                if let Some(li) = self.plan.layers.iter().find(|x| x.layer == l) {
+                    for &exp in &li.experts {
+                        match exp {
+                            ExpertStorageLayout::FusedGateUp { gate_up, down } => {
+                                advise(gate_up);
+                                advise(down);
+                            }
+                            ExpertStorageLayout::SplitGateUp { gate, up, down } => {
+                                advise(gate);
+                                advise(up);
+                                advise(down);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = layers;
+    }
+
     /// Expose raw page-aligned pointer + length for every slot so Apple Metal can
     /// pre-wrap all cache slots with `new_buffer_with_bytes_no_copy` ONCE at startup.
     pub fn slot_raw_regions(&self) -> Vec<(*mut u8, usize)> {

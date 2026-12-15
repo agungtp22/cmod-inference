@@ -22,6 +22,10 @@ VRAM dengan context 128K × 4 slot, jadi perbandingannya tidak sepenuhnya setara
 
 ### Sudah selesai
 
+- **Multi-User Serving Hardening, P7.6 PLE Fusion, & P7.1 Expert Parallel (`--parallel pp|ep`) (2026-12-15):**
+  - **KV-Aware Admission Control + Per-User KV Cache Quota + Per-Tenant Observability (`/metrics`):** worker mengantrekan job yang belum muat di KV pool (`CMOD_QWEN4_KV_ADMISSION=1`, anti-preemption thrashing, anti-starvation aging, no head-of-line blocking), membatasi kuota per-tenant saat multi-user (`CMOD_QWEN4_USER_KV_QUOTA_PCT=70`, solo tetap boleh burst 100%), isolasi prefix cache per-tenant, serta metrik Prometheus `cmod_inference_kv_pool_*` dan `cmod_inference_tenant_*`.
+  - **P7.6 Fused PLE Kernels (`CMOD_PLE_FUSED=0`: off):** `ple_norm_gate_norm` (4 launch PLE → 1 launch) dan `add_three_rmsnorm` (`add_three + pre-attention rmsnorm`), menurunkan startup self-check `293 → 223 ms` dan short prefill `114 → 83 ms`, decode stabil **264–272 tok/s** di `Q6_K` (`~4,500–4,800 tok/s` prefill 20K–100K token).
+  - **P7.1 Asymmetric Expert Parallel (`--parallel ep`, `CMOD_PARALLEL=ep`, `CMOD_EP_SPLIT`):** mendukung CUDA P2P otomatis (`cuMemcpyPeerAsync` + cross-stream event untuk 2× GPU P2P seperti 2× RTX 5090) dan fallback pinned host staging. *Diukur* di 5080 + 3090 (`p2p=false`, PCIe Gen3 x4, split `88/168`, Q6_K): lulus semua self-check (`185 ms`), short prefill `55 ms`, decode `233 tok/s`, prefill 20K `2,205 tok/s` — default tetap `--parallel pp` yang lebih cepat di rig 5080+3090.
 - **Prefill +28% (`3,644 → 4,669 tok/s` di 6.2K, `3,794 → 4,841 tok/s` di 13.7K) & Decode +14% (`212.6 → 242–247 tok/s`) + dukungan penuh multi-kuantisasi (`Q6_K`, `Q8_0`, `Q5_K`, `Q4_K` + 23 tipe GGUF):**
   - **Multi-quant Int8 MMQ (`Q6_K`, `Q8_0`, `Q4_K`, `Q5_K`) + Dynamic-Warp `128×32` + Shared `quant_q8_32`:** `quant_q8_32` kini menghasilkan exact FP32 sum (`Q8_1`) untuk `Q4_K`/`Q5_K` dengan zero-centering (`q - 8` / `q - 16`) sehingga galat kuantisasi SwiGLU turun ~2×; `mmgq8_*_128x32` memakai dynamic warp mapping saat `ntok <= 16` (0 warp terbuang); `mvr_segs` dan `routed_down` (`gate`+`up`) berbagi 1 `quant_q8_32` (memangkas >50% launch); mempercepat MTP `Q8_0` pada Q6_K (`60 → ~18 ms`) serta prefill `UD-Q5_K_XL` & `UD-Q4_K_M` ke **4,000–4,250 tok/s**.
   - **Batched `depthwise_conv1d_rows` / `keep` (PLE), `mm_f32_simt_64x64` + `thin`, & Multi-Quant `embed_rows`:** memangkas ~9,700 launch `depthwise_conv1d_step` saat prefill 13.7K menjadi ~19 launch; GEMM FP32 eksak tile `64×64` + jalur `rows <= 8` (`shexp_gate_inp`); `embed_rows` kini mendukung seluruh 23 tipe GGUF (`embq_*_rows`).
@@ -285,6 +289,36 @@ llama.cpp ~5240 tok/s (model penuh di VRAM).
 - **P8.6** Dorong lebih jauh pipeline run-ahead: GPU 3090 masih menjadi bottleneck. Ukur waktu
   menganggur per GPU setelah run-ahead dan cek apakah chunk 512 masih menyisakan celah.
 
+### P9 — Perluasan Keluarga Model `nvme-moe` CUDA
+
+Memanfaatkan fondasi kernel CUDA (`cuda_kernels.cu`, `cuda_mma.cu`), GPU routing (`RoutedExperts`),
+paged KV pool Q8_0, continuous batching, KV admission/quota, dan `--parallel pp|ep` ke keluarga
+model MoE populer lain di luar `qwen4exp` dan `deepseek41`.
+
+- ~~**P9.1 — Gemma 4 MoE (`gemma4`, fokus `Gemma 4 26B-A4B-IT`) di CUDA (`gemma4_cuda.rs`):**~~ **Selesai (v0.4, 2026-12-15)** —
+  implementasi native di [gemma4_cuda.rs](src/backend/nvme_moe/gemma4_cuda.rs) + kernel khusus di
+  [cuda_kernels.cu](src/backend/nvme_moe/cuda_kernels.cu), [cuda_mma.cu](src/backend/nvme_moe/cuda_mma.cu), dan
+  [cuda.rs](src/backend/nvme_moe/cuda.rs): hybrid SWA (`2×` ring buffer `2048` untuk multi-turn prefix cache) +
+  Global Attention (`K=V`, `rope_freqs`), GQA-grouped `uint4`-vectorized 4-step tiled FlashDecoding (`DECODE_SPLITS=32`),
+  per-stage CUDA Graphs, `Q8_0` Tensor Core GEMM `cols % 32 == 0` (`mmq8_q8_0`/`mmgq8_q8_0` untuk `down_exps` `cols=704`
+  & `ffn_down` `cols=2112`), `PREFILL_CHUNK=512`, dan speed-balanced multi-GPU split (`17` layer RTX 5080 / `13` layer RTX 3090).
+  Hasil live `gemma-4-26B-A4B-it-UD-Q6_K.gguf` (`--ctx 32768`, 3/3 self-check PASS): **decode `149.1 t/s`** (+13.7% vs
+  `llama.cpp` CUDA `131.1 t/s`), **decode @ 10.5K ctx `132.6–137.6 t/s`** (+30–34% vs `llama.cpp` `102.5 t/s`),
+  **prefill 10.5K cold `4,225 t/s` (`2.47 s`)**, **Turn-2 10.5K cached TTFT `133.9 ms`** (`10,567/10,696` token cache hit),
+  total VRAM **`24.95 GB`** (2.85 GB lebih hemat dari `llama.cpp` `27.8 GB`).
+  (Opsional lanjutan: multi-slot continuous batching & speculative decoding `Gemma 4 E2B`.)
+- **P9.2 — Qwen3-MoE & Qwen3.5-MoE (`qwen3moe`, `qwen35moe`) di CUDA:**
+  - Target utama: `Qwen3-Coder-30B-A3B`, `Qwen3-30B-A3B`, `Qwen3.5-35B-A3B`, hingga `Qwen3-235B-A22B`
+    / `Qwen3.5-122B-A10B` (memanfaatkan hybrid pack + NVMe/RAM LRU offload).
+  - Arsitektur lebih sederhana dari `qwen4exp` (tanpa PLE/Engram), langsung memakai ulang kernel
+    tuned `Q6_K`/`Q5_K`/`Q4_K`/`Q8_0`, grouped `mmgq8` prefill, paged KV Q8_0, continuous batching,
+    dan KV admission/quota.
+- **P9.3 — Kandidat lanjutan (`glm4moe`, `gptoss`):**
+  - **GLM-4.5 / GLM-4.7 MoE (`glm4moe`):** `GLM-4.7-Flash` (30B-A3B), `GLM-4.5-Air` (106B-A12B) —
+    cocok dengan jalur shared expert + MTP.
+  - **OpenAI `gpt-oss` (`gptoss`, 20B & 120B):** format MXFP4 bawaan, dipadukan dengan P4.2 (FP4
+    tensor-core native `sm_120a` untuk RTX 5080 / PRO 5000 / 5090).
+
 ## Gerbang validasi
 
 Wajib lulus sebelum satu tipe atau optimasi dianggap selesai.
@@ -307,5 +341,6 @@ Wajib lulus sebelum satu tipe atau optimasi dianggap selesai.
 3. **P8.4b** batas prefill saat ada decode.
 4. **P2.4** KV cache INT8: membebaskan VRAM untuk **P7.7** (seimbangkan layer) dan context lebih
    panjang (**P8.5**).
-5. **P6.1 + P7.1** expert parallel: gain decode terbesar, tapi pekerjaannya paling besar.
-6. Fase format: P0.1–P0.4 → P1.1 → P4.1 (NVFP4 dequant) → P3 → P4.2–P4.5 → P5.
+5. **P6.1 + P7.1** expert parallel: dasar EP=2 (`--parallel ep`) selesai; lanjut uji di 2× GPU P2P (mis. 2× 5090) & placement heterogen P6.1.
+6. **P9.1 + P9.2** perluasan keluarga model CUDA: **Gemma 4 MoE (`26B-A4B`)** lalu **Qwen3-MoE / Qwen3.5-MoE**.
+7. Fase format: P0.1–P0.4 → P1.1 → P4.1 (NVFP4 dequant) → P3 → P4.2–P4.5 → P5.

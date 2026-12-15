@@ -757,10 +757,136 @@ mod imp {
                     ms = t0.elapsed().as_millis() as u64,
                     "PLE page-cache + PTE warmup selesai"
                 );
+                // Keep it resident: other file I/O on the host (builds, sidecar model loads) evicts
+                // the table from the page cache, and every evicted n-gram row then costs a major
+                // fault on the decode path (measured: 50% resident, +2–3 ms host time per step).
+                if !ple_try_mlock(&mm) {
+                    let weak = Arc::downgrade(&mm);
+                    drop(mm);
+                    ple_keep_warm(weak);
+                }
             });
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (mm, done);
+    }
+
+    /// Locks the PLE mapping in RAM (`CMOD_PLE_MLOCK=0`: off). Needs `RLIMIT_MEMLOCK` at least the
+    /// table size: for a systemd user service, `LimitMEMLOCK=infinity` in the unit and in the user
+    /// manager (`/etc/systemd/system/user@.service.d/`), since the default is 8 MiB.
+    #[cfg(target_os = "linux")]
+    fn ple_try_mlock(mm: &LazyTableMmap) -> bool {
+        if std::env::var("CMOD_PLE_MLOCK").is_ok_and(|v| v == "0") {
+            return false;
+        }
+        let need = mm.map_len as u64;
+        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: valid out-pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } == 0 && rl.rlim_cur < rl.rlim_max {
+            rl.rlim_cur = rl.rlim_max;
+            // SAFETY: raising the soft limit up to the hard limit needs no privilege.
+            unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rl) };
+        }
+        let limit = rl.rlim_max;
+        if limit != libc::RLIM_INFINITY && limit < need {
+            tracing::warn!(
+                limit_mb = limit >> 20,
+                need_mb = need >> 20,
+                "PLE tidak di-mlock: LimitMEMLOCK terlalu kecil; pakai keep-warm berkala"
+            );
+            return false;
+        }
+        // SAFETY: the whole live mapping; locking faults in pages already in the page cache.
+        if unsafe { libc::mlock(mm.base, mm.map_len) } != 0 {
+            tracing::warn!(err = %std::io::Error::last_os_error(), "PLE mlock gagal; pakai keep-warm berkala");
+            return false;
+        }
+        tracing::info!(gb = format!("{:.2}", need as f64 / (1u64 << 30) as f64), "PLE di-mlock di RAM");
+        true
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn ple_try_mlock(_mm: &LazyTableMmap) -> bool {
+        false
+    }
+
+    /// Without `mlock`: every `CMOD_PLE_KEEPWARM_SECS` (default 120; `0` = off) re-read the pages
+    /// of the PLE table that were evicted (`mincore` + `MADV_WILLNEED`) and touch every page, so the
+    /// kernel sees them referenced and keeps them on the active list. ~3.7M page reads per pass at
+    /// low thread priority. Ends when the engine (the mapping) is dropped.
+    #[cfg(target_os = "linux")]
+    fn ple_keep_warm(weak: std::sync::Weak<LazyTableMmap>) {
+        let secs = std::env::var("CMOD_PLE_KEEPWARM_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(120);
+        if secs == 0 {
+            return;
+        }
+        // SAFETY: lowers only this thread's priority (Linux `setpriority` on a thread id).
+        unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+        }
+        const PAGE: usize = 4096;
+        const CHUNK: usize = 16 << 20;
+        let headroom = 8u64 << 30;
+        let mut resident = vec![0u8; CHUNK / PAGE];
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let Some(mm) = weak.upgrade() else { return };
+            if mem_available_bytes().is_some_and(|a| a < headroom) {
+                continue;
+            }
+            let t0 = Instant::now();
+            let base = mm.base as usize;
+            let len = mm.map_len;
+            let (mut missing, mut acc) = (0usize, 0u8);
+            let mut off = 0usize;
+            while off < len {
+                let clen = (len - off).min(CHUNK);
+                let pages = clen.div_ceil(PAGE);
+                // SAFETY: `base + off` is page aligned (mmap base, CHUNK a page multiple) and the
+                // range lies inside the live mapping; `resident` holds one byte per page.
+                let ok = unsafe { libc::mincore((base + off) as *mut libc::c_void, clen, resident.as_mut_ptr()) } == 0;
+                let miss = if ok { resident[..pages].iter().filter(|&&b| b & 1 == 0).count() } else { 0 };
+                if miss > 0 {
+                    missing += miss;
+                    // SAFETY: as above.
+                    unsafe { libc::madvise((base + off) as *mut libc::c_void, clen, libc::MADV_WILLNEED) };
+                }
+                let mut p = 0usize;
+                while p < clen {
+                    // SAFETY: inside the live read-only mapping.
+                    acc ^= unsafe { std::ptr::read_volatile((base + off + p) as *const u8) };
+                    p += PAGE;
+                }
+                off += clen;
+            }
+            std::hint::black_box(acc);
+            if missing > 0 {
+                tracing::info!(
+                    reread_mb = (missing * PAGE) >> 20,
+                    ms = t0.elapsed().as_millis() as u64,
+                    "PLE keep-warm: halaman yang tergeser dari page cache dibaca ulang"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn ple_keep_warm(_weak: std::sync::Weak<LazyTableMmap>) {}
+
+    /// Expert-Parallel (EP=2) runtime state: primary GPU runs all dense layers + experts
+    /// `[0, split_e)`, worker GPU runs experts `[split_e, n_expert)` concurrently each layer.
+    struct EpCtx {
+        primary: usize,
+        worker: usize,
+        p2p: bool,
+        worker_in: CudaSlice<f32>,
+        worker_out: CudaSlice<f32>,
+        primary_remote_out: CudaSlice<f32>,
+        pin_in: PinnedBuf<f32>,
+        pin_sel_idx: PinnedBuf<u32>,
+        pin_sel_w: PinnedBuf<f32>,
+        pin_out: PinnedBuf<f32>,
     }
 
     struct Qwen4EngineInner {
@@ -788,6 +914,7 @@ mod imp {
         gpus: Vec<GpuCtx>,
         first_gpu: usize,
         last_gpu: usize,
+        ep: Option<EpCtx>,
         tok_embd_buf: CudaSlice<u8>,
         tok_embd_type: GgmlType,
         output_buf: CudaSlice<u8>,
@@ -1519,6 +1646,90 @@ mod imp {
             let free_mb: HashMap<usize, usize> =
                 cands.iter().map(|c| (c.ordinal, c.free_bytes / (1024 * 1024))).collect();
             let speed_of: HashMap<usize, f64> = cands.iter().map(|c| (c.ordinal, c.speed)).collect();
+            let ep_requested = std::env::var("CMOD_PARALLEL")
+                .unwrap_or_else(|_| cfg.parallel_mode.clone())
+                .trim()
+                .eq_ignore_ascii_case("ep");
+            if ep_requested && n_gpu < 2 {
+                warn!("--parallel ep membutuhkan >= 2 GPU; fallback ke single-GPU");
+            }
+            let mut ep_plan: Option<(usize, usize, usize)> = None;
+            let mut packed_counts: Vec<usize> = Vec::with_capacity(n_gpu);
+            if ep_requested && n_gpu >= 2 {
+                // Asymmetric Expert Parallel (EP=2):
+                // Primary = fastest GPU (last in `assignments`): all dense layers + KV pool + experts [0, split_e).
+                // Worker = GPU 0: experts [split_e, n_expert) + MTP + vision.
+                let ep_primary = n_gpu - 1;
+                let ep_worker = 0usize;
+                for (i, a) in assignments.iter_mut().enumerate() {
+                    if i == ep_primary {
+                        a.first_layer = 0;
+                        a.end_layer = usize::MAX;
+                        a.n_layers = n_layer;
+                    } else {
+                        a.first_layer = n_layer;
+                        a.end_layer = n_layer;
+                        a.n_layers = 0;
+                    }
+                }
+                let p_free = *free_mb.get(&assignments[ep_primary].ordinal).unwrap_or(&0);
+                let w_free = *free_mb.get(&assignments[ep_worker].ordinal).unwrap_or(&0);
+                let p_q8 = gpu_uses_kv_q8(&hparams, p_free, false);
+                let w_q8_mtp = gpu_uses_kv_q8(&hparams, w_free, true);
+                let p_res_mb = estimate_gpu_resident_bytes(
+                    &plan, &hparams, &assignments[ep_primary], true, true, n_slots, n_copies, logit_rows, p_q8,
+                ).div_ceil(1 << 20);
+                let w_mtp_mb = mtp_idx
+                    .as_ref()
+                    .map_or(0, |ix| estimate_mtp_bytes(&plan, &hparams, ix, false, false, n_slots, w_q8_mtp))
+                    .div_ceil(1 << 20);
+                let w_res_mb = estimate_gpu_resident_bytes(
+                    &plan, &hparams, &assignments[ep_worker], false, false, n_slots, n_copies, logit_rows, false,
+                ).div_ceil(1 << 20) + w_mtp_mb + 128; // +128 MB EP scratch
+                let p_room = p_free.saturating_sub(reserve_mb + p_res_mb);
+                let w_room = w_free.saturating_sub(reserve_mb + w_res_mb);
+                let slot_bytes = NvmeExpertCache::slot_bytes_for(&plan);
+                let ne = plan.expert_count;
+                let max_p = ((p_room << 20) / (n_layer * slot_bytes)).min(ne.saturating_sub(1));
+                let max_w = ((w_room << 20) / (n_layer * slot_bytes)).min(ne.saturating_sub(1));
+                if max_p == 0 || max_w == 0 || max_p + max_w < ne {
+                    bail!(
+                        "EP=2 kekurangan VRAM untuk memuat semua expert ({ne}/layer): \
+                         primary GPU {} muat maks {max_p}/layer ({p_room} MB bebas), \
+                         worker GPU {} muat maks {max_w}/layer ({w_room} MB bebas). \
+                         Gunakan --parallel pp atau kurangi --ctx.",
+                        assignments[ep_primary].ordinal,
+                        assignments[ep_worker].ordinal
+                    );
+                }
+                let sp = *speed_of.get(&assignments[ep_primary].ordinal).unwrap_or(&1.0);
+                let sw = *speed_of.get(&assignments[ep_worker].ordinal).unwrap_or(&1.0);
+                let ideal_p = ((sp / (sp + sw).max(1e-9)) * ne as f64).round() as usize;
+                let min_p = ne.saturating_sub(max_w).max(1);
+                let auto_split = ideal_p.clamp(min_p, max_p);
+                let split_e = std::env::var("CMOD_EP_SPLIT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .map(|v| v.clamp(min_p, max_p))
+                    .unwrap_or(auto_split);
+                let p_mb = (n_layer * split_e * slot_bytes).div_ceil(1 << 20).max(min_cache_mb);
+                let w_mb = (n_layer * (ne - split_e) * slot_bytes).div_ceil(1 << 20).max(min_cache_mb);
+                for (i, a) in assignments.iter_mut().enumerate() {
+                    a.cache_mb = if i == ep_primary { p_mb } else if i == ep_worker { w_mb } else { min_cache_mb };
+                    packed_counts.push(0);
+                }
+                ep_plan = Some((ep_primary, ep_worker, split_e));
+                info!(
+                    primary_gpu = assignments[ep_primary].ordinal,
+                    worker_gpu = assignments[ep_worker].ordinal,
+                    primary_experts = split_e,
+                    worker_experts = ne - split_e,
+                    primary_cache_mb = p_mb,
+                    worker_cache_mb = w_mb,
+                    "Mode Expert Parallel (EP=2) dipilih"
+                );
+            }
+            if ep_plan.is_none() {
             // Room left for the expert cache on GPU `i` after its resident set, and the MB needed to
             // hold every expert of its layers (the condition for GPU-side routing).
             let room_need = |a: &placement::Assignment, i: usize| -> (usize, usize) {
@@ -1632,7 +1843,6 @@ mod imp {
                     }
                 }
             }
-            let mut packed_counts: Vec<usize> = Vec::with_capacity(n_gpu);
             let hybrid_on = std::env::var("CMOD_HYBRID_PACK").map_or(true, |v| v != "0");
             for (i, a) in assignments.iter_mut().enumerate() {
                 let (is_first, is_last) = (i == 0, i + 1 == n_gpu);
@@ -1699,6 +1909,7 @@ mod imp {
                 a.cache_mb = cache_mb;
                 packed_counts.push(n_packed);
             }
+            } // end if ep_plan.is_none()
 
             info!(
                 model = %plan.model_name,
@@ -1728,10 +1939,23 @@ mod imp {
 
             // 2. Per-GPU: Direct I/O expert cache + CUDA device + scratch
             let max_ff = plan.expert_ffn_length.max(n_ff_shared as usize).max(256);
+            let direct_io_env = std::env::var("CMOD_DIRECT_IO").ok();
+            let avail_ram = mem_available_bytes().unwrap_or(0);
             let mut gpus: Vec<GpuCtx> = Vec::with_capacity(n_gpu);
             for (gi, a) in assignments.iter().enumerate() {
                 let packed_layers = packed_counts[gi];
-                let cache = NvmeExpertCache::new(plan.clone(), a.cache_mb, true, 8)?;
+                let is_hybrid = packed_layers > 0 && packed_layers < a.n_layers;
+                let use_direct_io = match direct_io_env.as_deref() {
+                    Some("0") | Some("off") | Some("false") => false,
+                    Some("1") | Some("on") | Some("true") => true,
+                    _ if is_hybrid => {
+                        let overflow_bytes = actual_experts_bytes(&plan, a.first_layer + packed_layers, a.end_layer, n_layer) as u64;
+                        let need_ram = overflow_bytes.saturating_add(plan.lazy_table_bytes).saturating_add(8u64 << 30);
+                        avail_ram < need_ram
+                    }
+                    _ => true,
+                };
+                let cache = NvmeExpertCache::new(plan.clone(), a.cache_mb, use_direct_io, 8)?;
                 let dev = CudaMoeDevice::from_cache(a.ordinal, &cache, n_embd as usize, max_ff)?;
                 let bufs = StepBufs::new(&dev, &hparams, n_layer_bufs, N_GROUPS * logit_rows)?;
                 let last = if a.end_layer == usize::MAX { "end".to_string() } else { (a.end_layer - 1).to_string() };
@@ -2050,9 +2274,15 @@ mod imp {
                 layers.push(load_layer(l, gpu_of_layer(l), &plan.tensors, &shard_files, &[], false)?.0);
             }
 
-            // MTP block onto its GPU (the first one by default: it holds the token embedding and
-            // usually has VRAM to spare; `CMOD_QWEN4_MTP_GPU=last` puts it next to the head).
-            let mtp_gpu = if mtp_on_last { last_gpu } else { first_gpu };
+            // MTP block onto its GPU (in EP mode on the worker GPU which has spare VRAM;
+            // in PP mode on first_gpu by default, or last_gpu with `CMOD_QWEN4_MTP_GPU=last`).
+            let mtp_gpu = if let Some((_, worker, _)) = ep_plan {
+                worker
+            } else if mtp_on_last {
+                last_gpu
+            } else {
+                first_gpu
+            };
             let mut mtp_raw: Vec<(usize, usize, u64, SlotTensorOffsets)> = Vec::new();
             let mut mtp: Option<MtpModel> = None;
             if let Some(midx) = mtp_idx.as_ref() {
@@ -2170,17 +2400,64 @@ mod imp {
                 }
             }
 
-            enable_gpu_routing(
-                &mut gpus,
-                &plan,
-                &layers,
-                n_layer_bufs,
-                plan.expert_count,
-                plan.expert_used_count,
-                NvmeExpertCache::slot_bytes_for(&plan),
-                STEP_ROWS,
-                (mtp_gpu, &mtp_raw),
-            );
+            let ep = if let Some((ep_primary, ep_worker, split_e)) = ep_plan {
+                enable_gpu_routing_ep(
+                    &mut gpus,
+                    n_layer,
+                    n_layer_bufs,
+                    plan.expert_count,
+                    plan.expert_used_count,
+                    ep_primary,
+                    ep_worker,
+                    split_e,
+                    STEP_ROWS,
+                    (mtp_gpu, &mtp_raw),
+                )?;
+                let p2p_pw = gpus[ep_primary].dev.try_enable_peer_access(&gpus[ep_worker].dev);
+                let p2p_wp = gpus[ep_worker].dev.try_enable_peer_access(&gpus[ep_primary].dev);
+                let p2p = p2p_pw && p2p_wp && std::env::var("CMOD_EP_NO_P2P").is_err();
+                let d = RowDims::new(&hparams);
+                let k = plan.expert_used_count;
+                let worker_in = gpus[ep_worker].dev.alloc_f32(STEP_ROWS * d.embd)?;
+                let worker_out = gpus[ep_worker].dev.alloc_f32(STEP_ROWS * d.embd)?;
+                let primary_remote_out = gpus[ep_primary].dev.alloc_f32(STEP_ROWS * d.embd)?;
+                let pin_in = gpus[ep_primary].dev.alloc_pinned::<f32>(STEP_ROWS * d.embd)?;
+                let pin_sel_idx = gpus[ep_primary].dev.alloc_pinned::<u32>(STEP_ROWS * k)?;
+                let pin_sel_w = gpus[ep_primary].dev.alloc_pinned::<f32>(STEP_ROWS * k)?;
+                let pin_out = gpus[ep_primary].dev.alloc_pinned::<f32>(STEP_ROWS * d.embd)?;
+                info!(
+                    primary_gpu = gpus[ep_primary].ordinal,
+                    worker_gpu = gpus[ep_worker].ordinal,
+                    split = format!("{split_e}/{}", plan.expert_count - split_e),
+                    p2p,
+                    "Expert Parallel (EP=2) siap"
+                );
+                Some(EpCtx {
+                    primary: ep_primary,
+                    worker: ep_worker,
+                    p2p,
+                    worker_in,
+                    worker_out,
+                    primary_remote_out,
+                    pin_in,
+                    pin_sel_idx,
+                    pin_sel_w,
+                    pin_out,
+                })
+            } else {
+                enable_gpu_routing(
+                    &mut gpus,
+                    &plan,
+                    &layers,
+                    n_layer_bufs,
+                    plan.expert_count,
+                    plan.expert_used_count,
+                    NvmeExpertCache::slot_bytes_for(&plan),
+                    STEP_ROWS,
+                    (mtp_gpu, &mtp_raw),
+                );
+                None
+            };
             // The MTP block needs GPU routing on its GPU (its experts are not in the slot pool).
             if mtp.as_ref().is_some_and(|mm| !gpus[mm.gpu].routed.as_ref().is_some_and(|r| r.has_layer(n_layer))) {
                 warn!("MTP nonaktif: routing expert di GPU-nya tidak aktif (naikkan --vram-cache-mb)");
@@ -2303,6 +2580,7 @@ mod imp {
                 gpus,
                 first_gpu,
                 last_gpu,
+                ep,
                 tok_embd_buf,
                 tok_embd_type,
                 output_buf,
@@ -2395,6 +2673,12 @@ mod imp {
     fn qsa_rows_on() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("CMOD_QWEN4_QSA_ROWS").map_or(true, |v| v != "0"))
+    }
+
+    /// Fused PLE norm+gate+norm and add_three+rmsnorm (`CMOD_PLE_FUSED=0` turns it off).
+    fn ple_fused_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_PLE_FUSED").map_or(true, |v| v != "0"))
     }
 
     /// Prefix caching on (`CMOD_QWEN4_PREFIX_CACHE=0` turns it off).
@@ -2750,6 +3034,59 @@ mod imp {
         Ok(())
     }
 
+    /// Preloads experts split across two GPUs for Expert Parallel (EP=2):
+    /// `primary` gets experts `0..split_e` of every layer, `worker` gets `split_e..n_expert`.
+    #[allow(clippy::too_many_arguments)]
+    fn enable_gpu_routing_ep(
+        gpus: &mut [GpuCtx],
+        n_layer: usize,
+        n_layer_bufs: usize,
+        n_expert: usize,
+        k: usize,
+        primary: usize,
+        worker: usize,
+        split_e: usize,
+        max_rows: usize,
+        extra: (usize, &[(usize, usize, u64, SlotTensorOffsets)]),
+    ) -> Result<()> {
+        for (gi, range) in [(primary, 0..split_e), (worker, split_e..n_expert)] {
+            let g = &mut gpus[gi];
+            let need = n_layer * range.len();
+            let cap = g.cache.capacity();
+            if cap < need {
+                bail!(
+                    "EP=2 GPU {} kekurangan slot expert ({cap} < {need}); kurangi --ctx atau ubah CMOD_EP_SPLIT",
+                    g.ordinal
+                );
+            }
+            let t0 = Instant::now();
+            let mut entries = Vec::with_capacity(need);
+            let eids: Vec<usize> = range.clone().collect();
+            for l in 0..n_layer {
+                for chunk in eids.chunks(64) {
+                    let keys: Vec<ExpertKey> =
+                        chunk.iter().map(|&e| ExpertKey { layer: l as u16, expert: e as u16 }).collect();
+                    let resolved = g.cache.fetch_experts_batch(&keys)?;
+                    g.dev.sync_resolved(&g.cache, &resolved)?;
+                    for r in &resolved {
+                        entries.push((r.key.layer as usize, r.key.expert as usize, r.slot_idx, r.offsets));
+                    }
+                }
+            }
+            let raw = if extra.0 == gi { extra.1 } else { &[] };
+            let routed = g.dev.build_routed_with(n_layer_bufs, n_expert, k, max_rows, &entries, raw)?;
+            info!(
+                gpu = g.ordinal,
+                experts_per_layer = range.len(),
+                total_experts = need,
+                load_ms = t0.elapsed().as_millis(),
+                "EP=2: subset expert dimuat ke VRAM"
+            );
+            g.routed = Some(routed);
+        }
+        Ok(())
+    }
+
     /// Preloads every expert of each GPU's layers into its slot pool when the pool can hold
     /// them all, and turns on GPU-side routing for that GPU (a step then needs no host round
     /// trip per layer). A GPU whose pool is too small keeps host routing with NVMe streaming.
@@ -2842,11 +3179,14 @@ mod imp {
                         g.dev.release_slots();
                     }
                     if pack_n > 0 && pack_n < own.len() {
+                        let pinned_slots = g.dev.pin_cache_slots(&g.cache);
+                        g.cache.prewarm_layers_page_cache(&own[pack_n..]);
                         info!(
                             gpu = g.ordinal,
                             packed_layers = pack_n,
                             streamed_layers = own.len() - pack_n,
                             lru_slots = cap,
+                            pinned_slots,
                             experts = pack_n * n_expert,
                             load_ms = t0.elapsed().as_millis(),
                             "Hybrid offload aktif: sebagian layer packed di VRAM (GPU routing + CUDA graph), sisanya LRU cache"
@@ -3087,13 +3427,32 @@ mod imp {
         let w = &layer.buf;
 
         // 0. PLE n-gram injection
+        let mut ple_attn_normed = attn_normed && layer.ple.is_none();
         if let Some(ple) = &layer.ple {
             let hc_dim = d.hc_dim as u32;
             mvr_segs(m, w, &[(&ple.key, &b.ple_key, d.hc_dim), (&ple.value, &b.ple_val, d.embd)], &b.ple_emb, d.embd, n)?;
-            m.rmsnorm_rows(&b.ple_key, w, ple.norm_key.offset, &b.ple_key_n, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
-            m.rmsnorm_rows(&b.res_hc, w, ple.norm_query.offset, &b.ple_q_n, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
-            m.ple_gated_rows(&b.ple_key_n, &b.ple_q_n, &b.ple_val, &b.ple_gated, hp.n_embd, hp.hc, nn)?;
-            m.rmsnorm_rows(&b.ple_gated, w, ple.norm_conv.offset, &b.ple_normed, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
+            if ple_fused_on() {
+                m.ple_norm_gate_norm_rows(
+                    &b.ple_key,
+                    &b.res_hc,
+                    &b.ple_val,
+                    w,
+                    ple.norm_key.offset,
+                    ple.norm_query.offset,
+                    ple.norm_conv.offset,
+                    &b.ple_gated,
+                    &b.ple_normed,
+                    hp.n_embd,
+                    hp.hc,
+                    hp.rms_eps,
+                    nn,
+                )?;
+            } else {
+                m.rmsnorm_rows(&b.ple_key, w, ple.norm_key.offset, &b.ple_key_n, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
+                m.rmsnorm_rows(&b.res_hc, w, ple.norm_query.offset, &b.ple_q_n, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
+                m.ple_gated_rows(&b.ple_key_n, &b.ple_q_n, &b.ple_val, &b.ple_gated, hp.n_embd, hp.hc, nn)?;
+                m.rmsnorm_rows(&b.ple_gated, w, ple.norm_conv.offset, &b.ple_normed, hp.hc, hp.n_embd, hp.rms_eps, nn)?;
+            }
             let hist = hp.ple_conv_kernel.saturating_sub(1) * (hp.ple_ngram_size as u32);
             let mut ple_done = [false; STEP_ROWS];
             let mut t0 = 0usize;
@@ -3171,11 +3530,27 @@ mod imp {
                     true,
                 )?;
             }
-            m.add_three_inplace(&b.res_hc, &b.ple_gated, &b.ple_conv_out, hc_dim * nn)?;
+            if ple_fused_on() {
+                m.add_three_rmsnorm_rows(
+                    &b.res_hc,
+                    &b.ple_gated,
+                    &b.ple_conv_out,
+                    hp.n_embd,
+                    hp.hc,
+                    w,
+                    layer.hc_attn.norm.offset,
+                    &b.hc_xn,
+                    hp.rms_eps,
+                    nn,
+                )?;
+                ple_attn_normed = true;
+            } else {
+                m.add_three_inplace(&b.res_hc, &b.ple_gated, &b.ple_conv_out, hc_dim * nn)?;
+            }
         }
 
         // 1. Pre-attention hyper-connection mix
-        encode_hc_mix_rows(m, hp, w, &layer.hc_attn, b, n, attn_normed && layer.ple.is_none())?;
+        encode_hc_mix_rows(m, hp, w, &layer.hc_attn, b, n, ple_attn_normed)?;
 
         // 2. Attention (Gated DeltaNet or Qwen sparse attention)
         match &layer.attn {
@@ -3504,8 +3879,49 @@ mod imp {
             m.router_topk(r, &b.router_logits, nn)?;
             let shared: Option<(&dyn DevAddr, &dyn DevAddr)> = shexp.then_some((&b.sh_down, &b.sh_scalar));
             let nn_arg = next_norm.map(|(nw, noff)| (nw, noff, &b.hc_xn, hp.rms_eps));
-            m.moe_experts_routed_tail(r, l, &b.hc_mixed, hp.n_embd, nn, shared, sh_fused.as_ref(), &b.moe_out, &b.res_hc,
-                &b.hc_inject, hp.hc, nn_arg)?;
+            if let Some(ep) = inner.ep.as_ref().filter(|e| layer.gpu == e.primary && l < inner.layers.len()) {
+                let gw = &inner.gpus[ep.worker];
+                let rw = gw.routed.as_ref().ok_or_else(|| anyhow!("EP=2 worker tanpa routing GPU"))?;
+                let n_x = n * d.embd;
+                let n_sel = n * (hp.n_expert_used as usize);
+                // 1. Send (hc_mixed, sel_idx, sel_w) from Primary -> Worker
+                if ep.p2p {
+                    m.memcpy_peer_async(&gw.dev, ep.worker_in.addr(), b.hc_mixed.addr(), n_x * 4)?;
+                    m.memcpy_peer_async(&gw.dev, rw.sel_idx().addr(), r.sel_idx().addr(), n_sel * 4)?;
+                    m.memcpy_peer_async(&gw.dev, rw.sel_w().addr(), r.sel_w().addr(), n_sel * 4)?;
+                    let ev_in = m.record_event()?;
+                    gw.dev.wait_event(&ev_in)?;
+                } else {
+                    m.dtoh_pinned_async(&b.hc_mixed, &ep.pin_in, 0, n_x)?;
+                    m.dtoh_pinned_async(r.sel_idx(), &ep.pin_sel_idx, 0, n_sel)?;
+                    m.dtoh_pinned_async(r.sel_w(), &ep.pin_sel_w, 0, n_sel)?;
+                    m.sync_stream()?;
+                    gw.dev.htod_pinned_async(&ep.pin_in, 0, n_x, &ep.worker_in)?;
+                    gw.dev.htod_pinned_async(&ep.pin_sel_idx, 0, n_sel, rw.sel_idx())?;
+                    gw.dev.htod_pinned_async(&ep.pin_sel_w, 0, n_sel, rw.sel_w())?;
+                }
+                // 2. Launch BOTH GPUs' routed experts concurrently!
+                gw.dev.moe_experts_routed(rw, l, &ep.worker_in, &ep.worker_out, hp.n_embd, true, 0.0, nn)?;
+                let ev_out = if ep.p2p {
+                    gw.dev.memcpy_peer_async(m, ep.primary_remote_out.addr(), ep.worker_out.addr(), n_x * 4)?;
+                    Some(gw.dev.record_event()?)
+                } else {
+                    gw.dev.dtoh_pinned_async(&ep.worker_out, &ep.pin_out, 0, n_x)?;
+                    None
+                };
+                m.moe_routed_down_only(r, l, &b.hc_mixed, hp.n_embd, nn, sh_fused.as_ref())?;
+                // 3. Receive Worker partial sum and fuse reduce + shared + HC combine + next_norm
+                if let Some(ev) = ev_out {
+                    m.wait_event(&ev)?;
+                } else {
+                    gw.dev.sync_stream()?;
+                    m.htod_pinned_async(&ep.pin_out, 0, n_x, &ep.primary_remote_out)?;
+                }
+                m.moe_tail_only(r, hp.n_embd, nn, shared, &b.moe_out, &b.res_hc, &b.hc_inject, hp.hc, nn_arg, Some(&ep.primary_remote_out))?;
+            } else {
+                m.moe_experts_routed_tail(r, l, &b.hc_mixed, hp.n_embd, nn, shared, sh_fused.as_ref(), &b.moe_out, &b.res_hc,
+                    &b.hc_inject, hp.hc, nn_arg)?;
+            }
         } else {
             encode_moe_host_rows(inner, layer, b, n, host)?;
             if shexp {
@@ -3641,7 +4057,7 @@ mod imp {
         // decode / verify rows.
         const MIN_SPLIT_ROWS: usize = 8;
         let n_mb = if pipe_ok && split && n >= MIN_SPLIT_ROWS { stages.min(n) } else { 1 };
-        let use_stage_graph = stage_graph_on()
+        let use_stage_graph = inner.ep.is_none() && stage_graph_on()
             && graphs_ok()
             && n_mb == 1
             && n <= graph_max_rows()
@@ -3788,7 +4204,7 @@ mod imp {
             //   async HtoD) + power-of-2 bucketed `n_split`/`idx_nvis` -> 1 `cuGraphLaunch` per GPU!
             // - Fallback (`CMOD_STAGE_DPOS=0`): cache contiguous GDN layer runs only.
             let stage_dpos_on = stage_dpos_on();
-            let single_seq_consec = gdn_cached_graph_on()
+            let single_seq_consec = inner.ep.is_none() && gdn_cached_graph_on()
                 && graphs_ok()
                 && nm <= graph_max_rows()
                 && !mrows.is_empty()
@@ -4175,7 +4591,7 @@ mod imp {
     ) -> Result<()> {
         let hp = &inner.hparams;
         let g = &inner.gpus[layer.gpu];
-        if graphs_ok() && rows.len() <= graph_max_rows() && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
+        if inner.ep.is_none() && graphs_ok() && rows.len() <= graph_max_rows() && g.routed.as_ref().is_some_and(|r| r.has_layer(layer.layer_idx)) {
             g.dev.reserve_attn_partial(hp.n_head, hp.head_dim)?;
             g.dev.capture_begin()?;
             match encode_layer_rows(inner, layer, rows, ri, r0, slots, host, false, None) {
@@ -4653,6 +5069,7 @@ mod imp {
         slot: usize,
         tx: mpsc::UnboundedSender<Result<CanonicalStreamEvent>>,
         request_id: String,
+        tenant_id: String,
         model: String,
         lane: &'static str,
         prefix_hash: String,
@@ -4709,14 +5126,15 @@ mod imp {
     }
 
     /// Picks one of the `free` slots for a prompt: the one whose cached prefix it starts with
-    /// (longest first), else one with nothing cached, else the least recently used. Returns the
-    /// slot and the prompt position its cached state resumes at (0: start over).
-    fn pick_slot(kv: &KvAlloc, free: &[usize], ids: &[u32]) -> (usize, usize) {
+    /// (same tenant, longest first), else one with nothing cached, else the least recently used.
+    /// Returns the slot and the prompt position its cached state resumes at (0: start over).
+    fn pick_slot(kv: &KvAlloc, free: &[usize], tenant_id: &str, ids: &[u32]) -> (usize, usize) {
         let hit = free
             .iter()
             .filter_map(|&si| {
                 let e = kv.cache[si].as_ref()?;
-                (ids.len() > e.tokens.len() && ids.starts_with(&e.tokens)).then_some((si, e.at))
+                (e.tenant_id == tenant_id && ids.len() > e.tokens.len() && ids.starts_with(&e.tokens))
+                    .then_some((si, e.at))
             })
             .max_by_key(|&(_, at)| at);
         if let Some(h) = hit {
@@ -4730,22 +5148,135 @@ mod imp {
         (slot, 0)
     }
 
-    /// Tokenizes a request and claims one of the `free` slots for it, resuming from that slot's
-    /// cached prefix when the prompt starts with it. Errors are reported to the client here.
-    fn admit_job(
-        inner: &Qwen4EngineInner,
-        job: GenJob,
-        free: &[usize],
-        kv: &mut KvAlloc,
-        slots: &mut [SeqState],
-    ) -> Option<ActiveSeq> {
+    /// A tokenized, validated job waiting for a free slot and KV pool headroom.
+    struct PendingJob {
+        req: CanonicalRequest,
+        tx: mpsc::UnboundedSender<Result<CanonicalStreamEvent>>,
+        mm: Option<Arc<MmPrompt>>,
+        ids: Vec<u32>,
+        enqueued_at: Instant,
+        deferred_kv: bool,
+        deferred_quota: bool,
+    }
+
+    /// KV-aware admission control (`CMOD_QWEN4_KV_ADMISSION`, default on; `0` = off).
+    /// Defers new jobs when the shared KV pool lacks headroom alongside active sequences,
+    /// avoiding preemption thrashing.
+    fn kv_admission_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_QWEN4_KV_ADMISSION").map_or(true, |v| v.trim() != "0"))
+    }
+
+    /// Per-user/tenant KV cache quota as % of the KV pool while other sequences are active
+    /// (`CMOD_QWEN4_USER_KV_QUOTA_PCT`, default 70; `0` = disabled). Solo users can always
+    /// burst up to 100% of `max_ctx`.
+    fn user_kv_quota_pct() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            match std::env::var("CMOD_QWEN4_USER_KV_QUOTA_PCT").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+                Some(0) => 0,
+                Some(v) => v.clamp(10, 100),
+                None => 70,
+            }
+        })
+    }
+
+    /// Decode headroom (KV pages) kept free when admitting alongside active sequences
+    /// (`CMOD_QWEN4_ADMISSION_HEADROOM_PAGES`, default 4 = 1024 tokens).
+    fn kv_admission_headroom_pages() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("CMOD_QWEN4_ADMISSION_HEADROOM_PAGES")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(4)
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DeferReason {
+        KvCapacity,
+        UserQuota,
+    }
+
+    struct AdmissionCandidate<'a> {
+        need_pages: usize,
+        tenant_id: &'a str,
+        interactive: bool,
+        aged: bool,
+    }
+
+    /// Selects the next queued job to admit under KV-aware admission control and per-tenant
+    /// KV quota. Returns `(Some(index), deferrals)` if a job can be admitted, or `(None, deferrals)`
+    /// if all queued jobs must wait. Never deadlocks when `active_count == 0`.
+    fn select_admission_candidate(
+        candidates: &[AdmissionCandidate<'_>],
+        active_count: usize,
+        total_pages: usize,
+        active_reserved_pages: usize,
+        tenant_reserved_pages: &HashMap<&str, usize>,
+        starving: bool,
+        admission_on: bool,
+        quota_pct: usize,
+        headroom_pages: usize,
+    ) -> (Option<usize>, Vec<(usize, DeferReason)>) {
+        if candidates.is_empty() {
+            return (None, Vec::new());
+        }
+        // Solo burst / anti-deadlock: when nothing is running, always admit one job
+        // (prefer Interactive unless an older Batch job has aged).
+        if active_count == 0 {
+            let aged_idx = candidates.iter().position(|c| c.aged);
+            let idx = aged_idx
+                .or_else(|| candidates.iter().position(|c| c.interactive))
+                .unwrap_or(0);
+            return (Some(idx), Vec::new());
+        }
+        if starving {
+            return (None, vec![(0, DeferReason::KvCapacity)]);
+        }
+        let avail_pages = total_pages.saturating_sub(active_reserved_pages);
+        let quota_pages = if quota_pct > 0 { (total_pages * quota_pct / 100).max(1) } else { usize::MAX };
+
+        // Anti-starvation: if an aged job is waiting for KV pool space (and fits in total_pages),
+        // stop letting newer jobs jump ahead so active sequences drain and free pages for it.
+        if admission_on {
+            if let Some(aged_i) = candidates.iter().position(|c| {
+                c.aged && c.need_pages <= total_pages && c.need_pages + headroom_pages > avail_pages
+            }) {
+                return (None, vec![(aged_i, DeferReason::KvCapacity)]);
+            }
+        }
+
+        let mut deferrals = Vec::new();
+        for want_interactive in [true, false] {
+            for (i, c) in candidates.iter().enumerate() {
+                if c.interactive != want_interactive {
+                    continue;
+                }
+                if admission_on && c.need_pages + headroom_pages > avail_pages {
+                    deferrals.push((i, DeferReason::KvCapacity));
+                    continue;
+                }
+                let t_used = tenant_reserved_pages.get(c.tenant_id).copied().unwrap_or(0);
+                if quota_pct > 0 && t_used + c.need_pages > quota_pages {
+                    deferrals.push((i, DeferReason::UserQuota));
+                    continue;
+                }
+                return (Some(i), deferrals);
+            }
+        }
+        (None, deferrals)
+    }
+
+    /// Tokenizes and validates an incoming request before it enters the admission queue.
+    /// Reports validation errors to the client immediately.
+    fn prepare_job(inner: &Qwen4EngineInner, job: GenJob) -> Option<PendingJob> {
         let started = Instant::now();
         let req = job.req;
         let mm = job.mm;
         let lane = lane_name(req.priority);
-        let mut slot = free[0];
-        let mut cached = 0usize;
-        let mut setup = || -> Result<Vec<u32>> {
+        let res: Result<Vec<u32>> = (|| {
             let ids: Vec<u32> = if let Some(m) = &mm {
                 m.tokens.clone()
             } else {
@@ -4759,7 +5290,58 @@ mod imp {
             if ids.len() + 1 >= inner.hparams.max_ctx as usize {
                 bail!("context_length_exceeded");
             }
-            let (si, at) = pick_slot(kv, free, mm.as_ref().map_or(&ids[..], |m| &m.key[..]));
+            Ok(ids)
+        })();
+        match res {
+            Ok(ids) => Some(PendingJob {
+                req,
+                tx: job.tx,
+                mm,
+                ids,
+                enqueued_at: started,
+                deferred_kv: false,
+                deferred_quota: false,
+            }),
+            Err(err) => {
+                warn!("Qwen4Exp NVMe-MoE (CUDA) error: {err:#}");
+                inner.telemetry.record_request(make_request_record(
+                    req.request_id.clone(),
+                    "error",
+                    0,
+                    lane,
+                    req.model.clone(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    started.elapsed().as_millis() as u64,
+                    "error",
+                ));
+                let _ = job.tx.send(Err(err));
+                None
+            }
+        }
+    }
+
+    /// Claims one of the `free` slots for a prepared job, resuming from that slot's cached prefix
+    /// when the same tenant's prompt starts with it. Errors are reported to the client here.
+    fn admit_pending(
+        inner: &Qwen4EngineInner,
+        job: PendingJob,
+        free: &[usize],
+        kv: &mut KvAlloc,
+        slots: &mut [SeqState],
+    ) -> Option<ActiveSeq> {
+        let started = job.enqueued_at;
+        let req = job.req;
+        let mm = job.mm;
+        let ids = job.ids;
+        let lane = lane_name(req.priority);
+        let mut slot = free[0];
+        let mut cached = 0usize;
+        let mut setup = || -> Result<()> {
+            let (si, at) = pick_slot(kv, free, &req.tenant_id, mm.as_ref().map_or(&ids[..], |m| &m.key[..]));
             slot = si;
             slots[si].mm = mm.clone();
             if at > 0 {
@@ -4774,30 +5356,27 @@ mod imp {
                 }
                 reset_seq_state(inner, &mut slots[si])?;
             }
-            Ok(ids)
+            Ok(())
         };
-        let ids = match setup() {
-            Ok(ids) => ids,
-            Err(err) => {
-                warn!("Qwen4Exp NVMe-MoE (CUDA) error: {err:#}");
-                inner.telemetry.record_request(make_request_record(
-                    req.request_id.clone(),
-                    "error",
-                    slot,
-                    lane,
-                    req.model.clone(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0.0,
-                    started.elapsed().as_millis() as u64,
-                    "error",
-                ));
-                let _ = job.tx.send(Err(err));
-                return None;
-            }
-        };
+        if let Err(err) = setup() {
+            warn!("Qwen4Exp NVMe-MoE (CUDA) error: {err:#}");
+            inner.telemetry.record_request(make_request_record(
+                req.request_id.clone(),
+                "error",
+                slot,
+                lane,
+                req.model.clone(),
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                started.elapsed().as_millis() as u64,
+                "error",
+            ));
+            let _ = job.tx.send(Err(err));
+            return None;
+        }
         let max_ctx = inner.hparams.max_ctx as usize;
         let available_out = max_ctx.saturating_sub(ids.len() + 1).max(1);
         let max_new = (req.sampling.max_tokens.unwrap_or(512) as usize).min(available_out);
@@ -4812,7 +5391,7 @@ mod imp {
         };
         let prompt_len = ids.len();
         if cached > 0 {
-            info!(request_id = %req.request_id, slot, cached, prompt = prompt_len, "prefix cache hit");
+            info!(request_id = %req.request_id, tenant = %req.tenant_id, slot, cached, prompt = prompt_len, "prefix cache hit");
         }
         // Snapshot at the last prompt position but one (see `PrefixEntry`), when it is new.
         let snap_at = if slots[slot].snap.is_some() && prompt_len >= PREFIX_MIN_TOKENS && prompt_len - 1 > cached {
@@ -4827,6 +5406,7 @@ mod imp {
             slot,
             tx: job.tx,
             request_id: req.request_id,
+            tenant_id: req.tenant_id,
             model: req.model,
             lane,
             prefix_hash: req.prefix_hash,
@@ -4967,6 +5547,12 @@ mod imp {
             s.started.elapsed().as_millis() as u64,
             stop_reason.as_openai_str(),
         ));
+        inner.telemetry.record_tenant_request(
+            &s.tenant_id,
+            s.prompt_len as u64,
+            s.cached as u64,
+            s.output_count,
+        );
         inner.telemetry.mark_slot_idle(s.slot, ctx_used, Some(&s.prefix_hash));
         let _ = s.tx.send(Ok(CanonicalStreamEvent::Usage(UsageStats {
             input_tokens: s.prompt_len as u64,
@@ -4978,6 +5564,129 @@ mod imp {
 
     /// A prompt that got no rows for this long is prefilled before shorter ones.
     const PREFILL_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// What one queued step carried, kept until the step completes (`CMOD_STEP_LOG`).
+    struct StepRec {
+        kind: &'static str,
+        dec_rows: usize,
+        pre_rows: usize,
+        dec_seqs: usize,
+        pre_seqs: usize,
+        ctx_max: usize,
+        /// Sum over the rows of the KV cells each row attends to (attention work), by row kind.
+        dec_attn: u64,
+        pre_attn: u64,
+        split: bool,
+        t_enq: Instant,
+        enqueue: std::time::Duration,
+        /// From this group's previous step completing to this step being queued.
+        host: Option<std::time::Duration>,
+    }
+
+    impl StepRec {
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            rows: &[RowIn],
+            active: &[Option<ActiveSeq>],
+            kind: &'static str,
+            split: bool,
+            t_enq: Instant,
+            enqueue: std::time::Duration,
+            host: Option<std::time::Duration>,
+        ) -> Self {
+            let mut r = StepRec {
+                kind,
+                dec_rows: 0,
+                pre_rows: 0,
+                dec_seqs: 0,
+                pre_seqs: 0,
+                ctx_max: 0,
+                dec_attn: 0,
+                pre_attn: 0,
+                split,
+                t_enq,
+                enqueue,
+                host,
+            };
+            let (mut dec_slots, mut pre_slots) = (Vec::new(), Vec::new());
+            for row in rows {
+                let Some(s) = active[row.slot].as_ref() else { continue };
+                let cells = row.pos as usize + 1;
+                r.ctx_max = r.ctx_max.max(cells);
+                if (row.pos as usize) < s.prefill_end {
+                    r.pre_rows += 1;
+                    r.pre_attn += cells as u64;
+                    pre_slots.push(row.slot);
+                } else {
+                    r.dec_rows += 1;
+                    r.dec_attn += cells as u64;
+                    dec_slots.push(row.slot);
+                }
+            }
+            for v in [&mut dec_slots, &mut pre_slots] {
+                v.sort_unstable();
+                v.dedup();
+            }
+            (r.dec_seqs, r.pre_seqs) = (dec_slots.len(), pre_slots.len());
+            r
+        }
+    }
+
+    /// Per-step timing as CSV, one line per completed step (`CMOD_STEP_LOG=<path>`; off when
+    /// unset). For measuring how prompt chunks stretch the steps of sequences that are decoding.
+    struct StepLog {
+        w: std::io::LineWriter<std::fs::File>,
+        t0: Instant,
+    }
+
+    impl StepLog {
+        fn open() -> Option<Self> {
+            let path = std::env::var("CMOD_STEP_LOG").ok().filter(|p| !p.is_empty())?;
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+            let mut log = match file {
+                Ok(f) => StepLog { w: std::io::LineWriter::new(f), t0: Instant::now() },
+                Err(e) => {
+                    warn!(path = %path, "CMOD_STEP_LOG: file tidak bisa dibuka: {e}");
+                    return None;
+                }
+            };
+            use std::io::Write;
+            let header = "t_s,group,kind,dec_rows,pre_rows,dec_seqs,pre_seqs,ctx_max,dec_attn_k,pre_attn_k,split,\
+                          enqueue_ms,host_ms,wait_ms,flight_ms,cycle_ms";
+            if let Err(e) = writeln!(log.w, "{header}") {
+                warn!(path = %path, "CMOD_STEP_LOG: gagal menulis: {e}");
+                return None;
+            }
+            info!(path = %path, "CMOD_STEP_LOG aktif: timing per step ditulis sebagai CSV");
+            Some(log)
+        }
+
+        /// `wait` is the host blocking on the step; `prev_done` this group's previous completion.
+        fn write(&mut self, g: usize, r: &StepRec, wait: std::time::Duration, done: Instant, prev_done: Option<Instant>) -> std::io::Result<()> {
+            use std::io::Write;
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            let opt = |d: Option<std::time::Duration>| d.map_or(String::new(), |d| format!("{:.3}", ms(d)));
+            writeln!(
+                self.w,
+                "{:.4},{g},{},{},{},{},{},{},{},{},{},{:.3},{},{:.3},{:.3},{}",
+                done.duration_since(self.t0).as_secs_f64(),
+                r.kind,
+                r.dec_rows,
+                r.pre_rows,
+                r.dec_seqs,
+                r.pre_seqs,
+                r.ctx_max,
+                r.dec_attn / 1000,
+                r.pre_attn / 1000,
+                u8::from(r.split),
+                ms(r.enqueue),
+                opt(r.host),
+                ms(wait),
+                ms(done.duration_since(r.t_enq)),
+                opt(prev_done.map(|p| done.duration_since(p))),
+            )
+        }
+    }
 
     /// Prompt chunks run ahead into the other group's step (`CMOD_QWEN4_RUN_AHEAD=0`: off).
     fn run_ahead_on() -> bool {
@@ -4993,17 +5702,28 @@ mod imp {
         })
     }
 
-    /// Decode-priority interleaving when both decode and prefill sequences are active:
-    /// runs N pure decode steps (keeping fast cached `d_pos` CUDA graphs) before 1 pure prefill
-    /// chunk of `decode_interleave_chunk()` tokens (`CMOD_DECODE_INTERLEAVE`, default 3; `0` = off).
-    fn decode_interleave_steps() -> usize {
-        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *V.get_or_init(|| {
-            std::env::var("CMOD_DECODE_INTERLEAVE").ok().and_then(|v| v.parse().ok()).unwrap_or(3).min(32)
-        })
+    /// Decode-priority interleaving while any sequence decodes and any prompt waits, in whichever
+    /// groups they are (`CMOD_DECODE_INTERLEAVE`, default on; `0` = off, prompts then ride along
+    /// `CMOD_QWEN4_PREFILL_ROWS_MIXED` rows in every step). Steps alternate between decode rows
+    /// only (keeping the fast cached `d_pos` CUDA graphs) and one prompt chunk of
+    /// `decode_interleave_chunk()` rows without decode rows, time-shared by `decode_share()`.
+    fn decode_interleave_on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_DECODE_INTERLEAVE").map_or(true, |v| v.trim() != "0"))
     }
 
-    /// Prefill chunk size on interleaved prefill steps (`CMOD_DECODE_INTERLEAVE_CHUNK`, default 256).
+    /// Share of the GPU time decoding sequences get while a prompt is prefilled
+    /// (`CMOD_DECODE_SHARE`, default 0.5): after a prompt chunk that took `t`, decode steps alone
+    /// run for `t * share / (1 - share)` before the next chunk.
+    fn decode_share() -> f64 {
+        static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("CMOD_DECODE_SHARE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).clamp(0.05, 0.95))
+    }
+
+    /// Prompt chunk on interleaved prefill steps (`CMOD_DECODE_INTERLEAVE_CHUNK`, default 256).
+    /// Measured on Qwen4: a step with prompt rows costs ~50 ms already at 16–64 rows (the rows
+    /// touch most experts, so nearly all expert weights are read) and ~+0.45 ms per row past that,
+    /// so small chunks waste most of the step: keep chunks large and share time instead.
     fn decode_interleave_chunk() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *V.get_or_init(|| {
@@ -5130,6 +5850,7 @@ mod imp {
     /// KV pages cells `0..=at` (the MTP cell `at` comes from token `at`, so a prompt reuses the
     /// entry only when it starts with all of `tokens`, `at + 1` of them).
     struct PrefixEntry {
+        tenant_id: String,
         tokens: Vec<u32>,
         at: usize,
         used: Instant,
@@ -5209,14 +5930,53 @@ mod imp {
     fn preempt_seq(inner: &Qwen4EngineInner, kv: &mut KvAlloc, s: &mut ActiveSeq, st: &mut SeqState) -> Result<()> {
         warn!(
             request_id = %s.request_id,
+            tenant = %s.tenant_id,
             tokens = s.tokens.len(),
             "KV pool penuh: sequence dijeda dan diproses ulang nanti (preempt)"
         );
+        inner.telemetry.record_kv_preemption();
         kv.release(s.slot);
         s.fed = 0;
         s.prefill_end = s.tokens.len();
         s.draft.clear();
         reset_seq_state(inner, st)
+    }
+
+    /// Publishes live KV pool utilization and per-tenant active KV usage to telemetry.
+    fn publish_kv_telemetry(
+        inner: &Qwen4EngineInner,
+        kv: &KvAlloc,
+        active: &[Option<ActiveSeq>],
+        pending_jobs: usize,
+        kv_extra: usize,
+    ) {
+        let total_pages = inner.hparams.kv_pages as usize;
+        let used_pages: usize = kv.pages.iter().map(Vec::len).sum();
+        let free_pages = kv.free.len();
+        let mut reserved_pages = 0usize;
+        let mut by_tenant: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+        for s in active.iter().flatten() {
+            let committed_tokens = s.tokens.len().max(s.prefill_end) + kv_extra;
+            let seq_reserved = kv.pages[s.slot].len().max(committed_tokens.div_ceil(KV_PAGE));
+            reserved_pages += seq_reserved;
+            let entry = by_tenant.entry(s.tenant_id.as_str()).or_insert((0, 0, 0));
+            entry.0 += 1;
+            entry.1 += kv.pages[s.slot].len();
+            entry.2 += committed_tokens;
+        }
+        let tenant_active: Vec<(String, usize, usize, usize)> = by_tenant
+            .into_iter()
+            .map(|(tid, (act, pages, toks))| (tid.to_string(), act, pages, toks))
+            .collect();
+        inner.telemetry.update_kv_pool(
+            total_pages,
+            used_pages,
+            reserved_pages,
+            free_pages,
+            KV_PAGE,
+            pending_jobs,
+            &tenant_active,
+        );
     }
 
     /// Continuous-batching scheduler: up to `n_slots` requests are served at once. Each step
@@ -5243,7 +6003,13 @@ mod imp {
         let mut row_seq: Vec<usize> = Vec::with_capacity(STEP_ROWS);
         let mut disconnected = false;
         let mut turn = 0usize;
-        let mut interleave_decode_streak = 0usize;
+        // Interleaving: when the next prompt chunk may start (decode steps alone until then), and
+        // per group when its in-flight prompt chunk was queued.
+        let mut prefill_gate: Option<Instant> = None;
+        let mut prefill_chunk_enq: [Option<Instant>; N_GROUPS] = [None; N_GROUPS];
+        let mut step_log = StepLog::open();
+        let mut step_rec: [Option<StepRec>; N_GROUPS] = std::array::from_fn(|_| None);
+        let mut step_done: [Option<Instant>; N_GROUPS] = [None; N_GROUPS];
         let mut kv = match KvAlloc::new(&inner) {
             Ok(k) => k,
             Err(e) => {
@@ -5257,17 +6023,29 @@ mod imp {
         let max_ctx = inner.hparams.max_ctx as usize;
         // KV cells a step needs past its rows: the MTP pass after it writes up to n_draft more.
         let kv_extra = inner.mtp.as_ref().map_or(1, |m| m.n_draft.max(1));
+        let mut pending: std::collections::VecDeque<PendingJob> = std::collections::VecDeque::new();
+        let total_kv_pages = inner.hparams.kv_pages as usize;
+        let admission_on = kv_admission_on();
+        let quota_pct = user_kv_quota_pct();
+        let headroom_pages = kv_admission_headroom_pages();
+        publish_kv_telemetry(&inner, &kv, &active, 0, kv_extra);
 
         loop {
+            let mut kv_dirty = false;
             // Pages of finished sequences go back to the pool (none of their work is queued).
             for si in 0..n_slots {
                 if active[si].is_none() && !kv.pages[si].is_empty() {
                     kv.retire(si);
+                    kv_dirty = true;
                 }
             }
-            // 1. Admit waiting jobs into free slots (block only when nothing is running).
-            while active.iter().any(|a| a.is_none()) {
-                let job = if order.is_empty() && !in_flight.iter().any(|&f| f) {
+            if kv_dirty {
+                publish_kv_telemetry(&inner, &kv, &active, pending.len(), kv_extra);
+                kv_dirty = false;
+            }
+            // 1a. Receive waiting jobs into the admission queue (block only when completely idle).
+            loop {
+                let job = if order.is_empty() && !in_flight.iter().any(|&f| f) && pending.is_empty() {
                     if disconnected {
                         return;
                     }
@@ -5285,10 +6063,88 @@ mod imp {
                         }
                     }
                 };
+                if let Some(pj) = prepare_job(&inner, job) {
+                    pending.push_back(pj);
+                    kv_dirty = true;
+                }
+            }
+            // Drop queued jobs whose client disconnected while waiting for admission.
+            let prev_pending = pending.len();
+            pending.retain(|p| !p.tx.is_closed());
+            if pending.len() != prev_pending {
+                kv_dirty = true;
+            }
+            // 1b. Admit eligible queued jobs into free slots under KV-aware admission control
+            //     and per-user KV cache quota.
+            while !pending.is_empty() && active.iter().any(|a| a.is_none()) {
+                let now = Instant::now();
+                let mut active_reserved_pages = 0usize;
+                let mut tenant_reserved_pages: HashMap<&str, usize> = HashMap::new();
+                for s in active.iter().flatten() {
+                    let committed = kv.pages[s.slot]
+                        .len()
+                        .max((s.tokens.len().max(s.prefill_end) + kv_extra).div_ceil(KV_PAGE));
+                    active_reserved_pages += committed;
+                    *tenant_reserved_pages.entry(s.tenant_id.as_str()).or_insert(0) += committed;
+                }
+                let candidates: Vec<AdmissionCandidate<'_>> = pending
+                    .iter()
+                    .map(|p| AdmissionCandidate {
+                        need_pages: (p.ids.len() + kv_extra).div_ceil(KV_PAGE),
+                        tenant_id: p.req.tenant_id.as_str(),
+                        interactive: p.req.priority == PriorityLane::Interactive,
+                        aged: now.duration_since(p.enqueued_at) >= PREFILL_AGE,
+                    })
+                    .collect();
+                let (chosen, deferrals) = select_admission_candidate(
+                    &candidates,
+                    order.len(),
+                    total_kv_pages,
+                    active_reserved_pages,
+                    &tenant_reserved_pages,
+                    starving.is_some(),
+                    admission_on,
+                    quota_pct,
+                    headroom_pages,
+                );
+                for (di, reason) in deferrals {
+                    if let Some(p) = pending.get_mut(di) {
+                        match reason {
+                            DeferReason::KvCapacity if !p.deferred_kv => {
+                                p.deferred_kv = true;
+                                inner.telemetry.record_kv_admission_defer();
+                                info!(
+                                    request_id = %p.req.request_id,
+                                    tenant = %p.req.tenant_id,
+                                    prompt_tokens = p.ids.len(),
+                                    active_reserved_pages,
+                                    total_kv_pages,
+                                    "KV admission: request antre menunggu kapasitas KV pool"
+                                );
+                            }
+                            DeferReason::UserQuota if !p.deferred_quota => {
+                                p.deferred_quota = true;
+                                inner.telemetry.record_tenant_quota_defer(&p.req.tenant_id);
+                                info!(
+                                    request_id = %p.req.request_id,
+                                    tenant = %p.req.tenant_id,
+                                    prompt_tokens = p.ids.len(),
+                                    quota_pct,
+                                    "KV quota: request antre karena melebihi kuota KV per-user"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let Some(idx) = chosen else {
+                    break;
+                };
+                let pj = pending.remove(idx).expect("valid index");
                 // A slot whose last step may still be running is never handed out: its state
                 // is reset on the GPU queue (stream-ordered after that step) and on the host.
                 let free: Vec<usize> = (0..n_slots).filter(|&si| active[si].is_none()).collect();
-                if let Some(s) = admit_job(&inner, job, &free, &mut kv, &mut slots) {
+                if let Some(s) = admit_pending(&inner, pj, &free, &mut kv, &mut slots) {
                     let free = s.slot;
                     let mut count = [0usize; N_GROUPS];
                     for &si in &order {
@@ -5297,7 +6153,11 @@ mod imp {
                     seq_group[free] = (0..N_GROUPS).min_by_key(|&g| count[g]).unwrap_or(0);
                     active[free] = Some(s);
                     order.push(free);
+                    kv_dirty = true;
                 }
+            }
+            if kv_dirty {
+                publish_kv_telemetry(&inner, &kv, &active, pending.len(), kv_extra);
             }
 
             let g = turn;
@@ -5319,6 +6179,21 @@ mod imp {
                 if let Err(err) = waited {
                     fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
                     continue;
+                }
+                if let Some(t) = prefill_chunk_enq[g].take() {
+                    let share = decode_share();
+                    let now = Instant::now();
+                    prefill_gate = Some(now + now.duration_since(t).mul_f64(share / (1.0 - share)));
+                }
+                if let Some(log) = step_log.as_mut() {
+                    let done = Instant::now();
+                    if let Some(rec) = step_rec[g].take() {
+                        if let Err(e) = log.write(g, &rec, done.duration_since(t_wait), done, step_done[g]) {
+                            warn!("CMOD_STEP_LOG: gagal menulis, log dimatikan: {e}");
+                            step_log = None;
+                        }
+                    }
+                    step_done[g] = Some(done);
                 }
                 let mut li = 0usize;
                 let mut finished: Vec<(usize, SeqOutcome)> = Vec::new();
@@ -5395,11 +6270,15 @@ mod imp {
                     }
                 }
                 inner.telemetry.update_expert_cache(engine_cache_stats(&inner));
+                let had_finished = !finished.is_empty();
                 for (si, outcome) in finished {
                     if let Some(s) = active[si].take() {
                         finish_seq(&inner, s, outcome);
                     }
                     order.retain(|&x| x != si);
+                }
+                if had_finished {
+                    publish_kv_telemetry(&inner, &kv, &active, pending.len(), kv_extra);
                 }
                 if let Err(err) = mtp_draft(&inner, grp, &mut mtp_rows, &mut active, &mut slots, &mut host) {
                     fail_all(&inner, &mut active, &mut order, &mut in_flight, &err);
@@ -5423,7 +6302,12 @@ mod imp {
                         break;
                     }
                     let key = s.mm.as_ref().map_or(&s.tokens[..], |m| &m.key[..]);
-                    kv.cache[si] = Some(PrefixEntry { tokens: key[..s.snap_at + 1].to_vec(), at: s.snap_at, used: Instant::now() });
+                    kv.cache[si] = Some(PrefixEntry {
+                        tenant_id: s.tenant_id.clone(),
+                        tokens: key[..s.snap_at + 1].to_vec(),
+                        at: s.snap_at,
+                        used: Instant::now(),
+                    });
                     s.snap_at = 0;
                 }
                 if let Some(err) = snap_err {
@@ -5462,15 +6346,24 @@ mod imp {
             //    cached CUDA graphs) with 1 pure prefill chunk (preserving MMQ8 prefill speed).
             row_seq.clear();
             let mine = |si: &usize| seq_group[*si] == g;
-            let has_my_decode = order.iter().any(|&si| {
-                mine(&si) && ahead[si] == 0 && active[si].as_ref().is_some_and(|s| s.fed >= s.prefill_end && s.fed < s.tokens.len())
-            });
             let has_my_prefill = order.iter().any(|&si| {
                 mine(&si) && ahead[si] == 0 && active[si].as_ref().is_some_and(|s| s.fed < s.prefill_end)
             });
-            let interleave_n = decode_interleave_steps();
-            let interleave_active = interleave_n > 0 && has_my_decode && has_my_prefill;
-            let prefill_turn = interleave_active && interleave_decode_streak >= interleave_n;
+            // Decoding and prefilling sequences usually sit in different groups, so whether to
+            // interleave is decided over all of them: a prompt chunk in one group stretches the
+            // other group's decode step too (the GPUs run the queued steps in order).
+            let anyone_decoding = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed >= s.prefill_end));
+            let anyone_prefilling = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed < s.prefill_end));
+            let interleave_active = decode_interleave_on() && anyone_decoding && anyone_prefilling;
+            if !interleave_active {
+                prefill_gate = None;
+            }
+            // One prompt chunk at a time: not while another group's chunk is still in flight.
+            let chunk_in_flight = prefill_chunk_enq.iter().zip(in_flight.iter()).any(|(c, &f)| f && c.is_some());
+            let prefill_turn = interleave_active
+                && has_my_prefill
+                && !chunk_in_flight
+                && prefill_gate.is_none_or(|t| Instant::now() >= t);
             let decode_only_turn = interleave_active && !prefill_turn;
             if !prefill_turn {
                 for &si in order.iter().filter(|si| mine(si)) {
@@ -5489,14 +6382,6 @@ mod imp {
                     }
                 }
             }
-            if decode_only_turn {
-                interleave_decode_streak += 1;
-            } else if prefill_turn {
-                interleave_decode_streak = 0;
-            } else {
-                interleave_decode_streak = 0;
-            }
-            let anyone_decoding = order.iter().any(|&si| active[si].as_ref().is_some_and(|s| s.fed >= s.prefill_end));
             let row_cap = if decode_only_turn {
                 row_seq.len()
             } else if prefill_turn {
@@ -5540,10 +6425,15 @@ mod imp {
                 }
             }
             // KV pages for the rows (see `KvAlloc`), oldest sequence first.
+            let mut retired_any = false;
             for si in 0..n_slots {
                 if active[si].is_none() && !kv.pages[si].is_empty() {
                     kv.retire(si);
+                    retired_any = true;
                 }
+            }
+            if retired_any {
+                publish_kv_telemetry(&inner, &kv, &active, pending.len(), kv_extra);
             }
             if let Err(err) = alloc_step_pages(
                 &inner,
@@ -5563,6 +6453,11 @@ mod imp {
                 continue;
             }
             if row_seq.is_empty() {
+                // Nothing to decode here and no step anywhere on the GPUs (e.g. the decoding
+                // sequence is starved of KV pages): let the prompt go next instead of spinning.
+                if decode_only_turn && !in_flight.iter().any(|&f| f) {
+                    prefill_gate = None;
+                }
                 continue;
             }
             let grp = &mut groups[g];
@@ -5600,6 +6495,7 @@ mod imp {
             let all_latin = script_filter_on()
                 && grp.rows.iter().all(|r| active[r.slot].as_ref().is_some_and(|s| s.script_ban == script::ALL));
             let enq = enqueue_step(&inner, grp, &mut slots, &mut host, split, all_latin);
+            let enq_dur = t_enq.elapsed();
             for &(si, c) in &shift {
                 slots[si].cur = c;
             }
@@ -5612,6 +6508,21 @@ mod imp {
                 continue;
             }
             in_flight[g] = true;
+            prefill_chunk_enq[g] = prefill_turn.then_some(t_enq);
+            if step_log.is_some() {
+                let rows = &groups[g].rows;
+                let has_dec = rows.iter().any(|r| active[r.slot].as_ref().is_some_and(|s| r.pos as usize >= s.prefill_end));
+                let has_pre = rows.iter().any(|r| active[r.slot].as_ref().is_some_and(|s| (r.pos as usize) < s.prefill_end));
+                let kind = match (decode_only_turn, prefill_turn, has_dec, has_pre) {
+                    (true, _, _, _) => "il_decode",
+                    (_, true, _, _) => "il_prefill",
+                    (_, _, true, true) => "mixed",
+                    (_, _, false, true) => "prefill",
+                    _ => "decode",
+                };
+                let host = step_done[g].map(|d| t_enq.saturating_duration_since(d));
+                step_rec[g] = Some(StepRec::new(rows, &active, kind, split, t_enq, enq_dur, host));
+            }
         }
     }
 
@@ -5907,7 +6818,10 @@ mod imp {
 
     #[cfg(test)]
     mod sampling_tests {
-        use super::{sample_token, script, Penalties, SamplingDefaults};
+        use super::{
+            sample_token, script, select_admission_candidate, AdmissionCandidate, DeferReason,
+            Penalties, SamplingDefaults,
+        };
         use std::collections::HashMap;
 
         fn none() -> HashMap<u32, u32> {
@@ -5975,6 +6889,79 @@ mod imp {
             let (t, n) = (SamplingDefaults::for_mode(true), SamplingDefaults::for_mode(false));
             assert_eq!((t.temperature, t.top_p, t.top_k), (0.6, 0.95, 20));
             assert_eq!((n.temperature, n.top_p, n.top_k), (0.7, 0.8, 20));
+        }
+
+        #[test]
+        fn admission_allows_solo_burst_up_to_full_pool() {
+            let cands = [AdmissionCandidate { need_pages: 1000, tenant_id: "alice", interactive: true, aged: false }];
+            let tenant_used = HashMap::new();
+            let (chosen, defers) = select_admission_candidate(&cands, 0, 1024, 0, &tenant_used, false, true, 70, 4);
+            assert_eq!(chosen, Some(0));
+            assert!(defers.is_empty());
+        }
+
+        #[test]
+        fn admission_defers_when_kv_pool_tight_and_lets_small_job_pass() {
+            let cands = [
+                AdmissionCandidate { need_pages: 400, tenant_id: "bob", interactive: true, aged: false },
+                AdmissionCandidate { need_pages: 50, tenant_id: "carol", interactive: true, aged: false },
+            ];
+            let mut tenant_used = HashMap::new();
+            tenant_used.insert("alice", 700);
+            // Total 1024, active reserved 700 -> avail 324. Bob needs 400 (+4 headroom) -> deferred;
+            // Carol needs 50 (+4 headroom) <= 324 -> admitted without head-of-line blocking!
+            let (chosen, defers) = select_admission_candidate(&cands, 1, 1024, 700, &tenant_used, false, true, 70, 4);
+            assert_eq!(chosen, Some(1));
+            assert_eq!(defers, vec![(0, DeferReason::KvCapacity)]);
+        }
+
+        #[test]
+        fn admission_enforces_per_user_kv_quota_without_blocking_other_users() {
+            let cands = [
+                AdmissionCandidate { need_pages: 300, tenant_id: "alice", interactive: true, aged: false },
+                AdmissionCandidate { need_pages: 100, tenant_id: "bob", interactive: true, aged: false },
+            ];
+            let mut tenant_used = HashMap::new();
+            tenant_used.insert("alice", 500);
+            // Total 1000, quota 70% = 700. Alice already uses 500 -> +300 = 800 > 700 (deferred).
+            // Pool has 500 avail, so Bob (0 + 100 <= 700) is admitted.
+            let (chosen, defers) = select_admission_candidate(&cands, 1, 1000, 500, &tenant_used, false, true, 70, 4);
+            assert_eq!(chosen, Some(1));
+            assert_eq!(defers, vec![(0, DeferReason::UserQuota)]);
+        }
+
+        #[test]
+        fn admission_aging_prevents_large_prompt_starvation() {
+            let cands = [
+                AdmissionCandidate { need_pages: 400, tenant_id: "bob", interactive: true, aged: true },
+                AdmissionCandidate { need_pages: 10, tenant_id: "carol", interactive: true, aged: false },
+            ];
+            let mut tenant_used = HashMap::new();
+            tenant_used.insert("alice", 700);
+            // Bob has aged waiting for KV space -> Carol cannot jump ahead until active drains.
+            let (chosen, defers) = select_admission_candidate(&cands, 1, 1024, 700, &tenant_used, false, true, 70, 4);
+            assert_eq!(chosen, None);
+            assert_eq!(defers, vec![(0, DeferReason::KvCapacity)]);
+        }
+
+        #[test]
+        fn admission_prefers_interactive_over_batch() {
+            let cands = [
+                AdmissionCandidate { need_pages: 20, tenant_id: "batch-user", interactive: false, aged: false },
+                AdmissionCandidate { need_pages: 20, tenant_id: "chat-user", interactive: true, aged: false },
+            ];
+            let tenant_used = HashMap::new();
+            let (chosen, _) = select_admission_candidate(&cands, 1, 1024, 100, &tenant_used, false, true, 70, 4);
+            assert_eq!(chosen, Some(1));
+        }
+
+        #[test]
+        fn admission_pauses_while_active_sequence_starving() {
+            let cands = [AdmissionCandidate { need_pages: 10, tenant_id: "bob", interactive: true, aged: false }];
+            let tenant_used = HashMap::new();
+            let (chosen, defers) = select_admission_candidate(&cands, 1, 1024, 500, &tenant_used, true, true, 70, 4);
+            assert_eq!(chosen, None);
+            assert_eq!(defers, vec![(0, DeferReason::KvCapacity)]);
         }
     }
 }

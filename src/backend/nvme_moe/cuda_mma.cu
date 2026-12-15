@@ -864,12 +864,29 @@ struct Q8Raw {
     uint q[8];
     ushort d;
 };
-__device__ __forceinline__ void mmq_load_q8(Q8Raw& r, const uchar* wrow, uint kb, uint p) {
-    const uchar* blk = wrow + (ulong)((kb >> 5) + p) * 34;
+__device__ __forceinline__ void mmq_load_q8(Q8Raw& r, const uchar* wrow, uint kb, uint p, uint nb32) {
+    const uint b = (kb >> 5) + p;
+    if (b >= nb32) {
+        r.d = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) r.q[i] = 0;
+        return;
+    }
+    const uchar* blk = wrow + (ulong)b * 34;
     r.d = *(const ushort*)blk;
     const uchar* qs = blk + 2;
     #pragma unroll
     for (int i = 0; i < 8; i++) r.q[i] = mm_ld32(qs + 4 * i);
+}
+__device__ __forceinline__ float4 mmq_load_xd4(const float* xdrow, uint b0, uint nb32) {
+    if (b0 + 4 <= nb32 && (((ulong)(xdrow + b0)) & 15ull) == 0ull) {
+        return *(const float4*)(xdrow + b0);
+    }
+    return make_float4(
+        b0     < nb32 ? xdrow[b0]     : 0.0f,
+        b0 + 1 < nb32 ? xdrow[b0 + 1] : 0.0f,
+        b0 + 2 < nb32 ? xdrow[b0 + 2] : 0.0f,
+        b0 + 3 < nb32 ? xdrow[b0 + 3] : 0.0f);
 }
 
 template <uint BN>
@@ -910,11 +927,11 @@ __device__ __forceinline__ void mmq_q8_body_128(const uchar* __restrict__ w, con
         for (uint nt = 0; nt < NT; nt++) { c[mt][nt][0] = c[mt][nt][1] = c[mt][nt][2] = c[mt][nt][3] = 0.0f; }
 
     Q8Raw raw0, raw1;
-    mmq_load_q8(raw0, wrow0, 0, p);
-    mmq_load_q8(raw1, wrow1, 0, p);
-    uint4 xv0 = xv ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
-    uint4 xv1 = (BN == 64 && xv) ? *(const uint4*)(xqrow + 16) : make_uint4(0, 0, 0, 0);
-    float4 xd4 = xdl ? *(const float4*)xdrow : make_float4(0.f, 0.f, 0.f, 0.f);
+    mmq_load_q8(raw0, wrow0, 0, p, nb32);
+    mmq_load_q8(raw1, wrow1, 0, p, nb32);
+    uint4 xv0 = (xv && xc < cols) ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
+    uint4 xv1 = (BN == 64 && xv && xc + 16 < cols) ? *(const uint4*)(xqrow + 16) : make_uint4(0, 0, 0, 0);
+    float4 xd4 = xdl ? mmq_load_xd4(xdrow, 0, nb32) : make_float4(0.f, 0.f, 0.f, 0.f);
 
     for (uint kb = 0; kb < cols; kb += MM_BK) {
         *(uint4*)&Wq[lr0][p * 8] = make_uint4(raw0.q[0], raw0.q[1], raw0.q[2], raw0.q[3]);
@@ -929,11 +946,12 @@ __device__ __forceinline__ void mmq_q8_body_128(const uchar* __restrict__ w, con
         __syncthreads();
 
         if (kb + MM_BK < cols) {
-            mmq_load_q8(raw0, wrow0, kb + MM_BK, p);
-            mmq_load_q8(raw1, wrow1, kb + MM_BK, p);
-            xv0 = xv ? *(const uint4*)(xqrow + kb + MM_BK) : make_uint4(0, 0, 0, 0);
-            if (BN == 64) xv1 = xv ? *(const uint4*)(xqrow + kb + MM_BK + 16) : make_uint4(0, 0, 0, 0);
-            xd4 = xdl ? *(const float4*)(xdrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const uint kbn = kb + MM_BK;
+            mmq_load_q8(raw0, wrow0, kbn, p, nb32);
+            mmq_load_q8(raw1, wrow1, kbn, p, nb32);
+            xv0 = (xv && kbn + xc < cols) ? *(const uint4*)(xqrow + kbn) : make_uint4(0, 0, 0, 0);
+            if (BN == 64) xv1 = (xv && kbn + xc + 16 < cols) ? *(const uint4*)(xqrow + kbn + 16) : make_uint4(0, 0, 0, 0);
+            xd4 = xdl ? mmq_load_xd4(xdrow, kbn >> 5, nb32) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 
         if (narrow) {
@@ -1060,9 +1078,9 @@ extern "C" __global__ void __launch_bounds__(256) mmq8_q8_0_64x32(const uchar* _
     for (uint nt = 0; nt < 2; nt++) c[nt][0] = c[nt][1] = c[nt][2] = c[nt][3] = 0.0f;
 
     Q8Raw raw0;
-    mmq_load_q8(raw0, wrow0, 0, p);
-    uint4 xv0 = xv ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
-    float4 xd4 = xdl ? *(const float4*)xdrow : make_float4(0.f, 0.f, 0.f, 0.f);
+    mmq_load_q8(raw0, wrow0, 0, p, nb32);
+    uint4 xv0 = (xv && xc < cols) ? *(const uint4*)xqrow : make_uint4(0, 0, 0, 0);
+    float4 xd4 = xdl ? mmq_load_xd4(xdrow, 0, nb32) : make_float4(0.f, 0.f, 0.f, 0.f);
 
     for (uint kb = 0; kb < cols; kb += MM_BK) {
         *(uint4*)&Wq[lr0][p * 8] = make_uint4(raw0.q[0], raw0.q[1], raw0.q[2], raw0.q[3]);
@@ -1073,9 +1091,10 @@ extern "C" __global__ void __launch_bounds__(256) mmq8_q8_0_64x32(const uchar* _
         __syncthreads();
 
         if (kb + MM_BK < cols) {
-            mmq_load_q8(raw0, wrow0, kb + MM_BK, p);
-            xv0 = xv ? *(const uint4*)(xqrow + kb + MM_BK) : make_uint4(0, 0, 0, 0);
-            xd4 = xdl ? *(const float4*)(xdrow + (kb + MM_BK) / 32) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const uint kbn = kb + MM_BK;
+            mmq_load_q8(raw0, wrow0, kbn, p, nb32);
+            xv0 = (xv && kbn + xc < cols) ? *(const uint4*)(xqrow + kbn) : make_uint4(0, 0, 0, 0);
+            xd4 = xdl ? mmq_load_xd4(xdrow, kbn >> 5, nb32) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 
         const uint ra = wm * 16 + g4;

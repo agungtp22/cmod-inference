@@ -796,6 +796,18 @@ const KERNELS: &[&str] = &[
     "add_sigmoid_scalar_mul",
     "ple_compute_gated",
     "add_three_inplace",
+    "ple_norm_gate_norm",
+    "add_three_rmsnorm",
+    "geglu_fused_multi",
+    "router_topk_softmax_scale",
+    "gemma4_rmsnorm_scaled",
+    "gemma4_head_norm_rope",
+    "gemma4_kv_store_f16",
+    "gemma4_gqa_attn_f16_splitk",
+    "gemma4_gqa_attn_f16_reduce",
+    "gemma4_post_moe",
+    "gemma4_add",
+    "gemma4_softcap",
     "matvec_q6_k_seg",
     "matvec_f32_wide_seg",
     "matvec_f16_wide_seg",
@@ -984,6 +996,12 @@ impl RoutedExperts {
     pub fn has_layer(&self, layer: usize) -> bool {
         self.offsets.get(layer).is_some_and(|o| o.is_some())
     }
+    pub fn sel_idx(&self) -> &CudaSlice<u32> {
+        &self.sel_idx
+    }
+    pub fn sel_w(&self) -> &CudaSlice<f32> {
+        &self.sel_w
+    }
 
     pub fn attach_packed_bufs(&mut self, bufs: Vec<CudaSlice<u8>>) {
         self._packed_bufs = bufs;
@@ -999,6 +1017,18 @@ struct DeviceState {
     layer_out_buf: CudaSlice<f32>,
     /// Which expert each device slot currently mirrors, so unchanged slots are never re-uploaded.
     resident: Vec<Option<(u16, u16)>>,
+    /// Host cache slot addresses registered via `cuMemHostRegister` for async DMA in hybrid mode.
+    pinned_host_slots: Vec<usize>,
+}
+
+impl Drop for DeviceState {
+    fn drop(&mut self) {
+        for ptr in self.pinned_host_slots.drain(..) {
+            unsafe {
+                let _ = cudarc::driver::sys::cuMemHostUnregister(ptr as *mut std::ffi::c_void);
+            }
+        }
+    }
 }
 
 /// Page-locked (portable) host memory for asynchronous copies (between GPUs, and results the
@@ -1212,6 +1242,7 @@ impl CudaMoeDevice {
             expert_out_buf: alloc_f32(max_embd)?,
             layer_out_buf: alloc_f32(max_embd)?,
             resident: vec![None; slot_count],
+            pinned_host_slots: Vec::new(),
         };
         let l2_bytes = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
@@ -1283,8 +1314,40 @@ impl CudaMoeDevice {
 
     /// Uploads every expert in `resolved` whose device slot is stale (cache miss or evicted/reused slot).
     /// Returns the number of bytes copied host→device.
+    /// Pins `cache`'s host LRU slot buffers via `cuMemHostRegister` (`PORTABLE`) so `sync_resolved`
+    /// can issue full-speed async PCIe DMA (~24 GB/s) instead of synchronous pageable copies (~8-10 GB/s).
+    /// Returns the number of slots successfully pinned.
+    pub fn pin_cache_slots(&self, cache: &NvmeExpertCache) -> usize {
+        if self.bind().is_err() {
+            return 0;
+        }
+        let regions = cache.slot_raw_regions();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.pinned_host_slots.is_empty() {
+            return st.pinned_host_slots.len();
+        }
+        let flags = cudarc::driver::sys::CU_MEMHOSTREGISTER_PORTABLE;
+        for (ptr, len) in regions {
+            if ptr.is_null() || len == 0 {
+                continue;
+            }
+            let rc = unsafe { cudarc::driver::sys::cuMemHostRegister_v2(ptr as *mut std::ffi::c_void, len, flags) };
+            if rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                st.pinned_host_slots.push(ptr as usize);
+            } else {
+                // Stop registering if OS RLIMIT_MEMLOCK or driver rejects further pinning.
+                break;
+            }
+        }
+        st.pinned_host_slots.len()
+    }
+
     pub fn sync_resolved(&self, cache: &NvmeExpertCache, resolved: &[ResolvedExpert]) -> Result<u64> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let use_async = !st.pinned_host_slots.is_empty();
+        if use_async {
+            self.bind()?;
+        }
         let mut copied = 0u64;
         for r in resolved {
             let tag = Some((r.key.layer, r.key.expert));
@@ -1300,10 +1363,16 @@ impl CudaMoeDevice {
             let stream = self.stream.clone();
             let DeviceState { slots, resident, .. } = &mut *st;
             cache.with_slot_bytes(r.slot_idx, |buf, _| -> Result<()> {
-                let mut dst = slots[r.slot_idx].slice_mut(0..n);
-                stream
-                    .memcpy_htod(&buf[..n], &mut dst)
-                    .map_err(|e| anyhow!("H2D slot {} gagal: {e:?}", r.slot_idx))
+                if use_async {
+                    let dst_addr = slots[r.slot_idx].addr();
+                    unsafe { cudarc::driver::result::memcpy_htod_async(dst_addr, &buf[..n], stream.cu_stream()) }
+                        .map_err(|e| anyhow!("H2D async slot {} gagal: {e:?}", r.slot_idx))
+                } else {
+                    let mut dst = slots[r.slot_idx].slice_mut(0..n);
+                    stream
+                        .memcpy_htod(&buf[..n], &mut dst)
+                        .map_err(|e| anyhow!("H2D slot {} gagal: {e:?}", r.slot_idx))
+                }
             })?;
             resident[r.slot_idx] = tag;
             copied += n as u64;
@@ -1485,7 +1554,7 @@ impl CudaMoeDevice {
         }
         match t {
             GgmlType::Q6K if cols % 256 == 0 => Some(("q6_k", false)),
-            GgmlType::Q8_0 if cols % 128 == 0 => Some(("q8_0", false)),
+            GgmlType::Q8_0 if cols % 32 == 0 => Some(("q8_0", false)),
             GgmlType::Q4K if cols % 256 == 0 => Some(("q4_k", true)),
             GgmlType::Q5K if cols % 256 == 0 => Some(("q5_k", true)),
             _ => None,
@@ -1681,6 +1750,27 @@ impl CudaMoeDevice {
         Ok(())
     }
 
+    /// Picks the top-k experts of each of `n_rows` router-logit rows (`[n_rows × n_expert]`)
+    /// and scales each picked normalized weight by `scale[expert_id]` (`down_exps_scale` for Gemma 4).
+    pub fn router_topk_scaled(
+        &self,
+        r: &RoutedExperts,
+        logits: &impl DevAddr,
+        scale: Option<&impl DevAddr>,
+        n_rows: u32,
+    ) -> Result<()> {
+        if n_rows > r.max_rows {
+            bail!("router_topk_scaled: {n_rows} baris > kapasitas {}", r.max_rows);
+        }
+        let (n, k) = (r.n_expert, r.k);
+        let la = logits.addr();
+        let sa = scale.map_or(0u64, DevAddr::addr);
+        launch_k!(self, "router_topk_softmax_scale", cfg1(n_rows, 32), |b| {
+            b.arg(&la).arg(&sa).arg(&n).arg(&k).arg(&r.sel_idx).arg(&r.sel_w);
+        });
+        Ok(())
+    }
+
     /// Picks the top-k experts of each of `n_rows` router-logit rows (`[n_rows × n_expert]`).
     pub fn router_topk(&self, r: &RoutedExperts, logits: &impl DevAddr, n_rows: u32) -> Result<()> {
         if n_rows > r.max_rows {
@@ -1741,20 +1831,55 @@ impl CudaMoeDevice {
         next_norm: Option<(&CudaSlice<u8>, u64, &impl DevAddr, f32)>,
     ) -> Result<()> {
         self.routed_down(r, layer, moe_in, embd, true, 0.0, n_rows, shexp)?;
+        self.moe_tail_only(r, embd, n_rows, shared, moe_out, res_hc, inject, hc, next_norm, None::<&CudaSlice<f32>>)
+    }
+
+    /// Runs only the routed experts FFN (gate/up/swiglu/down) into `r.down`, without combining.
+    /// Used by Expert Parallelism so both GPUs run their expert subsets concurrently before reduce.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_routed_down_only(
+        &self,
+        r: &RoutedExperts,
+        layer: usize,
+        moe_in: &impl DevAddr,
+        embd: u32,
+        n_rows: u32,
+        shexp: Option<&ShexpFused>,
+    ) -> Result<()> {
+        self.routed_down(r, layer, moe_in, embd, true, 0.0, n_rows, shexp)
+    }
+
+    /// Runs the fused MoE tail (`moe_tail_hc` or `moe_tail_hc_rmsnorm`), optionally adding a
+    /// remote Expert-Parallel partial sum `ep_remote` (`[n_rows × embd]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_tail_only(
+        &self,
+        r: &RoutedExperts,
+        embd: u32,
+        n_rows: u32,
+        shared: Option<(&dyn DevAddr, &dyn DevAddr)>,
+        moe_out: &impl DevAddr,
+        res_hc: &impl DevAddr,
+        inject: &impl DevAddr,
+        hc: u32,
+        next_norm: Option<(&CudaSlice<u8>, u64, &impl DevAddr, f32)>,
+        ep_remote: Option<&impl DevAddr>,
+    ) -> Result<()> {
         let k = r.k;
         let (sd, ss) = shared.map_or((0u64, 0u64), |(d, s)| (d.addr(), s.addr()));
         let (ra, ia) = (res_hc.addr(), inject.addr());
+        let ep_addr = ep_remote.map_or(0u64, DevAddr::addr);
         if let Some((nw, noff, yn, eps)) = next_norm {
             let block = (embd / 4).next_power_of_two().clamp(64, 512);
             let ya = yn.addr();
             launch_k!(self, "moe_tail_hc_rmsnorm", cfg2(hc, n_rows, block), |b| {
                 b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&sd).arg(&ss)
-                    .arg(&ra).arg(&ia).arg(&hc).arg(nw).arg(&noff).arg(&ya).arg(&eps);
+                    .arg(&ra).arg(&ia).arg(&hc).arg(nw).arg(&noff).arg(&ya).arg(&eps).arg(&ep_addr);
             });
         } else {
             let oa = moe_out.addr();
             launch_k!(self, "moe_tail_hc", cfg2(embd.div_ceil(ELEM_BLOCK), n_rows, ELEM_BLOCK), |b| {
-                b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&sd).arg(&ss).arg(&oa).arg(&ra).arg(&ia).arg(&hc);
+                b.arg(&r.down).arg(&r.sel_w).arg(&k).arg(&embd).arg(&sd).arg(&ss).arg(&oa).arg(&ra).arg(&ia).arg(&hc).arg(&ep_addr);
             });
         }
         Ok(())
@@ -1999,15 +2124,18 @@ impl CudaMoeDevice {
         let (down_off, down, ff, down_pre_q8) = match off {
             SlotTensorOffsets::FusedGateUp { gate_up_offset, gate_up, down_offset, down } => {
                 let ff = gate_up.rows / 2;
-                if !use_swiglu {
-                    bail!("routing GPU: GeGLU fused belum didukung");
-                }
                 self.launch_matvec_multi(r, base, gate_up_offset, gate_up.ggml_type, gate_up.rows,
                     gate_up.cols, moe_in, embd as u64, k, &r.gate, 2 * ff as u64, n_rows, grouped, None)?;
                 let len = ff * pairs;
-                launch_elem!(self, "swiglu_fused_multi", len, |b| {
-                    b.arg(&r.gate).arg(&r.hidden).arg(&ff).arg(&pairs).arg(&clamp_limit);
-                });
+                if use_swiglu {
+                    launch_elem!(self, "swiglu_fused_multi", len, |b| {
+                        b.arg(&r.gate).arg(&r.hidden).arg(&ff).arg(&pairs).arg(&clamp_limit);
+                    });
+                } else {
+                    launch_elem!(self, "geglu_fused_multi", len, |b| {
+                        b.arg(&r.gate).arg(&r.hidden).arg(&ff).arg(&pairs);
+                    });
+                }
                 (down_offset, down, ff, None)
             }
             SlotTensorOffsets::SplitGateUp { gate_offset, gate, up_offset, up, down_offset, down } => {
@@ -2950,6 +3078,9 @@ impl CudaMoeDevice {
     pub fn upload_u32(&self, data: &[u32]) -> Result<CudaSlice<u32>> {
         self.stream.clone_htod(data).map_err(|e| anyhow!("upload u32[{}] ke GPU gagal: {e:?}", data.len()))
     }
+    pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>> {
+        self.stream.clone_htod(data).map_err(|e| anyhow!("upload f32[{}] ke GPU gagal: {e:?}", data.len()))
+    }
     fn bind(&self) -> Result<()> {
         // Raw driver calls use whatever context is current on this thread; with one context per
         // GPU that may be another card's, so bind ours first.
@@ -3050,6 +3181,61 @@ impl CudaMoeDevice {
     /// Makes this GPU's queue wait for `ev` (possibly recorded on another GPU); host does not block.
     pub fn wait_event(&self, ev: &cudarc::driver::CudaEvent) -> Result<()> {
         self.stream.wait(ev).map_err(|e| anyhow!("wait event gagal: {e:?}"))
+    }
+    /// Synchronizes this GPU's CUDA stream.
+    pub fn sync_stream(&self) -> Result<()> {
+        self.stream.synchronize().map_err(|e| anyhow!("stream synchronize gagal: {e:?}"))
+    }
+    /// Enables direct CUDA P2P access from `self` to `peer` if hardware supports it.
+    pub fn try_enable_peer_access(&self, peer: &CudaMoeDevice) -> bool {
+        use cudarc::driver::sys;
+        let mut can = 0i32;
+        let ok = unsafe {
+            sys::cuDeviceCanAccessPeer(
+                &mut can,
+                self.stream.context().ordinal() as i32,
+                peer.stream.context().ordinal() as i32,
+            )
+        };
+        if ok != sys::CUresult::CUDA_SUCCESS || can == 0 {
+            return false;
+        }
+        if self.bind().is_err() {
+            return false;
+        }
+        let r = unsafe { sys::cuCtxEnablePeerAccess(peer.stream.context().cu_ctx(), 0) };
+        matches!(
+            r,
+            sys::CUresult::CUDA_SUCCESS | sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+        )
+    }
+    /// Asynchronous GPU-to-GPU copy via CUDA P2P on `self`'s stream.
+    pub fn memcpy_peer_async(
+        &self,
+        dst_dev: &CudaMoeDevice,
+        dst_addr: u64,
+        src_addr: u64,
+        bytes: usize,
+    ) -> Result<()> {
+        use cudarc::driver::sys;
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bind()?;
+        let r = unsafe {
+            sys::cuMemcpyPeerAsync(
+                dst_addr,
+                dst_dev.stream.context().cu_ctx(),
+                src_addr,
+                self.stream.context().cu_ctx(),
+                bytes,
+                self.stream.cu_stream(),
+            )
+        };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            bail!("cuMemcpyPeerAsync gagal: {r:?}");
+        }
+        Ok(())
     }
     /// Queues a device-to-device copy of `n` floats (same GPU); no sync.
     pub fn dtod_f32(&self, dst: &impl DevAddr, src: &impl DevAddr, n: usize) -> Result<()> {
@@ -4160,6 +4346,213 @@ impl CudaMoeDevice {
         let (da, aa, ba) = (dst.addr(), a.addr(), b_.addr());
         launch_k!(self, "add_three_inplace", Self::elem_cfg(len), |b| {
             b.arg(&da).arg(&aa).arg(&ba).arg(&len);
+        });
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_norm_gate_norm_rows(
+        &self,
+        key: &impl DevAddr,
+        query: &impl DevAddr,
+        value: &impl DevAddr,
+        w: &CudaSlice<u8>,
+        wk_off: u64,
+        wq_off: u64,
+        wc_off: u64,
+        gated: &impl DevAddr,
+        normed: &impl DevAddr,
+        embd: u32,
+        hc: u32,
+        eps: f32,
+        rows: u32,
+    ) -> Result<()> {
+        let (ka, qa, va, ga, na) = (key.addr(), query.addr(), value.addr(), gated.addr(), normed.addr());
+        launch_k!(self, "ple_norm_gate_norm", cfg2(hc, rows, 256), |b| {
+            b.arg(&ka).arg(&qa).arg(&va).arg(w).arg(&wk_off).arg(&wq_off).arg(&wc_off)
+                .arg(&ga).arg(&na).arg(&embd).arg(&hc).arg(&eps);
+        });
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_three_rmsnorm_rows(
+        &self,
+        dst: &impl DevAddr,
+        a: &impl DevAddr,
+        b_: &impl DevAddr,
+        embd: u32,
+        hc: u32,
+        w: &CudaSlice<u8>,
+        w_off: u64,
+        y: &impl DevAddr,
+        eps: f32,
+        rows: u32,
+    ) -> Result<()> {
+        let (da, aa, ba, ya) = (dst.addr(), a.addr(), b_.addr(), y.addr());
+        launch_k!(self, "add_three_rmsnorm", cfg2(hc, rows, 256), |b| {
+            b.arg(&da).arg(&aa).arg(&ba).arg(&embd).arg(&hc).arg(w).arg(&w_off).arg(&ya).arg(&eps);
+        });
+        Ok(())
+    }
+
+    // ---- Gemma 4 CUDA wrappers ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma4_rmsnorm_scaled(
+        &self,
+        x: &impl DevAddr,
+        w: Option<(&CudaSlice<u8>, u64)>,
+        y: &impl DevAddr,
+        len: u32,
+        eps: f32,
+        scale: f32,
+        rows: u32,
+    ) -> Result<()> {
+        let (xa, ya) = (x.addr(), y.addr());
+        let (wa, wo) = w.map_or((0u64, 0u64), |(buf, off)| (buf.addr(), off));
+        launch_k!(self, "gemma4_rmsnorm_scaled", cfg1(rows, 256), |b| {
+            b.arg(&xa).arg(&wa).arg(&wo).arg(&ya).arg(&len).arg(&eps).arg(&scale);
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma4_head_norm_rope(
+        &self,
+        vec: &impl DevAddr,
+        w: Option<(&CudaSlice<u8>, u64)>,
+        freq_factors: Option<&impl DevAddr>,
+        n_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        d_pos: Option<&impl DevAddr>,
+        rope_base: f32,
+        eps: f32,
+        apply_rope: bool,
+        rows: u32,
+    ) -> Result<()> {
+        let va = vec.addr();
+        let (wa, wo) = w.map_or((0u64, 0u64), |(buf, off)| (buf.addr(), off));
+        let fa = freq_factors.map_or(0u64, DevAddr::addr);
+        let dp = d_pos.map_or(0u64, DevAddr::addr);
+        let ar = u32::from(apply_rope);
+        launch_k!(self, "gemma4_head_norm_rope", cfg2(n_heads, rows, 256), |b| {
+            b.arg(&va).arg(&wa).arg(&wo).arg(&fa).arg(&n_heads).arg(&head_dim)
+                .arg(&pos0).arg(&dp).arg(&rope_base).arg(&eps).arg(&ar);
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma4_kv_store_f16(
+        &self,
+        k_src: &impl DevAddr,
+        v_src: &impl DevAddr,
+        k_cache: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u16>,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        pos0: u32,
+        d_pos: Option<&impl DevAddr>,
+        is_ring: bool,
+        rows: u32,
+    ) -> Result<()> {
+        let (ka, va) = (k_src.addr(), v_src.addr());
+        let dp = d_pos.map_or(0u64, DevAddr::addr);
+        let ring = u32::from(is_ring);
+        let total = n_head_kv * head_dim;
+        launch_k!(self, "gemma4_kv_store_f16", cfg2(total.div_ceil(ELEM_BLOCK), rows, ELEM_BLOCK), |b| {
+            b.arg(&ka).arg(&va).arg(k_cache).arg(v_cache).arg(&n_head_kv).arg(&head_dim)
+                .arg(&max_seq).arg(&pos0).arg(&dp).arg(&ring).arg(&rows);
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma4_gqa_attn_f16(
+        &self,
+        q: &impl DevAddr,
+        k_cache: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u16>,
+        out: &impl DevAddr,
+        part: &impl DevAddr,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        max_seq: u32,
+        pos0: u32,
+        d_pos: Option<&impl DevAddr>,
+        is_ring: bool,
+        swa_window: u32,
+        attn_scale: f32,
+        n_splits: u32,
+        rows: u32,
+    ) -> Result<()> {
+        let (qa, oa, pa) = (q.addr(), out.addr(), part.addr());
+        let dp = d_pos.map_or(0u64, DevAddr::addr);
+        let ring = u32::from(is_ring);
+        let group = (n_head / n_head_kv.max(1)).clamp(1, 8);
+        let cfg = LaunchConfig {
+            grid_dim: (n_head_kv, n_splits, rows),
+            block_dim: (32 * group, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch_k!(self, "gemma4_gqa_attn_f16_splitk", cfg, |b| {
+            b.arg(&qa).arg(k_cache).arg(v_cache).arg(&oa).arg(&pa).arg(&n_head).arg(&n_head_kv)
+                .arg(&head_dim).arg(&max_seq).arg(&pos0).arg(&dp).arg(&ring).arg(&swa_window)
+                .arg(&attn_scale).arg(&n_splits);
+        });
+        if n_splits > 1 {
+            launch_k!(self, "gemma4_gqa_attn_f16_reduce", cfg2(n_head, rows, 256), |b| {
+                b.arg(&pa).arg(&oa).arg(&n_head).arg(&head_dim).arg(&n_splits);
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma4_post_moe(
+        &self,
+        attn_out: &impl DevAddr,
+        mlp_out: &impl DevAddr,
+        moe_raw: &impl DevAddr,
+        w: &CudaSlice<u8>,
+        post2_off: u64,
+        post_ffw_off: u64,
+        out_scale_off: u64,
+        x_out: &impl DevAddr,
+        embd: u32,
+        eps: f32,
+        rows: u32,
+    ) -> Result<()> {
+        let (aa, ma, mra, xa) = (attn_out.addr(), mlp_out.addr(), moe_raw.addr(), x_out.addr());
+        launch_k!(self, "gemma4_post_moe", cfg1(rows, 256), |b| {
+            b.arg(&aa).arg(&ma).arg(&mra).arg(w).arg(&post2_off).arg(&post_ffw_off)
+                .arg(&out_scale_off).arg(&xa).arg(&embd).arg(&eps);
+        });
+        Ok(())
+    }
+
+    pub fn geglu_separate_rows(&self, gate: &impl DevAddr, up: &impl DevAddr, out: &impl DevAddr, len: u32) -> Result<()> {
+        let (ga, ua, oa) = (gate.addr(), up.addr(), out.addr());
+        launch_elem!(self, "geglu_separate", len, |b| {
+            b.arg(&ga).arg(&ua).arg(&oa).arg(&len);
+        });
+        Ok(())
+    }
+
+    pub fn gemma4_add(&self, a: &impl DevAddr, b_: &impl DevAddr, out: &impl DevAddr, len: u32) -> Result<()> {
+        let (aa, ba, oa) = (a.addr(), b_.addr(), out.addr());
+        launch_elem!(self, "gemma4_add", len, |b| {
+            b.arg(&aa).arg(&ba).arg(&oa).arg(&len);
+        });
+        Ok(())
+    }
+
+    pub fn gemma4_softcap(&self, logits: &impl DevAddr, len: u32, cap: f32) -> Result<()> {
+        let la = logits.addr();
+        launch_elem!(self, "gemma4_softcap", len, |b| {
+            b.arg(&la).arg(&len).arg(&cap);
         });
         Ok(())
     }

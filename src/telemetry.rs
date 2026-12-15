@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +13,35 @@ use crate::hardware::HardwareReport;
 const MAX_RECENT_REQUESTS: usize = 60;
 const MAX_LOGS: usize = 80;
 const MAX_HISTORY_POINTS: usize = 48;
+const MAX_TRACKED_TENANTS: usize = 256;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvPoolTelemetry {
+    pub total_pages: usize,
+    pub used_pages: usize,
+    pub reserved_pages: usize,
+    pub free_pages: usize,
+    pub page_tokens: usize,
+    pub pending_jobs: usize,
+    pub admission_deferred_total: u64,
+    pub quota_deferred_total: u64,
+    pub preemptions_total: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantTelemetry {
+    pub tenant_id: String,
+    pub active_requests: usize,
+    pub kv_pages_used: usize,
+    pub kv_tokens_reserved: usize,
+    pub requests_total: u64,
+    pub input_tokens_total: u64,
+    pub cached_tokens_total: u64,
+    pub output_tokens_total: u64,
+    pub quota_deferred_total: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +198,10 @@ pub struct TelemetrySnapshot {
     pub history: TelemetryHistory,
     #[serde(default)]
     pub expert_cache: Option<ExpertCacheStats>,
+    #[serde(default)]
+    pub kv_pool: Option<KvPoolTelemetry>,
+    #[serde(default)]
+    pub tenants: Vec<TenantTelemetry>,
 }
 
 struct TelemetryInner {
@@ -190,6 +223,8 @@ struct TelemetryInner {
     disk_history: VecDeque<f64>,
     last_error_at: Option<Instant>,
     expert_cache: Option<ExpertCacheStats>,
+    kv_pool: Option<KvPoolTelemetry>,
+    tenants: BTreeMap<String, TenantTelemetry>,
 }
 
 pub struct TelemetryStore {
@@ -275,6 +310,8 @@ impl TelemetryStore {
                 disk_history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
                 last_error_at: None,
                 expert_cache: None,
+                kv_pool: None,
+                tenants: BTreeMap::new(),
             }),
         })
     }
@@ -282,6 +319,100 @@ impl TelemetryStore {
     pub fn update_expert_cache(&self, stats: ExpertCacheStats) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.expert_cache = Some(stats);
+    }
+
+    /// Updates live KV pool utilization and active per-tenant KV allocation.
+    /// `tenant_active` holds `(tenant_id, active_requests, kv_pages_used, kv_tokens_reserved)`.
+    pub fn update_kv_pool(
+        &self,
+        total_pages: usize,
+        used_pages: usize,
+        reserved_pages: usize,
+        free_pages: usize,
+        page_tokens: usize,
+        pending_jobs: usize,
+        tenant_active: &[(String, usize, usize, usize)],
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = g.kv_pool.clone().unwrap_or_default();
+        g.kv_pool = Some(KvPoolTelemetry {
+            total_pages,
+            used_pages,
+            reserved_pages,
+            free_pages,
+            page_tokens,
+            pending_jobs,
+            admission_deferred_total: prev.admission_deferred_total,
+            quota_deferred_total: prev.quota_deferred_total,
+            preemptions_total: prev.preemptions_total,
+        });
+        for t in g.tenants.values_mut() {
+            t.active_requests = 0;
+            t.kv_pages_used = 0;
+            t.kv_tokens_reserved = 0;
+        }
+        for (tid, active, pages, tokens) in tenant_active {
+            let entry = Self::tenant_entry_mut(&mut g.tenants, tid);
+            entry.active_requests = *active;
+            entry.kv_pages_used = *pages;
+            entry.kv_tokens_reserved = *tokens;
+        }
+    }
+
+    pub fn record_tenant_request(
+        &self,
+        tenant_id: &str,
+        input_tokens: u64,
+        cached_tokens: u64,
+        output_tokens: u64,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = Self::tenant_entry_mut(&mut g.tenants, tenant_id);
+        entry.requests_total += 1;
+        entry.input_tokens_total += input_tokens;
+        entry.cached_tokens_total += cached_tokens;
+        entry.output_tokens_total += output_tokens;
+    }
+
+    pub fn record_kv_admission_defer(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = g.kv_pool.get_or_insert_with(KvPoolTelemetry::default);
+        pool.admission_deferred_total += 1;
+    }
+
+    pub fn record_tenant_quota_defer(&self, tenant_id: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = g.kv_pool.get_or_insert_with(KvPoolTelemetry::default);
+        pool.quota_deferred_total += 1;
+        let entry = Self::tenant_entry_mut(&mut g.tenants, tenant_id);
+        entry.quota_deferred_total += 1;
+    }
+
+    pub fn record_kv_preemption(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = g.kv_pool.get_or_insert_with(KvPoolTelemetry::default);
+        pool.preemptions_total += 1;
+    }
+
+    fn tenant_entry_mut<'a>(
+        tenants: &'a mut BTreeMap<String, TenantTelemetry>,
+        tenant_id: &str,
+    ) -> &'a mut TenantTelemetry {
+        let key = if tenant_id.is_empty() { "default" } else { tenant_id };
+        if !tenants.contains_key(key) && tenants.len() >= MAX_TRACKED_TENANTS {
+            if let Some(evict) = tenants
+                .iter()
+                .filter(|(_, v)| v.active_requests == 0)
+                .min_by_key(|(_, v)| v.requests_total)
+                .map(|(k, _)| k.clone())
+            {
+                tenants.remove(&evict);
+            }
+        }
+        tenants.entry(key.to_string()).or_insert_with(|| TenantTelemetry {
+            tenant_id: key.to_string(),
+            ..Default::default()
+        })
     }
 
     pub fn push_log(&self, level: &str, message: impl Into<String>) {
@@ -560,6 +691,8 @@ impl TelemetryStore {
                 gpu_load_per_gpu: g.gpu_history_per.iter().map(|h| h.iter().copied().collect()).collect(),
             },
             expert_cache: g.expert_cache.clone(),
+            kv_pool: g.kv_pool.clone(),
+            tenants: g.tenants.values().cloned().collect(),
         }
     }
 

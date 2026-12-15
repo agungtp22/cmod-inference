@@ -83,7 +83,8 @@ pub fn format_tools_system_block(
     ))
 }
 
-/// Format tool definitions in Google Gemma 4 native `<|tool>declaration:...<tool|>` syntax.
+/// Format tool definitions in Google Gemma 4 native `<|tool>declaration:...<tool|>` syntax,
+/// matching the official `tokenizer.chat_template` (UPPERCASE types, sorted keys, filtered schema).
 pub fn format_gemma4_tools_block(
     tools: &[ToolDefinition],
     choice: Option<&ToolChoice>,
@@ -94,32 +95,262 @@ pub fn format_gemma4_tools_block(
     let mut out = String::new();
     for t in tools {
         let desc = t.description.as_deref().unwrap_or("");
-        let params_str = format_gemma4_value(&t.input_schema);
         out.push_str(&format!(
-            "<|tool>declaration:{}{{description:<|\"|>{}<|\"|>,parameters:{}}}<tool|>",
-            t.name, desc, params_str
+            "<|tool>declaration:{}{{description:<|\"|>{}<|\"|>",
+            t.name, desc
         ));
+        if let Some(params_obj) = t.input_schema.as_object() {
+            if !params_obj.is_empty() {
+                out.push_str(",parameters:{");
+                let mut need_comma = false;
+                if let Some(props) = params_obj.get("properties").and_then(|v| v.as_object()) {
+                    if !props.is_empty() {
+                        out.push_str("properties:{");
+                        out.push_str(&format_gemma4_properties(props));
+                        out.push('}');
+                        need_comma = true;
+                    }
+                }
+                if let Some(req) = params_obj.get("required").and_then(|v| v.as_array()) {
+                    if !req.is_empty() {
+                        if need_comma {
+                            out.push(',');
+                        }
+                        out.push_str("required:[");
+                        for (i, item) in req.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            if let Some(s) = item.as_str() {
+                                out.push_str(&format!("<|\"|>{s}<|\"|>"));
+                            }
+                        }
+                        out.push(']');
+                        need_comma = true;
+                    }
+                }
+                if let Some(ty) = params_obj.get("type").and_then(|v| v.as_str()) {
+                    if need_comma {
+                        out.push(',');
+                    }
+                    out.push_str(&format!("type:<|\"|>{}<|\"|>", ty.to_ascii_uppercase()));
+                }
+                out.push('}');
+            }
+        }
+        out.push_str("}<tool|>");
     }
     Some(out)
 }
 
-fn format_gemma4_value(v: &Value) -> String {
+fn format_gemma4_properties(props: &serde_json::Map<String, Value>) -> String {
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    let mut out = String::new();
+    for (idx, k) in keys.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push_str(":{");
+        if let Some(val) = props.get(*k).and_then(|v| v.as_object()) {
+            let mut need_comma = false;
+            if let Some(d) = val.get("description").and_then(|v| v.as_str()) {
+                if !d.is_empty() {
+                    out.push_str(&format!("description:<|\"|>{d}<|\"|>"));
+                    need_comma = true;
+                }
+            }
+            let ty_upper = val
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_uppercase());
+            if ty_upper.as_deref() == Some("STRING") {
+                if let Some(en) = val.get("enum") {
+                    if need_comma {
+                        out.push(',');
+                    }
+                    out.push_str("enum:");
+                    out.push_str(&format_gemma4_arg(en, true));
+                    need_comma = true;
+                }
+            } else if ty_upper.as_deref() == Some("ARRAY") {
+                if let Some(items) = val.get("items").and_then(|v| v.as_object()) {
+                    if !items.is_empty() {
+                        if need_comma {
+                            out.push(',');
+                        }
+                        out.push_str("items:{");
+                        let mut ikeys: Vec<&String> = items.keys().collect();
+                        ikeys.sort();
+                        let mut first_item = true;
+                        for ik in ikeys {
+                            let iv = &items[ik];
+                            if iv.is_null() {
+                                continue;
+                            }
+                            if !first_item {
+                                out.push(',');
+                            }
+                            first_item = false;
+                            if ik == "properties" {
+                                out.push_str("properties:{");
+                                if let Some(ip) = iv.as_object() {
+                                    out.push_str(&format_gemma4_properties(ip));
+                                }
+                                out.push('}');
+                            } else if ik == "required" {
+                                out.push_str("required:[");
+                                if let Some(arr) = iv.as_array() {
+                                    for (ri, r) in arr.iter().enumerate() {
+                                        if ri > 0 {
+                                            out.push(',');
+                                        }
+                                        if let Some(s) = r.as_str() {
+                                            out.push_str(&format!("<|\"|>{s}<|\"|>"));
+                                        }
+                                    }
+                                }
+                                out.push(']');
+                            } else if ik == "type" {
+                                if let Some(s) = iv.as_str() {
+                                    out.push_str(&format!("type:<|\"|>{}<|\"|>", s.to_ascii_uppercase()));
+                                } else {
+                                    out.push_str("type:");
+                                    out.push_str(&format_gemma4_arg(iv, true));
+                                }
+                            } else {
+                                out.push_str(ik);
+                                out.push(':');
+                                out.push_str(&format_gemma4_arg(iv, true));
+                            }
+                        }
+                        out.push('}');
+                        need_comma = true;
+                    }
+                }
+            }
+            if val.get("nullable").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if need_comma {
+                    out.push(',');
+                }
+                out.push_str("nullable:true");
+                need_comma = true;
+            }
+            if ty_upper.as_deref() == Some("OBJECT") {
+                if let Some(sub_props) = val.get("properties").and_then(|v| v.as_object()) {
+                    if need_comma {
+                        out.push(',');
+                    }
+                    out.push_str("properties:{");
+                    out.push_str(&format_gemma4_properties(sub_props));
+                    out.push('}');
+                    need_comma = true;
+                }
+                if let Some(req) = val.get("required").and_then(|v| v.as_array()) {
+                    if !req.is_empty() {
+                        if need_comma {
+                            out.push(',');
+                        }
+                        out.push_str("required:[");
+                        for (ri, r) in req.iter().enumerate() {
+                            if ri > 0 {
+                                out.push(',');
+                            }
+                            if let Some(s) = r.as_str() {
+                                out.push_str(&format!("<|\"|>{s}<|\"|>"));
+                            }
+                        }
+                        out.push(']');
+                        need_comma = true;
+                    }
+                }
+            }
+            if let Some(ty) = ty_upper {
+                if need_comma {
+                    out.push(',');
+                }
+                out.push_str(&format!("type:<|\"|>{ty}<|\"|>"));
+            }
+        }
+        out.push('}');
+    }
+    out
+}
+
+fn format_gemma4_arg(v: &Value, escape_keys: bool) -> String {
     match v {
         Value::String(s) => format!("<|\"|>{s}<|\"|>"),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::Null => "null".to_string(),
         Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(format_gemma4_value).collect();
+            let items: Vec<String> = arr.iter().map(|x| format_gemma4_arg(x, escape_keys)).collect();
             format!("[{}]", items.join(","))
         }
         Value::Object(map) => {
-            let mut parts = Vec::with_capacity(map.len());
-            for (k, val) in map {
-                parts.push(format!("{k}:{}", format_gemma4_value(val)));
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut parts = Vec::with_capacity(keys.len());
+            for k in keys {
+                let val = &map[k];
+                if escape_keys {
+                    parts.push(format!("<|\"|>{k}<|\"|>:{}", format_gemma4_arg(val, escape_keys)));
+                } else {
+                    parts.push(format!("{k}:{}", format_gemma4_arg(val, escape_keys)));
+                }
             }
             format!("{{{}}}", parts.join(","))
         }
+    }
+}
+
+/// Format an assistant tool call in official Gemma 4 `<|tool_call>call:name{...}<tool_call|>` DSL.
+pub fn format_gemma4_tool_call(name: &str, arguments: &Value) -> String {
+    match arguments {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut parts = Vec::with_capacity(keys.len());
+            for k in keys {
+                parts.push(format!("{k}:{}", format_gemma4_arg(&map[k], false)));
+            }
+            format!("<|tool_call>call:{name}{{{}}}<tool_call|>", parts.join(","))
+        }
+        Value::String(s) => {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s) {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut parts = Vec::with_capacity(keys.len());
+                for k in keys {
+                    parts.push(format!("{k}:{}", format_gemma4_arg(&map[k], false)));
+                }
+                format!("<|tool_call>call:{name}{{{}}}<tool_call|>", parts.join(","))
+            } else {
+                let trimmed = s.trim();
+                let inner = trimmed
+                    .strip_prefix('{')
+                    .and_then(|x| x.strip_suffix('}'))
+                    .unwrap_or(trimmed);
+                format!("<|tool_call>call:{name}{{{inner}}}<tool_call|>")
+            }
+        }
+        _ => format!("<|tool_call>call:{name}{{}}<tool_call|>"),
+    }
+}
+
+/// Format a tool result in official Gemma 4 `<|tool_response>response:name{...}<tool_response|>` DSL.
+pub fn format_gemma4_tool_response(name: &str, content: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(content) {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let mut parts = Vec::with_capacity(keys.len());
+        for k in keys {
+            parts.push(format!("{k}:{}", format_gemma4_arg(&map[k], false)));
+        }
+        format!("<|tool_response>response:{name}{{{}}}<tool_response|>", parts.join(","))
+    } else {
+        format!("<|tool_response>response:{name}{{value:<|\"|>{content}<|\"|>}}<tool_response|>")
     }
 }
 
