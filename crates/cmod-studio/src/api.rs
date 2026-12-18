@@ -181,7 +181,10 @@ pub async fn delete_thread(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     check_id(&id)?;
-    let deleted = s.run(&headers, move |db, t| db.delete(t, &id)).await?;
+    let tenant = s.tenant(&headers)?;
+    let id_for_db = id.clone();
+    let deleted = s.run(&headers, move |db, t| db.delete(t, &id_for_db)).await?;
+    s.workspaces.remove_workspace(&tenant, &id).await;
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
 

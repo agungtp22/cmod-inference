@@ -1092,6 +1092,8 @@ mod tests {
             audio: crate::audio::AudioConfig::default(),
             video: crate::video::VideoConfig::default(),
             ocr: Arc::new(crate::ocr::OcrEngine::default()),
+            embed: Arc::new(crate::embed::EmbedEngine::default()),
+            workspaces: Arc::new(crate::workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         };

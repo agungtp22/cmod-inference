@@ -36,7 +36,7 @@ mod imp {
     use llama_cpp_2::model::LlamaModel;
     use llama_cpp_2::token::LlamaToken;
     use tokio::sync::mpsc;
-    use tracing::{debug, info, warn};
+    use tracing::{debug, error, info, warn};
 
     use crate::backend::nvme_moe::qwen4exp_common::{
         dequant_ple_row, format_qwen4, format_qwen4_media, is_qwen4_template, qwen4_continues_assistant, qwen4_request_images,
@@ -932,6 +932,8 @@ mod imp {
         kv_pool: Vec<Option<KvPool>>,
         /// Per GPU: every slot's page table (`n_slots × kv_max_pages`), written from `KvAlloc`.
         kv_pt: Vec<CudaSlice<u32>>,
+        /// L2 Host RAM prefix KV-cache budget in bytes (from `--kv-cache-ram-mb`, 0 = disabled).
+        ram_kv_budget_bytes: usize,
         telemetry: Arc<TelemetryStore>,
     }
 
@@ -1624,12 +1626,27 @@ mod imp {
                 gpu_order: cfg.gpu_order.clone(),
                 primary: cfg.primary_gpu,
             };
-            let cands = resolve_candidates(&gpu_opts)?;
+            let mut cands = resolve_candidates(&gpu_opts)?;
             let min_cache_mb = NvmeExpertCache::min_budget_mb(&plan);
             let reserve_mb: usize = std::env::var("CMOD_GPU_RESERVE_MB")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(160);
+            let reserve_for = |ordinal: usize| -> usize {
+                std::env::var(format!("CMOD_GPU_RESERVE_MB_{ordinal}"))
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(reserve_mb)
+            };
+            // Reflect any per-GPU reserve override in `cands.free_bytes` before initial placement.
+            let raw_free_mb: HashMap<usize, usize> =
+                cands.iter().map(|c| (c.ordinal, c.free_bytes / (1024 * 1024))).collect();
+            for c in &mut cands {
+                let extra = reserve_for(c.ordinal).saturating_sub(reserve_mb);
+                if extra > 0 {
+                    c.free_bytes = c.free_bytes.saturating_sub(extra << 20);
+                }
+            }
             let layer_ids: Vec<usize> = (0..n_layer).collect();
             let mut assignments = placement::place(
                 &cands,
@@ -1643,8 +1660,7 @@ mod imp {
             // The first pass sized each cache from free VRAM alone; now subtract what each GPU must
             // keep resident for its own layers (weights, KV/recurrent state, embeddings, head).
             let n_gpu = assignments.len();
-            let free_mb: HashMap<usize, usize> =
-                cands.iter().map(|c| (c.ordinal, c.free_bytes / (1024 * 1024))).collect();
+            let free_mb: HashMap<usize, usize> = raw_free_mb;
             let speed_of: HashMap<usize, f64> = cands.iter().map(|c| (c.ordinal, c.speed)).collect();
             let ep_requested = std::env::var("CMOD_PARALLEL")
                 .unwrap_or_else(|_| cfg.parallel_mode.clone())
@@ -1686,8 +1702,8 @@ mod imp {
                 let w_res_mb = estimate_gpu_resident_bytes(
                     &plan, &hparams, &assignments[ep_worker], false, false, n_slots, n_copies, logit_rows, false,
                 ).div_ceil(1 << 20) + w_mtp_mb + 128; // +128 MB EP scratch
-                let p_room = p_free.saturating_sub(reserve_mb + p_res_mb);
-                let w_room = w_free.saturating_sub(reserve_mb + w_res_mb);
+                let p_room = p_free.saturating_sub(reserve_for(assignments[ep_primary].ordinal) + p_res_mb);
+                let w_room = w_free.saturating_sub(reserve_for(assignments[ep_worker].ordinal) + w_res_mb);
                 let slot_bytes = NvmeExpertCache::slot_bytes_for(&plan);
                 let ne = plan.expert_count;
                 let max_p = ((p_room << 20) / (n_layer * slot_bytes)).min(ne.saturating_sub(1));
@@ -1744,7 +1760,7 @@ mod imp {
                 };
                 let resident = estimate_gpu_resident_bytes(&plan, &hparams, a, is_first, is_last, n_slots, n_copies, logit_rows, q8_trunk)
                     + mtp_bytes;
-                let room = free.saturating_sub(reserve_mb + resident.div_ceil(1 << 20));
+                let room = free.saturating_sub(reserve_for(a.ordinal) + resident.div_ceil(1 << 20));
                 let slot_bytes = NvmeExpertCache::slot_bytes_for(&plan);
                 let staging_mb = (64 * slot_bytes).div_ceil(1 << 20).max(min_cache_mb);
                 let fixed_mb = (a.n_layers * plan.expert_count * slot_bytes).div_ceil(1 << 20);
@@ -1857,7 +1873,7 @@ mod imp {
                 let resident = estimate_gpu_resident_bytes(&plan, &hparams, a, is_first, is_last, n_slots, n_copies, logit_rows, q8_trunk)
                     + mtp_bytes;
                 let resident_mb = resident.div_ceil(1 << 20);
-                let room = free.saturating_sub(reserve_mb + resident_mb);
+                let room = free.saturating_sub(reserve_for(a.ordinal) + resident_mb);
                 if room < min_cache_mb {
                     bail!(
                         "GPU {} ({}) kekurangan VRAM: bebas {} MB, resident ~{} MB, cache minimal {} MB. \
@@ -2594,8 +2610,15 @@ mod imp {
                 layers,
                 kv_pool,
                 kv_pt,
+                ram_kv_budget_bytes: (cfg.kv_cache_ram_mb as usize) << 20,
                 telemetry,
             });
+            if inner.ram_kv_budget_bytes > 0 {
+                info!(
+                    ram_mb = inner.ram_kv_budget_bytes >> 20,
+                    "L2 Host RAM prefix KV-cache aktif (anti re-prefill saat ganti slot/thread)"
+                );
+            }
             inner.telemetry.update_expert_cache(engine_cache_stats(&inner));
             info!(
                 gpus = inner.gpus.len(),
@@ -5341,7 +5364,8 @@ mod imp {
         let mut slot = free[0];
         let mut cached = 0usize;
         let mut setup = || -> Result<()> {
-            let (si, at) = pick_slot(kv, free, &req.tenant_id, mm.as_ref().map_or(&ids[..], |m| &m.key[..]));
+            let key = mm.as_ref().map_or(&ids[..], |m| &m.key[..]);
+            let (si, at) = pick_slot(kv, free, &req.tenant_id, key);
             slot = si;
             slots[si].mm = mm.clone();
             if at > 0 {
@@ -5352,9 +5376,15 @@ mod imp {
                 cached = at;
             } else {
                 if kv.cache[si].is_some() {
+                    kv.offload_slot_to_ram(inner, &slots[si], si);
                     kv.release(si);
                 }
-                reset_seq_state(inner, &mut slots[si])?;
+                let ram_hit = kv.restore_from_ram(inner, slots, si, &req.tenant_id, key, |v| free.contains(&v) && v != si)?;
+                if ram_hit > 0 {
+                    cached = ram_hit;
+                } else {
+                    reset_seq_state(inner, &mut slots[si])?;
+                }
             }
             Ok(())
         };
@@ -5374,7 +5404,9 @@ mod imp {
                 started.elapsed().as_millis() as u64,
                 "error",
             ));
+            let msg = format!("{err:#}");
             let _ = job.tx.send(Err(err));
+            maybe_trigger_cuda_recovery(&msg);
             return None;
         }
         let max_ctx = inner.hparams.max_ctx as usize;
@@ -5833,6 +5865,49 @@ mod imp {
         Ok(())
     }
 
+    enum RamLayerKv {
+        F16 { k: Vec<u16>, v: Vec<u16> },
+        Q8 { k: Vec<u8>, ks: Vec<u16>, v: Vec<u8>, vs: Vec<u16> },
+    }
+
+    struct RamPrefixEntry {
+        tenant_id: String,
+        tokens: Vec<u32>,
+        at: usize,
+        used: Instant,
+        n_pages: usize,
+        bytes: usize,
+        kv: Vec<Option<RamLayerKv>>,
+        gdn: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+        ple: Vec<Option<Vec<f32>>>,
+        ring: Vec<Option<Vec<u16>>>,
+    }
+
+    /// L2 Host RAM LRU cache for evicted slot prefixes (QSA paged KV + GDN/PLE/indexer state).
+    /// Restores 50K-100K token prefixes over PCIe in ~150-300ms instead of 10-15s full re-prefill.
+    struct RamPrefixCache {
+        budget_bytes: usize,
+        used_bytes: usize,
+        entries: Vec<RamPrefixEntry>,
+    }
+
+    impl RamPrefixCache {
+        fn new(budget_bytes: usize) -> Self {
+            Self { budget_bytes, used_bytes: 0, entries: Vec::new() }
+        }
+
+        fn evict_to_fit(&mut self, need_bytes: usize) {
+            while self.used_bytes + need_bytes > self.budget_bytes && !self.entries.is_empty() {
+                if let Some((idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used) {
+                    let removed = self.entries.swap_remove(idx);
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Host side of the shared KV pool: free pool pages and each slot's pages (its page table),
     /// mirrored in pinned memory and copied to every GPU's `kv_pt` on the GPU queues. A slot's
     /// table only grows while its sequence lives (entries already in use never change), and pages
@@ -5844,6 +5919,8 @@ mod imp {
         max_pages: usize,
         /// Prefix cache of each slot, valid while the slot holds the pages it needs.
         cache: Vec<Option<PrefixEntry>>,
+        /// L2 Host RAM prefix cache holding evicted idle slots.
+        ram: RamPrefixCache,
     }
 
     /// A slot's cached prompt prefix: its snapshot holds the state after `tokens[..at]` and its
@@ -5865,7 +5942,275 @@ mod imp {
                 pin: inner.gpus[inner.first_gpu].dev.alloc_pinned::<u32>(inner.n_slots * max_pages)?,
                 max_pages,
                 cache: (0..inner.n_slots).map(|_| None).collect(),
+                ram: RamPrefixCache::new(inner.ram_kv_budget_bytes),
             })
+        }
+
+        /// Copies an idle slot's QSA KV pages + recurrent snapshot from GPU to L2 Host RAM before
+        /// freeing its VRAM pages. Best-effort: errors simply skip offloading.
+        fn offload_slot_to_ram(&mut self, inner: &Qwen4EngineInner, st: &SeqState, si: usize) {
+            if self.ram.budget_bytes == 0 {
+                return;
+            }
+            let Some(pe) = self.cache[si].as_ref() else { return };
+            if pe.at < 256 {
+                return;
+            }
+            let Some(sn) = st.snap.as_ref() else { return };
+            let n_pages = (pe.at + 1).div_ceil(KV_PAGE);
+            if self.pages[si].len() < n_pages || n_pages == 0 {
+                return;
+            }
+            let hp = &inner.hparams;
+            let page_cells = KV_PAGE * (hp.n_head_kv as usize);
+            let page_elems = page_cells * (hp.head_dim as usize);
+            let page_scales = page_cells * (hp.head_dim as usize / 32);
+            let all_layers: Vec<&Qwen4LayerResident> =
+                inner.layers.iter().chain(inner.mtp.as_ref().map(|m| &m.layer)).collect();
+
+            // Estimate byte size first so we don't allocate entries larger than the entire budget.
+            let mut est_bytes = 0usize;
+            for (li, pool_opt) in inner.kv_pool.iter().enumerate() {
+                if li >= all_layers.len() {
+                    break;
+                }
+                if let Some(pool) = pool_opt {
+                    est_bytes += match pool {
+                        KvPool::F16(_, _) => n_pages * page_elems * 2 * 2,
+                        KvPool::Q8 { .. } => n_pages * (page_elems * 2 + page_scales * 2 * 2),
+                    };
+                }
+            }
+            for g in &sn.gdn {
+                if let Some((c, s)) = g {
+                    est_bytes += (c.len() + s.len()) * 4;
+                }
+            }
+            for p in &sn.ple {
+                if let Some(b) = p {
+                    est_bytes += b.len() * 4;
+                }
+            }
+            for r in &sn.ring {
+                if let Some(b) = r {
+                    est_bytes += b.len() * 2;
+                }
+            }
+            if est_bytes > self.ram.budget_bytes {
+                return;
+            }
+
+            // Copy QSA KV pages from each GPU asynchronously, then sync once per GPU.
+            let mut kv_host: Vec<Option<RamLayerKv>> = Vec::with_capacity(inner.kv_pool.len());
+            let slot_pages = &self.pages[si][..n_pages];
+            for (li, pool_opt) in inner.kv_pool.iter().enumerate() {
+                let Some(pool) = pool_opt else {
+                    kv_host.push(None);
+                    continue;
+                };
+                let dev = &inner.gpus[all_layers[li].gpu].dev;
+                match pool {
+                    KvPool::F16(dk, dv) => {
+                        let mut hk = vec![0u16; n_pages * page_elems];
+                        let mut hv = vec![0u16; n_pages * page_elems];
+                        for (idx, &p) in slot_pages.iter().enumerate() {
+                            let poff = (p as usize) * page_elems;
+                            let hoff = idx * page_elems;
+                            if dev.dtoh_u16_async(&at(dk, poff), &mut hk[hoff..hoff + page_elems]).is_err()
+                                || dev.dtoh_u16_async(&at(dv, poff), &mut hv[hoff..hoff + page_elems]).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        kv_host.push(Some(RamLayerKv::F16 { k: hk, v: hv }));
+                    }
+                    KvPool::Q8 { k, ks, v, vs } => {
+                        let mut hk = vec![0u8; n_pages * page_elems];
+                        let mut hks = vec![0u16; n_pages * page_scales];
+                        let mut hv = vec![0u8; n_pages * page_elems];
+                        let mut hvs = vec![0u16; n_pages * page_scales];
+                        for (idx, &p) in slot_pages.iter().enumerate() {
+                            let pe_off = (p as usize) * page_elems;
+                            let ps_off = (p as usize) * page_scales;
+                            let he_off = idx * page_elems;
+                            let hs_off = idx * page_scales;
+                            if dev.dtoh_u8_async(&at(k, pe_off), &mut hk[he_off..he_off + page_elems]).is_err()
+                                || dev.dtoh_u16_async(&at(ks, ps_off), &mut hks[hs_off..hs_off + page_scales]).is_err()
+                                || dev.dtoh_u8_async(&at(v, pe_off), &mut hv[he_off..he_off + page_elems]).is_err()
+                                || dev.dtoh_u16_async(&at(vs, ps_off), &mut hvs[hs_off..hs_off + page_scales]).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        kv_host.push(Some(RamLayerKv::Q8 { k: hk, ks: hks, v: hv, vs: hvs }));
+                    }
+                }
+            }
+            for g in &inner.gpus {
+                if g.dev.synchronize().is_err() {
+                    return;
+                }
+            }
+
+            let gdn: Vec<Option<(Vec<f32>, Vec<f32>)>> = sn
+                .gdn
+                .iter()
+                .map(|o| o.as_ref().map(|(c, s)| (c.as_slice().to_vec(), s.as_slice().to_vec())))
+                .collect();
+            let ple: Vec<Option<Vec<f32>>> = sn.ple.iter().map(|o| o.as_ref().map(|b| b.as_slice().to_vec())).collect();
+            let ring: Vec<Option<Vec<u16>>> = sn.ring.iter().map(|o| o.as_ref().map(|b| b.as_slice().to_vec())).collect();
+
+            // Remove any older RAM entry for the same tenant whose prefix is a subset of this one.
+            let tenant_id = pe.tenant_id.clone();
+            let tokens = pe.tokens.clone();
+            let at_pos = pe.at;
+            let mut i = 0;
+            while i < self.ram.entries.len() {
+                if self.ram.entries[i].tenant_id == tenant_id && tokens.starts_with(&self.ram.entries[i].tokens) {
+                    let old = self.ram.entries.swap_remove(i);
+                    self.ram.used_bytes = self.ram.used_bytes.saturating_sub(old.bytes);
+                } else {
+                    i += 1;
+                }
+            }
+            self.ram.evict_to_fit(est_bytes);
+            self.ram.used_bytes += est_bytes;
+            self.ram.entries.push(RamPrefixEntry {
+                tenant_id: tenant_id.clone(),
+                tokens,
+                at: at_pos,
+                used: pe.used,
+                n_pages,
+                bytes: est_bytes,
+                kv: kv_host,
+                gdn,
+                ple,
+                ring,
+            });
+            debug!(
+                slot = si,
+                tenant = %tenant_id,
+                tokens = at_pos,
+                mb = est_bytes >> 20,
+                ram_used_mb = self.ram.used_bytes >> 20,
+                "L2 RAM prefix cache: tersimpan"
+            );
+        }
+
+        /// Looks up a matching prefix in L2 Host RAM and restores it into slot `si`'s VRAM pages
+        /// + recurrent snapshot. Returns the cached token count (`0` on miss).
+        fn restore_from_ram(
+            &mut self,
+            inner: &Qwen4EngineInner,
+            slots: &mut [SeqState],
+            si: usize,
+            tenant_id: &str,
+            key: &[u32],
+            idle: impl Fn(usize) -> bool,
+        ) -> Result<usize> {
+            if self.ram.entries.is_empty() || slots[si].snap.is_none() {
+                return Ok(0);
+            }
+            let best_idx = self
+                .ram
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.tenant_id == tenant_id && key.len() > e.tokens.len() && key.starts_with(&e.tokens))
+                .max_by_key(|(_, e)| e.at)
+                .map(|(idx, _)| idx);
+            let Some(idx) = best_idx else { return Ok(0) };
+
+            let entry = self.ram.entries.swap_remove(idx);
+            self.ram.used_bytes = self.ram.used_bytes.saturating_sub(entry.bytes);
+            let t0 = Instant::now();
+
+            // Ensure VRAM KV pool has enough pages (evicting other idle slots into RAM if needed).
+            let need = self.need(si, entry.n_pages * KV_PAGE);
+            if need > self.free.len() {
+                self.evict_idle(inner, slots, idle, need);
+            }
+            if !self.grow(inner, si, entry.n_pages * KV_PAGE)? {
+                // Not enough VRAM pages right now; put entry back in RAM and fall back to fresh prefill.
+                self.ram.used_bytes += entry.bytes;
+                self.ram.entries.push(entry);
+                return Ok(0);
+            }
+
+            let hp = &inner.hparams;
+            let page_cells = KV_PAGE * (hp.n_head_kv as usize);
+            let page_elems = page_cells * (hp.head_dim as usize);
+            let page_scales = page_cells * (hp.head_dim as usize / 32);
+            let all_layers: Vec<&Qwen4LayerResident> =
+                inner.layers.iter().chain(inner.mtp.as_ref().map(|m| &m.layer)).collect();
+            let slot_pages = &self.pages[si][..entry.n_pages];
+
+            for (li, (pool_opt, host_opt)) in inner.kv_pool.iter().zip(entry.kv.iter()).enumerate() {
+                let (Some(pool), Some(host_kv)) = (pool_opt, host_opt) else { continue };
+                let dev = &inner.gpus[all_layers[li].gpu].dev;
+                match (pool, host_kv) {
+                    (KvPool::F16(dk, dv), RamLayerKv::F16 { k: hk, v: hv }) => {
+                        for (i, &p) in slot_pages.iter().enumerate() {
+                            let poff = (p as usize) * page_elems;
+                            let hoff = i * page_elems;
+                            dev.htod_u16_async(&hk[hoff..hoff + page_elems], &at(dk, poff))?;
+                            dev.htod_u16_async(&hv[hoff..hoff + page_elems], &at(dv, poff))?;
+                        }
+                    }
+                    (KvPool::Q8 { k, ks, v, vs }, RamLayerKv::Q8 { k: hk, ks: hks, v: hv, vs: hvs }) => {
+                        for (i, &p) in slot_pages.iter().enumerate() {
+                            let pe_off = (p as usize) * page_elems;
+                            let ps_off = (p as usize) * page_scales;
+                            let he_off = i * page_elems;
+                            let hs_off = i * page_scales;
+                            dev.htod_u8_async(&hk[he_off..he_off + page_elems], &at(k, pe_off))?;
+                            dev.htod_u16_async(&hks[hs_off..hs_off + page_scales], &at(ks, ps_off))?;
+                            dev.htod_u8_async(&hv[he_off..he_off + page_elems], &at(v, pe_off))?;
+                            dev.htod_u16_async(&hvs[hs_off..hs_off + page_scales], &at(vs, ps_off))?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for g in &inner.gpus {
+                g.dev.synchronize()?;
+            }
+
+            if let Some(sn) = slots[si].snap.as_mut() {
+                for (dst, src) in sn.gdn.iter_mut().zip(entry.gdn.iter()) {
+                    if let (Some((dc, ds)), Some((sc, ss))) = (dst.as_mut(), src.as_ref()) {
+                        dc.as_mut_slice()[..sc.len()].copy_from_slice(sc);
+                        ds.as_mut_slice()[..ss.len()].copy_from_slice(ss);
+                    }
+                }
+                for (dst, src) in sn.ple.iter_mut().zip(entry.ple.iter()) {
+                    if let (Some(db), Some(sb)) = (dst.as_mut(), src.as_ref()) {
+                        db.as_mut_slice()[..sb.len()].copy_from_slice(sb);
+                    }
+                }
+                for (dst, src) in sn.ring.iter_mut().zip(entry.ring.iter()) {
+                    if let (Some(db), Some(sb)) = (dst.as_mut(), src.as_ref()) {
+                        db.as_mut_slice()[..sb.len()].copy_from_slice(sb);
+                    }
+                }
+            }
+            restore_snapshot(inner, &mut slots[si])?;
+
+            let cached = entry.at;
+            self.cache[si] = Some(PrefixEntry {
+                tenant_id: entry.tenant_id,
+                tokens: entry.tokens,
+                at: cached,
+                used: Instant::now(),
+            });
+            info!(
+                tenant = %tenant_id,
+                slot = si,
+                cached,
+                restore_ms = t0.elapsed().as_millis(),
+                "L2 RAM prefix cache hit (restored to VRAM)"
+            );
+            Ok(cached)
         }
 
         /// Pages slot `si` still needs to hold cells `0..cells`.
@@ -5911,15 +6256,16 @@ mod imp {
             }
         }
 
-        /// Frees idle slots' cached prefixes, least recently used first, until `want` pages are
-        /// free or none is left.
-        fn evict_idle(&mut self, idle: impl Fn(usize) -> bool, want: usize) {
+        /// Frees idle slots' cached prefixes, least recently used first (offloading each to L2
+        /// Host RAM before releasing VRAM pages), until `want` pages are free or none is left.
+        fn evict_idle(&mut self, inner: &Qwen4EngineInner, slots: &[SeqState], idle: impl Fn(usize) -> bool, want: usize) {
             while self.free.len() < want {
                 let lru = (0..self.cache.len())
                     .filter(|&si| idle(si) && self.cache[si].is_some())
                     .min_by_key(|&si| self.cache[si].as_ref().map(|e| e.used));
                 let Some(si) = lru else { break };
-                debug!(slot = si, "prefix cache dikosongkan (KV pool dibutuhkan)");
+                self.offload_slot_to_ram(inner, &slots[si], si);
+                debug!(slot = si, "prefix cache dipindah ke L2 RAM (KV pool dibutuhkan)");
                 self.release(si);
             }
         }
@@ -6555,8 +6901,8 @@ mod imp {
         let reclaim = |kv: &mut KvAlloc, active: &mut [Option<ActiveSeq>], slots: &mut [SeqState], si: usize,
                            need: usize, preempted: &mut Vec<usize>|
          -> Result<()> {
-            // idle slots' cached prefixes go first
-            kv.evict_idle(|v| active[v].is_none(), need);
+            // idle slots' cached prefixes go first (saved to L2 Host RAM before releasing VRAM)
+            kv.evict_idle(inner, slots, |v| active[v].is_none(), need);
             for &v in order.iter().rev() {
                 if kv.free.len() >= need || v == si || age(v) <= age(si) {
                     break;
@@ -6634,6 +6980,53 @@ mod imp {
         Ok(())
     }
 
+    /// Returns true if the error string indicates a sticky/unrecoverable CUDA context fault
+    /// where every subsequent CUDA call on this process will keep failing until restart.
+    fn is_sticky_cuda_error(msg: &str) -> bool {
+        const FATAL: &[&str] = &[
+            "CUDA_ERROR_LAUNCH_FAILED",
+            "CUDA_ERROR_ILLEGAL_ADDRESS",
+            "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+            "CUDA_ERROR_LAUNCH_TIMEOUT",
+            "CUDA_ERROR_ECC_UNCORRECTABLE",
+            "CUDA_ERROR_HARDWARE_STACK_ERROR",
+            "CUDA_ERROR_MISALIGNED_ADDRESS",
+            "CUDA_ERROR_INVALID_PC",
+            "CUDA_ERROR_CONTEXT_IS_DESTROYED",
+            "CUDA_ERROR_ASSERT",
+        ];
+        FATAL.iter().any(|k| msg.contains(k))
+    }
+
+    /// Exits the process with code 75 after a short grace period so systemd (`Restart=on-failure`)
+    /// automatically recreates a clean CUDA context instead of staying stuck returning 502s.
+    /// Disable with `CMOD_CUDA_AUTO_RECOVER=0`.
+    fn maybe_trigger_cuda_recovery(msg: &str) {
+        if !is_sticky_cuda_error(msg) {
+            return;
+        }
+        if std::env::var("CMOD_CUDA_AUTO_RECOVER")
+            .ok()
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        static TRIGGERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if TRIGGERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let reason = msg.to_string();
+        error!(
+            error = %reason,
+            "Fatal sticky CUDA context error detected — exiting with code 75 in 250ms for automatic systemd recovery"
+        );
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::process::exit(75);
+        });
+    }
+
     /// Fails every active request after an engine error and drains the GPU queues.
     fn fail_all(
         inner: &Qwen4EngineInner,
@@ -6667,6 +7060,7 @@ mod imp {
             inner.telemetry.mark_slot_idle(si, 0, None);
             let _ = s.tx.send(Err(anyhow!("{msg}")));
         }
+        maybe_trigger_cuda_recovery(&msg);
     }
 
     impl InferenceBackend for Qwen4ExpCudaBackend {

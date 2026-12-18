@@ -3097,6 +3097,34 @@ impl CudaMoeDevice {
     pub fn htod_u8_at(&self, src: &[u8], dst: u64) -> Result<()> {
         self.htod_raw(src, dst)
     }
+    pub fn htod_u8_async(&self, src: &[u8], dst: &impl DevAddr) -> Result<()> {
+        self.htod_raw_async(src, dst.addr())
+    }
+    pub fn htod_u16_async(&self, src: &[u16], dst: &impl DevAddr) -> Result<()> {
+        self.htod_raw_async(src, dst.addr())
+    }
+    fn htod_raw_async<T: cudarc::driver::DeviceRepr>(&self, src: &[T], dst: u64) -> Result<()> {
+        use cudarc::driver::result;
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.bind()?;
+        unsafe { result::memcpy_htod_async(dst, src, self.stream.cu_stream()) }.map_err(|e| anyhow!("H2D gagal: {e:?}"))
+    }
+    pub fn dtoh_u8_async(&self, src: &impl DevAddr, out: &mut [u8]) -> Result<()> {
+        self.dtoh_raw_async(src.addr(), out)
+    }
+    pub fn dtoh_u16_async(&self, src: &impl DevAddr, out: &mut [u16]) -> Result<()> {
+        self.dtoh_raw_async(src.addr(), out)
+    }
+    fn dtoh_raw_async<T: cudarc::driver::DeviceRepr>(&self, src: u64, out: &mut [T]) -> Result<()> {
+        use cudarc::driver::result;
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.bind()?;
+        unsafe { result::memcpy_dtoh_async(out, src, self.stream.cu_stream()) }.map_err(|e| anyhow!("D2H gagal: {e:?}"))
+    }
     /// Releases the device expert slot pool (used after packed per-layer preload succeeds,
     /// freeing ~205 MB VRAM per GPU for vision / KV headroom).
     pub fn release_slots(&self) {

@@ -328,6 +328,19 @@
     .typing { display: inline-flex; gap: 4px; padding: 8px 0; }
     .typing span { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: bounce 1.2s infinite ease-in-out; }
     .typing span:nth-child(2) { animation-delay: .15s; } .typing span:nth-child(3) { animation-delay: .3s; }
+    .stream-status {
+      display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; padding: 6px 11px;
+      border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
+      color: var(--text-2); font-size: 12px; font-weight: 500; width: fit-content; max-width: 100%;
+    }
+    .stream-status[hidden] { display: none; }
+    .stream-spin {
+      width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+      border: 2px solid color-mix(in srgb, var(--brand) 25%, transparent);
+      border-top-color: var(--brand); animation: cmod-spin .75s linear infinite;
+    }
+    .stream-status .ss-meta { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+    @keyframes cmod-spin { to { transform: rotate(360deg); } }
     @keyframes bounce { 0%, 80%, 100% { opacity: .25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-3px); } }
 
     .table-wrap { overflow-x: auto; margin: 8px 0 14px; border: 1px solid var(--border); border-radius: 10px; }
@@ -836,9 +849,14 @@
     .artifact-title .at-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .artifact-title .at-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .artifact-actions { display: flex; gap: 0; }
-    .artifact-body { flex: 1; min-height: 0; position: relative; background: #fff; }
-    .artifact-body iframe { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+    .artifact-body { flex: 1; min-height: 0; position: relative; background: #fff; display: flex; flex-direction: column; }
+    .artifact-body iframe { width: 100%; flex: 1; min-height: 0; border: 0; display: block; background: #fff; }
+    .ws-pv-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface); font-size: 12px; flex-shrink: 0; }
+    .ws-pv-bar[hidden] { display: none; }
+    .ws-pv-bar input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; padding: 4px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+    .ws-pv-bar input:focus { outline: none; border-color: var(--brand); }
     .artifact-doc { position: absolute; inset: 0; overflow: auto; background: var(--bg-2, #f4f4f5); }
+    .artifact-doc iframe { width: 100%; height: 100%; border: 0; display: block; }
     .artifact-doc img { display: block; max-width: 100%; margin: 0 auto; background: #fff; }
     .artifact-doc .doc-msg { padding: 24px; display: flex; flex-direction: column; gap: 10px; color: var(--text, #222); }
     .mcp-table td a { color: inherit; text-decoration: underline; }
@@ -863,7 +881,38 @@
     .ac-sub.live { animation: pulse 1.4s ease-in-out infinite; }
     .artifact-wrap > .code-wrap { margin-top: -6px; }
     .code-head .ch-btns { display: inline-flex; gap: 2px; }
+    /* Workspace / Multi-file project explorer & sandbox terminal */
+    .artifact-ws { position: absolute; inset: 0; display: flex; background: var(--bg); color: var(--text); min-height: 0; }
+    .artifact-ws[hidden], .ws-term[hidden] { display: none; }
+    .ws-tree { width: 215px; flex-shrink: 0; border-right: 1px solid var(--border); background: var(--surface); overflow: auto; padding: 8px 6px; font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
+    .ws-tree-dir { display: flex; align-items: center; gap: 6px; padding: 4px 6px; color: var(--muted); font-size: 11.5px; font-weight: 600; font-family: var(--mono); user-select: none; margin-top: 4px; }
+    .ws-tree-item { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 7px; border: 0; background: transparent; color: var(--text); font-family: var(--mono); font-size: 12px; cursor: pointer; text-align: left; width: 100%; overflow: hidden; }
+    .ws-tree-item:hover { background: var(--surface-2); }
+    .ws-tree-item.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+    .ws-tree-item .ws-fn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ws-tree-item .ws-sz { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+    .ws-viewer { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--code-bg); }
+    .ws-viewer-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--surface); font-family: var(--mono); font-size: 12px; }
+    .ws-viewer-head .ws-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .ws-viewer pre { flex: 1; margin: 0; padding: 14px 16px; overflow: auto; font-size: 12.5px; line-height: 1.55; }
+    .ws-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 28px; color: var(--muted); text-align: center; font-size: 13px; }
+    .ws-term { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--code-bg); color: var(--text); }
+    .ws-term-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); font-size: 12px; flex-wrap: wrap; }
+    .ws-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .ws-dot.on { background: var(--ok, #16a34a); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok, #16a34a) 22%, transparent); }
+    .ws-term-out { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+    .ws-term-input { display: flex; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--surface); }
+    .ws-term-input input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12.5px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+    .ws-term-input input:focus { outline: none; border-color: var(--brand); }
+    .ws-srv-bar { display: flex; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--surface-2); align-items: center; flex-wrap: wrap; }
+    .ws-srv-bar input { font-family: var(--mono); font-size: 12px; padding: 5px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+    .ws-srv-bar input:focus { outline: none; border-color: var(--brand); }
+    .ws-srv-bar .ws-srv-cmd { flex: 1; min-width: 160px; }
+    .ws-srv-bar .ws-srv-port { width: 72px; text-align: center; }
+    .project-card { flex-wrap: wrap; }
+    .project-card .pc-actions { display: flex; gap: 6px; flex-wrap: wrap; }
     @media (max-width: 900px) {
+      .ws-tree { width: 150px; }
       .artifact { position: fixed; top: 56px; right: 0; bottom: 0; left: 0; width: auto !important; max-width: none; z-index: 45; min-width: 0; }
       .artifact-resizer { display: none; }
       .artifact-head { flex-wrap: wrap; row-gap: 6px; }
@@ -1078,6 +1127,7 @@
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z"/><path d="M14 3v5h5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/></symbol>
   <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></symbol>
   <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
   <symbol id="i-bug" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="13" rx="5"/><path d="M9 4l1.5 2M15 4l-1.5 2M3 13h4M17 13h4M4 8l3 2M20 8l-3 2M4 19l3-2M20 19l-3-2"/></symbol>
@@ -1128,6 +1178,7 @@
 
     <nav class="sb-nav" aria-label="Sections">
       <button class="nav-item active" data-tab="chat"><svg class="i"><use href="#i-chat"/></svg><span>Chat</span></button>
+      <button class="nav-item" data-tab="knowledge"><svg class="i"><use href="#i-db"/></svg><span>Knowledge</span><span id="sb-kb-pill" class="nav-aside"></span></button>
       <button class="nav-item" data-tab="playground"><svg class="i"><use href="#i-zap"/></svg><span>Playground</span></button>
       <button class="nav-item" data-tab="usage"><svg class="i"><use href="#i-chart"/></svg><span>Usage</span></button>
       <button class="nav-item" data-tab="monitor"><svg class="i"><use href="#i-activity"/></svg><span>Live monitor</span><span id="sb-kv-pill" class="nav-aside"></span></button>
@@ -1194,6 +1245,9 @@
                 <button id="attach-btn" class="chip-btn" title="Attach files, documents (PDF, Word, Excel, PowerPoint) or images"><svg class="i sm"><use href="#i-clip"/></svg><span>Attach</span></button>
                 <button id="think-chip" class="chip-btn" title="Toggle model thinking / reasoning" aria-pressed="false"><svg class="i sm"><use href="#i-bulb"/></svg><span>Think</span></button>
                 <button id="web-chip" class="chip-btn" title="Web search" aria-pressed="false"><svg class="i sm"><use href="#i-search"/></svg><span>Web</span></button>
+                <button id="kb-chip" class="chip-btn" title="Knowledge Base (search indexed PDFs &amp; documents)" aria-pressed="false" hidden><svg class="i sm"><use href="#i-db"/></svg><span id="kb-chip-text">Knowledge</span></button>
+                <button id="ws-chip" class="chip-btn" title="Virtual Workspace (multi-file projects, ZIP export & sandbox)" aria-pressed="false" hidden><svg class="i sm"><use href="#i-folder"/></svg><span id="ws-chip-text">Workspace</span></button>
+                <button id="ws-open-btn" class="chip-btn" title="Open project workspace explorer" hidden><svg class="i sm"><use href="#i-terminal"/></svg><span>Files</span></button>
                 <button id="img-chip" class="chip-btn" title="Image generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-image"/></svg><span>Image</span></button>
                 <button id="audio-chip" class="chip-btn" title="Audio generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-volume"/></svg><span>Audio</span></button>
                 <button id="vid-chip" class="chip-btn" title="Video generation" aria-pressed="false" hidden><svg class="i sm"><use href="#i-video"/></svg><span>Video</span></button>
@@ -1221,6 +1275,7 @@
             <div class="at-text"><span id="artifact-title" class="at-name">Preview</span><span id="artifact-meta" class="at-meta"></span></div>
           </div>
           <div class="seg" id="artifact-tabs"><button data-v="preview" class="active">Preview</button><button data-v="code">Code</button></div>
+          <div class="seg" id="artifact-ws-tabs" hidden><button data-v="files" class="active">Files</button><button data-v="preview">Preview</button><button data-v="terminal">Terminal</button></div>
           <div class="artifact-actions">
             <button id="artifact-reload" class="icon-btn sm" title="Reload preview"><svg class="i sm"><use href="#i-refresh"/></svg></button>
             <button id="artifact-copy" class="icon-btn sm" title="Copy code"><svg class="i sm"><use href="#i-copy"/></svg></button>
@@ -1230,9 +1285,16 @@
           </div>
         </div>
         <div class="artifact-body">
+          <form id="artifact-pv-bar" class="ws-pv-bar" hidden>
+            <span class="ws-dot on" title="Dev server running"></span>
+            <input id="artifact-pv-path" type="text" value="/" placeholder="/api/books" aria-label="Preview path">
+            <button type="submit" class="btn sm primary">Go</button>
+          </form>
           <iframe id="artifact-frame" title="Artifact preview" sandbox="allow-scripts allow-pointer-lock allow-modals"></iframe>
           <pre id="artifact-code" class="artifact-code" hidden></pre>
           <div id="artifact-doc" class="artifact-doc" hidden></div>
+          <div id="artifact-ws" class="artifact-ws" hidden></div>
+          <div id="artifact-term" class="ws-term" hidden></div>
         </div>
         <div id="artifact-errors" class="artifact-errors" hidden></div>
       </aside>
@@ -1303,6 +1365,28 @@
               <button data-lane="batch">Batch</button>
             </div>
             <div class="help">Sent as <code>X-Cmod-Priority</code>. Batch yields to interactive requests.</div>
+          </div>
+          <div id="img-settings-box" class="field" hidden>
+            <label>Image generation (FLUX 3)</label>
+            <div class="inline" style="gap:6px;margin-bottom:6px">
+              <select id="img-size-sel" title="Default aspect ratio" style="flex:1">
+                <option value="">Size: Auto</option>
+                <option value="1:1">1:1 (1024×1024)</option>
+                <option value="16:9">16:9 (1344×768)</option>
+                <option value="9:16">9:16 (768×1344)</option>
+                <option value="4:3">4:3 (1152×896)</option>
+                <option value="3:4">3:4 (896×1152)</option>
+              </select>
+              <button id="img-lora-refresh" class="btn sm" type="button" title="Refresh LoRA list from ComfyUI"><svg class="i sm"><use href="#i-refresh"/></svg></button>
+            </div>
+            <div class="inline" style="gap:6px;margin-bottom:6px">
+              <select id="img-lora-sel" title="Optional LoRA from ComfyUI models/loras/" style="flex:1">
+                <option value="">LoRA: None</option>
+              </select>
+              <input id="img-lora-str" type="number" min="-2" max="2" step="0.05" value="0.85" title="LoRA strength" style="width:68px">
+            </div>
+            <input id="img-neg-input" type="text" placeholder="Default negative prompt (e.g. blurry, watermark)" autocomplete="off">
+            <div class="help">Taruh file <code>.safetensors</code> LoRA di <code>models/loras/</code> ComfyUI lalu klik refresh.</div>
           </div>
           <div class="field">
             <label>API key</label>
@@ -1514,6 +1598,61 @@ Cara mengganti kata sandi akun saya</textarea>
                 <button id="usage-last-btn" class="btn sm" type="button">Last »</button>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───── KNOWLEDGE BASE ───── -->
+    <section id="tab-knowledge" class="view">
+      <div class="scroll-view">
+        <div class="container">
+          <div class="page-head">
+            <div>
+              <h2>Knowledge Base</h2>
+              <p>Upload PDF, Word, Excel, PowerPoint, CSV, atau teks sekali saja — teks &amp; OCR di-index dengan <b>Hybrid Search (SQLite FTS5 + BGE-M3 1024-dim + BGE-Reranker-v2-M3)</b> di CPU agar chat mencari lintas banyak dokumen secara akurat &amp; instan.</p>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button id="kb-reindex-btn" class="btn sm" hidden><svg class="i sm"><use href="#i-zap"/></svg>Embed Missing</button>
+              <button id="kb-refresh-btn" class="btn sm"><svg class="i sm"><use href="#i-refresh"/></svg>Refresh</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="toolbar">
+              <div class="card-h">Upload Dokumen</div>
+              <span id="kb-upload-status" class="mono" style="font-size:12px;color:var(--muted)"></span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+              <input id="kb-file-input" type="file" multiple hidden>
+              <input id="kb-folder-input" type="file" webkitdirectory directory multiple hidden>
+              <button id="kb-upload-btn" class="btn primary" type="button"><svg class="i sm"><use href="#i-upload"/></svg>Pilih File</button>
+              <button id="kb-folder-btn" class="btn" type="button" title="Upload 1 folder beserta semua subfolder di dalamnya secara rekursif"><svg class="i sm"><use href="#i-folder"/></svg>Pilih Folder (Rekursif)</button>
+              <label class="check" style="margin:0" title="Gunakan Qwen4 Vision langsung untuk PDF scan tabel yang rumit (lebih akurat untuk banyak kolom)"><input id="kb-vision-cb" type="checkbox"><span>Vision OCR (Qwen4)</span></label>
+              <label id="kb-share-wrap" class="check" style="margin:0" hidden><input id="kb-share-cb" type="checkbox"><span>Share ke semua user (Org-wide)</span></label>
+            </div>
+            <div class="help">Mendukung upload multi-file maupun <b>1 folder penuh beserta subfolder bertingkat</b>. Engine otomatis mengenali kategori &amp; profil dokumen, lalu memproses di background (2 antrean paralel).</div>
+            <div id="kb-jobs-box" style="display:flex;flex-direction:column;gap:8px;margin-top:8px"></div>
+          </div>
+
+          <div class="card">
+            <div class="toolbar">
+              <div class="card-h">Tes Pencarian Instan</div>
+              <span id="kb-search-meta" class="mono" style="font-size:12px;color:var(--muted)"></span>
+            </div>
+            <form id="kb-search-form" style="display:flex;gap:8px;flex-wrap:wrap">
+              <input id="kb-search-input" type="text" placeholder="Cari tarif, tindakan, SOP, atau kata kunci…" style="flex:1;min-width:200px">
+              <button type="submit" class="btn primary"><svg class="i sm"><use href="#i-search"/></svg>Cari</button>
+            </form>
+            <div id="kb-search-results" style="display:flex;flex-direction:column;gap:8px"></div>
+          </div>
+
+          <div class="card">
+            <div class="toolbar">
+              <div class="card-h">Dokumen Terindeks</div>
+              <span id="kb-summary" class="mono" style="font-size:12px;color:var(--muted)"></span>
+            </div>
+            <div id="kb-doc-list" style="display:flex;flex-direction:column;gap:8px"></div>
           </div>
         </div>
       </div>
@@ -1786,6 +1925,14 @@ Cara mengganti kata sandi akun saya</textarea>
               <div><div class="sr-title">API key</div><div class="sr-desc" id="set-key-text">Not set</div></div>
               <button id="set-key-btn" class="btn sm"><svg class="i sm"><use href="#i-key"/></svg>Manage</button>
             </div>
+          </div>
+
+          <div class="card" id="admin-overview-card" hidden>
+            <div class="toolbar">
+              <div class="card-h">Admin Live Activity &amp; Knowledge Health</div>
+              <button id="admin-overview-refresh" class="btn sm" type="button">Refresh</button>
+            </div>
+            <div id="admin-overview-body" style="display:flex;flex-direction:column;gap:10px"></div>
           </div>
 
           <div class="card" id="users-card" hidden>
@@ -2125,7 +2272,13 @@ const DEFAULT_PREFS = {
   schema: JSON.stringify(EXAMPLE_SCHEMA, null, 2),
   toolsOn: false,
   webSearch: true, // the model searches on its own when it needs to (server must have a provider)
+  knowledge: true, // search user's persistent Knowledge Base documents via kb_search
+  workspace: true, // virtual workspace tools for multi-file projects, ZIP download & sandbox
   imageGen: true,  // the model can call generate_image when image generation is configured
+  imgSize: '',
+  imgLora: '',
+  imgLoraStrength: 0.85,
+  imgNegative: '',
   audioGen: true,  // the model can call generate_audio when audio generation is configured
   videoGen: true,  // the model can call generate_video when video generation is configured
   mcpServers: [],  // [{ id, name, transport:'http'|'stdio', url, headers, command, args, env, enabled, tools:[] }]
@@ -2149,7 +2302,8 @@ const state = {
   activeModel: '',
   maxModelLen: 32768,
   serverVersion: '',
-  abortCtrl: null,
+  runs: new Map(), // threadId -> { ctrl: AbortController, msg }
+  // Backward-compatible helpers use state.runs per-thread so switching chats never aborts background runs.
   recFilter: 'all',
   recCache: [],
   downloads: {},
@@ -2527,14 +2681,21 @@ const IMAGE_TOOL = {
   type: 'function',
   function: {
     name: 'generate_image',
-    description: 'Generate an image from a text prompt. Expand the user request into ONE detailed English visual scene caption: specify medium/style (e.g. photograph, digital illustration, 3D render), lighting, composition, concrete subjects, colors, textures, background, and quote any text to render verbatim.',
+    description: 'Generate or edit an image using FLUX 3 Image Klein. Expand the user request into ONE detailed English visual scene caption: specify medium/style, lighting, composition, concrete subjects, colors, textures, background, and quote any text verbatim. Supports optional LoRA, negative_prompt, and Image-to-Image editing (pass use_attached_image=true to edit the user\'s latest attached photo, or image_url to edit a previously generated /studio/v1/images/img-...png).',
     parameters: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Detailed English visual scene caption for image generation' },
-        size: { type: 'string', description: 'Canvas size: 1024x1024 (square, default), 1344x768 (16:9 landscape), 768x1344 (9:16 portrait), 1152x896 (4:3), or 896x1152 (3:4)' },
+        prompt: { type: 'string', description: 'Detailed English visual scene caption for image generation or editing' },
+        negative_prompt: { type: 'string', description: 'Optional things to avoid (e.g. "blurry, watermark, distorted hands, extra fingers")' },
+        size: { type: 'string', description: 'Canvas size: 1024x1024 (1:1, default), 1344x768 (16:9), 768x1344 (9:16), 1152x896 (4:3), or 896x1152 (3:4)' },
         steps: { type: 'integer', description: 'Sampling steps, 4-50 (default 16)' },
         seed: { type: 'integer', description: 'Optional integer seed for reproducible output' },
+        cfg: { type: 'number', description: 'Guidance scale, 0.5-12.0 (default 1.0 for FLUX 3 Klein distilled)' },
+        lora: { type: 'string', description: 'Optional LoRA filename from ComfyUI models/loras/' },
+        lora_strength: { type: 'number', description: 'Optional LoRA strength, -2.0 to 2.0 (default 0.85)' },
+        use_attached_image: { type: 'boolean', description: 'Set true to edit/transform the latest image attached by the user in this chat (img2img)' },
+        image_url: { type: 'string', description: 'Optional /studio/v1/images/img-...png URL to edit/refine (img2img)' },
+        denoise: { type: 'number', description: 'For img2img editing: 0.05 (subtle) to 1.0 (full redraw), default 0.72' },
       },
       required: ['prompt'],
     },
@@ -2595,13 +2756,47 @@ const COMPOSE_VIDEO_TOOL = {
     },
   },
 };
-const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch', 'generate_image', 'generate_audio', 'generate_video', 'compose_story_video']);
+const WORKSPACE_FILE_TOOLS = [
+  { type: 'function', function: { name: 'ws_write_file', description: 'Create a NEW file (or overwrite >60% of an existing file) in the current chat project workspace. For modifying an existing file, ALWAYS prefer ws_edit_file instead of rewriting the whole file.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Relative file path inside the workspace' }, content: { type: 'string', description: 'Complete file contents' } }, required: ['path', 'content'] } } },
+  { type: 'function', function: { name: 'ws_read_file', description: 'Read a file (with 1-based line numbers) from the current chat project workspace. Optionally pass start_line and end_line to inspect a specific line range of large files.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Relative file path to read' }, start_line: { type: 'integer', description: 'Optional 1-based start line (inclusive)' }, end_line: { type: 'integer', description: 'Optional 1-based end line (inclusive)' } }, required: ['path'] } } },
+  { type: 'function', function: { name: 'ws_edit_file', description: 'Surgically edit an existing file in the workspace WITHOUT rewriting the whole file. Supports 3 modes: (1) single snippet: old_text + new_text (+ optional replace_all); (2) line range: start_line + end_line + new_text (1-based inclusive); (3) multiple changes atomically in one call: edits: [{ old_text, new_text, replace_all } or { start_line, end_line, new_text }].', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Relative file path to edit' }, old_text: { type: 'string', description: 'Exact existing text to replace (single-edit mode)' }, new_text: { type: 'string', description: 'Replacement text (single-edit or line-range mode)' }, replace_all: { type: 'boolean', description: 'Replace all occurrences instead of just the first (default false)' }, start_line: { type: 'integer', description: '1-based start line (inclusive) for line-range replacement' }, end_line: { type: 'integer', description: '1-based end line (inclusive) for line-range replacement' }, edits: { type: 'array', description: 'Multiple surgical edits to apply atomically in one call', items: { type: 'object', properties: { old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' }, start_line: { type: 'integer' }, end_line: { type: 'integer' } } } } }, required: ['path'] } } },
+  { type: 'function', function: { name: 'ws_delete_file', description: 'Delete a file or directory from the workspace.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Relative file or directory path to delete' } }, required: ['path'] } } },
+  { type: 'function', function: { name: 'ws_list_files', description: 'List all files currently in the project workspace.', parameters: { type: 'object', properties: {} } } },
+];
+const WORKSPACE_SANDBOX_TOOLS = [
+  { type: 'function', function: { name: 'ws_run_command', description: 'Run a shell command inside an isolated sandbox container mounted at the workspace root (e.g. "npm install", "npm run build", "go test ./...", "python3 main.py").', parameters: { type: 'object', properties: { command: { type: 'string', description: 'Shell command to execute in /workspace' }, image: { type: 'string', description: 'Optional container image (auto-detected from package.json/go.mod/Cargo.toml/requirements.txt if omitted)' }, timeout_secs: { type: 'integer', description: 'Timeout in seconds (5-300, default 120)' } }, required: ['command'] } } },
+  { type: 'function', function: { name: 'ws_start_server', description: 'Start a long-running dev server inside the sandbox container and expose it as a live preview iframe in cmod Studio. Make sure the server binds to 0.0.0.0 on the given port (e.g. "npm run dev -- -H 0.0.0.0 -p 3000" or "go run .").', parameters: { type: 'object', properties: { command: { type: 'string', description: 'Command to start the dev server' }, port: { type: 'integer', description: 'Port the server listens on inside the container (default 3000)' }, image: { type: 'string', description: 'Optional container image override' } }, required: ['command'] } } },
+  { type: 'function', function: { name: 'ws_stop_server', description: 'Stop the currently running dev server container for this workspace.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'ws_server_logs', description: 'Fetch recent stdout/stderr logs and status of the running dev server.', parameters: { type: 'object', properties: {} } } },
+];
+const KB_TOOLS = [
+  { type: 'function', function: { name: 'kb_search', description: 'Search the user\'s persistent Knowledge Base (indexed PDFs, tariff books, SOPs, Excel/Word/text documents) using Hybrid FTS5 + BGE-M3 RAM Vector Cache + BGE-Reranker with Indonesian-English medical synonym expansion. When doc_id is omitted, results are automatically balanced across all matching documents.', parameters: { type: 'object', properties: { query: { type: 'string', description: 'Keywords or phrase to search (e.g. "tarif kamar rawat inap kelas 1" or "CT Scan kepala")' }, doc_id: { type: 'string', description: 'Optional doc_id from kb_list_docs to restrict search to one document' }, category: { type: 'string', description: 'Optional category filter (e.g. "Tarif RS", "Master Provider", "Polis", "SOP") to avoid mixing tariff books with provider lists' }, limit: { type: 'integer', description: 'Number of passages to return, 1-20 (default 8; use 12-16 when comparing all documents)' } }, required: ['query'] } } },
+  { type: 'function', function: { name: 'kb_read_page', description: 'Read the full unbroken text of a specific page (and optional ±1 neighbor pages) of an indexed Knowledge Base document. Use this after kb_search finds a relevant page when a tariff table spans multiple chunks or continues onto the next page.', parameters: { type: 'object', properties: { doc_id: { type: 'string', description: 'Document id (e.g. kb_xxx)' }, page: { type: 'integer', description: '1-based page number to read (e.g. 4)' }, radius: { type: 'integer', description: 'Optional neighbor pages to include: 0 (only this page, default) or 1 (page-1, page, page+1)' } }, required: ['doc_id', 'page'] } } },
+  { type: 'function', function: { name: 'kb_query_table', description: 'Run a read-only SQL SELECT query against the structured SQLite table ("data") of an indexed CSV, TSV, or Excel document (such as PROVIDER.csv). ALWAYS select only needed columns (e.g. PROVIDER_CODE, SHORT_NAME, LONG_NAME, CITY) — NEVER use SELECT * on wide tables! Use this for exact lookups, matching multiple hospitals/codes, COUNT, filtering, or sorting.', parameters: { type: 'object', properties: { doc_id: { type: 'string', description: 'Document id of the CSV/TSV/Excel file (e.g. kb_xxx)' }, sql: { type: 'string', description: 'Read-only SQL SELECT query against table "data" (e.g. "SELECT PROVIDER_CODE, LONG_NAME, CITY FROM data WHERE LONG_NAME LIKE \'%SILOAM%\' LIMIT 20")' }, limit: { type: 'integer', description: 'Max rows to return, 1-200 (default 50)' } }, required: ['doc_id', 'sql'] } } },
+  { type: 'function', function: { name: 'kb_query_tariffs', description: 'Run a read-only SQL SELECT query against the unified structured hospital tariff view "tariffs(doc_id, hospital, section, code, item_name, class_name, price, page_label)" across ALL indexed Tarif RS PDFs. Ideal for analytical queries like cheapest/most expensive hospital, AVG/MIN/MAX price, or comparing all hospitals in <5ms. IMPORTANT: When comparing across many hospitals, ALWAYS aggregate with GROUP BY hospital, class_name (using MIN(price), MAX(price), ROUND(AVG(price)), COUNT(*)) and limit=200 so you get ALL hospitals in 1-3 queries instead of looping LIMIT 50!', parameters: { type: 'object', properties: { sql: { type: 'string', description: 'Read-only SQL SELECT on view "tariffs" (e.g. "SELECT hospital, class_name, MIN(price) AS min_p, MAX(price) AS max_p, ROUND(AVG(price)) AS avg_p FROM tariffs WHERE item_name LIKE \'%Kamar%\' GROUP BY hospital, class_name ORDER BY hospital, min_p LIMIT 200")' }, limit: { type: 'integer', description: 'Max rows to return, 1-200 (default 50; use 200 for cross-hospital charts/comparisons)' } }, required: ['sql'] } } },
+  { type: 'function', function: { name: 'export_excel', description: 'Generate a real downloadable Excel (.xlsx) workbook with styled headers, frozen top row, auto-fitted column widths, and formatted numbers/Rupiah. ALWAYS call this whenever the user asks to export or create an Excel file (e.g. "buatin excel", "export xlsx", "rekap ke excel").', parameters: { type: 'object', properties: { filename: { type: 'string', description: 'Output filename ending in .xlsx (e.g. "perbandingan_tarif_rs.xlsx")' }, sheets: { type: 'array', description: 'One or more worksheets', items: { type: 'object', properties: { name: { type: 'string', description: 'Worksheet tab name (max 31 chars)' }, columns: { type: 'array', items: { type: 'string' }, description: 'Column header names' }, rows: { type: 'array', items: { type: 'array', items: {} }, description: 'Array of rows (each row is an array of strings/numbers)' } }, required: ['name', 'columns', 'rows'] } } }, required: ['sheets'] } } },
+  { type: 'function', function: { name: 'kb_list_docs', description: 'List all documents currently indexed in the user\'s Knowledge Base (id, name, summary profile, SQL table schema if CSV/Excel, pages, chunks).', parameters: { type: 'object', properties: {} } } },
+];
+const KB_TOOL_NAMES = new Set(['kb_search', 'kb_read_page', 'kb_query_table', 'kb_query_tariffs', 'export_excel', 'kb_list_docs']);
+const WS_TOOL_NAMES = new Set(['ws_write_file', 'ws_read_file', 'ws_edit_file', 'ws_delete_file', 'ws_list_files', 'ws_run_command', 'ws_start_server', 'ws_stop_server', 'ws_server_logs']);
+const WEB_TOOL_NAMES = new Set(['web_search', 'web_fetch', 'generate_image', 'generate_audio', 'generate_video', 'compose_story_video', ...WS_TOOL_NAMES, ...KB_TOOL_NAMES]);
 const WEB_MAX_ROUNDS = 6;
+const KB_MAX_ROUNDS = 12;
+const WS_MAX_ROUNDS = 24;
 const web = { enabled: false, provider: null, running: new Set() };
-const imgGen = { enabled: false, model: null };
+const kbRuntime = { enabled: false, docsCount: 0, chunksCount: 0, canShare: false, docs: [] };
+const wsRuntime = { enabled: false, sandboxEnabled: false, sandboxRuntime: 'disabled' };
+const imgGen = { enabled: false, model: null, loras: [] };
 const audioGen = { enabled: false };
 const videoGen = { enabled: false };
 function webActive() { return !!prefs.webSearch && web.enabled; }
+function kbActive() { return prefs.knowledge !== false && kbRuntime.enabled && kbRuntime.docsCount > 0; }
+function wsActive() { return prefs.workspace !== false && wsRuntime.enabled; }
+function kbToolsForRequest() { return kbActive() ? KB_TOOLS : []; }
+function workspaceToolsForRequest() {
+  if (!wsActive()) return [];
+  return wsRuntime.sandboxEnabled ? [...WORKSPACE_FILE_TOOLS, ...WORKSPACE_SANDBOX_TOOLS] : WORKSPACE_FILE_TOOLS;
+}
 function imgActive() { return prefs.imageGen !== false && imgGen.enabled; }
 function audioActive() { return prefs.audioGen !== false && audioGen.enabled; }
 function videoActive() { return prefs.videoGen !== false && videoGen.enabled; }
@@ -2876,6 +3071,39 @@ $('mcp-form')?.addEventListener('submit', async (e) => {
     scheduleCtxMeter();
   } finally { btn.disabled = false; }
 });
+function setKnowledge(on, save = true) {
+  prefs.knowledge = on;
+  const chip = $('kb-chip');
+  const txt = $('kb-chip-text');
+  const pill = $('sb-kb-pill');
+  if (pill) pill.textContent = kbRuntime.docsCount > 0 ? String(kbRuntime.docsCount) : '';
+  if (chip) {
+    chip.hidden = !kbRuntime.enabled || kbRuntime.docsCount === 0;
+    chip.classList.toggle('active', kbActive());
+    chip.setAttribute('aria-pressed', String(kbActive()));
+    chip.title = kbActive()
+      ? `Knowledge Base on (${kbRuntime.docsCount} docs, ${fmtInt(kbRuntime.chunksCount)} chunks) — click to turn off`
+      : `Knowledge Base off (${kbRuntime.docsCount} docs) — click to turn on`;
+  }
+  if (txt) txt.textContent = kbRuntime.docsCount > 0 ? `Knowledge (${kbRuntime.docsCount})` : 'Knowledge';
+  if (save) savePrefs();
+}
+function setWorkspace(on, save = true) {
+  prefs.workspace = on;
+  const chip = $('ws-chip');
+  const openBtn = $('ws-open-btn');
+  if (chip) {
+    chip.hidden = !wsRuntime.enabled;
+    chip.classList.toggle('active', wsActive());
+    chip.setAttribute('aria-pressed', String(wsActive()));
+    const sb = wsRuntime.sandboxEnabled ? ` + ${wsRuntime.sandboxRuntime} sandbox` : ' (files & ZIP)';
+    chip.title = !wsRuntime.enabled
+      ? 'Virtual workspace unavailable'
+      : on ? `Workspace tools on${sb} — click to turn off` : 'Workspace tools off — click to turn on';
+  }
+  if (openBtn) openBtn.hidden = !wsRuntime.enabled;
+  if (save) savePrefs();
+}
 function setWebSearch(on, save = true) {
   prefs.webSearch = on;
   const chip = $('web-chip');
@@ -2914,6 +3142,21 @@ $('web-chip').addEventListener('click', () => {
   if (!web.enabled) { toast('Web search is not set up on the server: set CMOD_SEARXNG_URL, CMOD_BRAVE_API_KEY or CMOD_TAVILY_API_KEY', 'error'); return; }
   setWebSearch(!prefs.webSearch);
   scheduleCtxMeter();
+});
+$('kb-chip').addEventListener('click', () => {
+  if (!kbRuntime.enabled || kbRuntime.docsCount === 0) { switchTab('knowledge'); return; }
+  setKnowledge(!kbActive());
+  scheduleCtxMeter();
+});
+$('ws-chip').addEventListener('click', () => {
+  if (!wsRuntime.enabled) { toast('Virtual workspace is unavailable on this server', 'error'); return; }
+  setWorkspace(!wsActive());
+  scheduleCtxMeter();
+});
+$('ws-open-btn').addEventListener('click', () => {
+  const t = getActiveThread();
+  if (!t) return;
+  openWorkspaceArtifact(t.id);
 });
 $('img-chip').addEventListener('click', () => {
   if (!imgGen.enabled) { toast('Image generation is not configured on the server', 'error'); return; }
@@ -2955,6 +3198,15 @@ async function loadWebStatus() {
     imgGen.model = im?.model || null;
   } catch (_) { imgGen.enabled = false; }
   setImageGen(prefs.imageGen !== false, false);
+  if (imgGen.enabled) {
+    $('img-settings-box').hidden = false;
+    $('img-size-sel').value = prefs.imgSize || '';
+    $('img-lora-str').value = String(prefs.imgLoraStrength ?? 0.85);
+    $('img-neg-input').value = prefs.imgNegative || '';
+    loadImageLoras();
+  } else {
+    $('img-settings-box').hidden = true;
+  }
   try {
     const au = await studioFetch('GET', '/studio/v1/audio/status');
     audioGen.enabled = !!au?.enabled;
@@ -2965,7 +3217,65 @@ async function loadWebStatus() {
     videoGen.enabled = !!vd?.enabled;
   } catch (_) { videoGen.enabled = false; }
   setVideoGen(prefs.videoGen !== false, false);
+  try {
+    const ws = await studioFetch('GET', '/studio/v1/workspaces/status');
+    wsRuntime.enabled = !!ws?.enabled;
+    wsRuntime.sandboxEnabled = !!ws?.sandbox_enabled;
+    wsRuntime.sandboxRuntime = ws?.sandbox_runtime || 'disabled';
+  } catch (_) { wsRuntime.enabled = false; wsRuntime.sandboxEnabled = false; }
+  setWorkspace(prefs.workspace !== false, false);
+  await loadKnowledgeStatus();
   loadDefaultMcpServers();
+}
+async function loadKnowledgeStatus() {
+  try {
+    const kb = await studioFetch('GET', '/studio/v1/knowledge/status');
+    kbRuntime.enabled = !!kb?.enabled;
+    kbRuntime.docsCount = Number(kb?.docs_count || 0);
+    kbRuntime.chunksCount = Number(kb?.chunks_count || 0);
+    kbRuntime.canShare = !!kb?.can_share;
+    if (kbRuntime.enabled && kbRuntime.docsCount > 0) {
+      const ld = await studioFetch('GET', '/studio/v1/knowledge/docs');
+      kbRuntime.docs = Array.isArray(ld?.docs) ? ld.docs : [];
+    } else {
+      kbRuntime.docs = [];
+    }
+  } catch (_) { kbRuntime.enabled = false; kbRuntime.docsCount = 0; kbRuntime.docs = []; }
+  setKnowledge(prefs.knowledge !== false, false);
+}
+function kbSystemHint() {
+  const names = (kbRuntime.docs || []).slice(0, 60).map((d) => {
+    const bits = [`id=${d.id}`, `${d.units}p`];
+    if (d.category) bits.push(`Cat: ${d.category}`);
+    if (d.table_info) bits.push(`SQL: ${d.table_info}`);
+    if (d.summary) bits.push(`Profile: ${d.summary}`);
+    return `${d.name} (${bits.join('; ')})`;
+  }).join(' | ');
+  return 'You have access to the user\'s persistent Knowledge Base (Hybrid FTS5 + BGE-M3 RAM Vector + BGE-Reranker + SQLite Table Engine) via kb_search, kb_read_page, kb_query_table, and kb_list_docs. '
+    + (names ? `Indexed documents: ${names}. ` : '')
+    + 'Whenever the user asks about tariffs, prices, provider codes, procedures, policies, or any information that may live in these indexed documents, '
+    + 'ALWAYS call Knowledge Base tools immediately instead of guessing, refusing, or asking the user to specify codes manually. '
+    + 'TOOL SELECTION: '
+    + '(1) For CSV/Excel documents with an "SQL: data(...)" schema (such as PROVIDER.csv), ALWAYS call kb_query_table with ONE combined SQL SELECT using OR clauses to look up multiple hospitals/items at once (e.g. SELECT PROVIDER_CODE, SHORT_NAME, LONG_NAME, CITY FROM data WHERE LONG_NAME LIKE \'%MITRA KELUARGA%\' OR LONG_NAME LIKE \'%KASIH IBU%\' OR LONG_NAME LIKE \'%AN-NISA%\' OR LONG_NAME LIKE \'%SILOAM%\' LIMIT 100). NEVER refuse or say you cannot search one by one! '
+    + '(2) For cross-hospital price analytics or charts (cheapest/most expensive, MIN/MAX/AVG, comparing room classes / surgery / delivery across all hospitals), use kb_query_tariffs on view "tariffs(doc_id, hospital, section, code, item_name, class_name, price, page_label)". ALWAYS use GROUP BY hospital, class_name with MIN(price), MAX(price), ROUND(AVG(price)) and limit=200 so ALL hospitals come back in 1-3 queries — NEVER loop 5+ times with raw SELECT ... LIMIT 50! '
+    + '(3) For PDFs/Word/text details, use kb_search — pass category="Tarif RS" when comparing hospital tariffs so Master Provider rows are excluded (emit parallel kb_search calls when targeting specific hospitals, or one broad kb_search with limit=16). '
+    + '(4) Use kb_read_page(doc_id, page, radius=1) whenever a tariff table continues onto the next page or needs full page context. '
+    + '(5) Whenever the user asks to create/download an Excel file ("buatin excel", "export xlsx"), ALWAYS call export_excel and include the returned markdown download link in your final reply. '
+    + 'IMPORTANT: kb_search only returns top matching snippets — NEVER claim a document only has "20 rows" or does not contain an item without checking with kb_query_table or targeted kb_search! '
+    + 'In your answer, ALWAYS cite each source using the exact clickable markdown link returned by kb_search/kb_read_page, e.g. [Document Name · Page 4](/studio/v1/knowledge/docs/kb_xxx/file#page=4), so the user can click to preview that exact page.';
+}
+function workspaceSystemHint() {
+  let s = 'You have a persistent per-chat Virtual Workspace with tools (ws_write_file, ws_read_file, ws_edit_file, ws_delete_file, ws_list_files). '
+    + 'Whenever the user asks to generate a multi-file software project (such as a Next.js / React / Vue web app, Golang service, Rust crate, Python app, or any structured directory), '
+    + 'ALWAYS create the initial files inside the workspace using ws_write_file with clean relative paths (e.g. package.json, src/app/page.tsx, go.mod, cmd/server/main.go, README.md) instead of only printing snippets. '
+    + 'SURGICAL EDITS RULE: When modifying, fixing, or updating ANY existing file in the workspace, ALWAYS use ws_edit_file (using old_text/new_text, edits[] for multiple hunks in one call, or start_line/end_line) — NEVER rewrite an entire existing file with ws_write_file unless >60% of the file is changing. Call ws_read_file (which returns 1-based line numbers, and supports start_line/end_line) first if you need exact lines. '
+    + 'The user can browse every file in the Workspace Explorer and download the entire project as a .zip archive. '
+    + 'For simple single-file HTML/SVG demos, a single ```html block (and ```html-patch for subsequent edits) is still fine.';
+  if (wsRuntime.sandboxEnabled) {
+    s += ` A ${wsRuntime.sandboxRuntime} sandbox runner is ALSO active (ws_run_command, ws_start_server, ws_stop_server, ws_server_logs). `
+      + 'You can install dependencies, compile, run tests with ws_run_command, and launch a live preview dev server with ws_start_server (bind to 0.0.0.0 so the reverse proxy can reach it).';
+  }
+  return s;
 }
 function videoSystemHint() {
   return 'You can generate short videos directly using generate_video (single 2-5s silent AI motion clip) OR complete narrated multi-scene AI videos with voiceover audio using compose_story_video (15-60s MP4 with synchronized VO). '
@@ -2979,11 +3289,48 @@ function audioSystemHint() {
     + 'If the user asks to write a story/narration AND create its audio, write the clean narrative text and pass that narrative to generate_audio with a fitting English voice_style describing the tone, pacing, and mood. '
     + 'When generate_audio succeeds and returns a URL, include it in your final response as a markdown link: [Listen to audio](URL).';
 }
+async function loadImageLoras() {
+  try {
+    const r = await studioFetch('GET', '/studio/v1/images/loras');
+    imgGen.loras = Array.isArray(r?.loras) ? r.loras : [];
+  } catch (_) { imgGen.loras = []; }
+  const sel = $('img-lora-sel');
+  if (!sel) return;
+  const curVal = prefs.imgLora || '';
+  sel.replaceChildren(el('option', null, 'LoRA: None'));
+  sel.firstChild.value = '';
+  for (const name of imgGen.loras) {
+    const opt = el('option', null, name);
+    opt.value = name;
+    sel.append(opt);
+  }
+  sel.value = imgGen.loras.includes(curVal) ? curVal : '';
+}
+$('img-size-sel')?.addEventListener('change', (e) => { prefs.imgSize = e.target.value; savePrefs(); });
+$('img-lora-sel')?.addEventListener('change', (e) => { prefs.imgLora = e.target.value; savePrefs(); });
+$('img-lora-str')?.addEventListener('change', (e) => { prefs.imgLoraStrength = Math.max(-2, Math.min(2, parseFloat(e.target.value) || 0.85)); savePrefs(); });
+$('img-neg-input')?.addEventListener('change', (e) => { prefs.imgNegative = e.target.value.trim(); savePrefs(); });
+$('img-lora-refresh')?.addEventListener('click', async () => { await loadImageLoras(); toast(`Found ${imgGen.loras.length} LoRA(s)`); });
+function lastAttachedImageIn(thread) {
+  for (let i = (thread?.messages?.length || 0) - 1; i >= 0; i--) {
+    const m = thread.messages[i];
+    if (m.role === 'user' && Array.isArray(m.images) && m.images.length) {
+      const last = m.images[m.images.length - 1];
+      if (last?.dataUrl) return last.dataUrl;
+    }
+  }
+  return null;
+}
 function imageSystemHint() {
-  return 'You can generate images directly using the generate_image tool. '
-    + 'Whenever the user asks to generate, draw, create, illustrate, or design an image, ALWAYS call generate_image instead of saying you cannot generate images. '
+  let s = 'You can generate or edit images directly using the generate_image tool. '
+    + 'Whenever the user asks to generate, draw, create, illustrate, design, or edit an image, ALWAYS call generate_image instead of saying you cannot generate images. '
     + 'Expand the user\'s request into ONE detailed English visual caption (medium/style, lighting, camera/framing, concrete subjects, colors, textures, spatial layout; keep any requested text verbatim in quotes). '
+    + 'If the user attached an image and asks to edit, restyle, or change its background, pass use_attached_image=true and denoise around 0.65-0.8. '
     + 'When generate_image succeeds and returns a URL, display it in your final response using markdown: ![short alt text](URL).';
+  if (imgGen.loras.length) {
+    s += ' Available LoRAs in ComfyUI: ' + imgGen.loras.slice(0, 20).join(', ') + '.';
+  }
+  return s;
 }
 function webSystemHint() {
   const d = new Date();
@@ -3000,15 +3347,194 @@ async function execWebTool(tc, thread) {
   try {
     if (tc.name === MCP_QUERY_TOOL) return runMcpQuery(thread, args);
     if (tc.name === DOC_TOOL) return await runReadDocument(thread, args);
+    if (tc.name === 'kb_list_docs') {
+      const r = await studioFetch('GET', '/studio/v1/knowledge/docs');
+      const docs = r?.docs || [];
+      if (!docs.length) return 'Knowledge Base is empty (0 documents).';
+      return docs.map((d) => {
+        const extra = [];
+        if (d.table_info) extra.push(`SQL: ${d.table_info}`);
+        if (d.summary) extra.push(`Profile: ${d.summary}`);
+        return `- ${d.name} (id=${d.id}, ${d.kind}, ${d.units} pages, ${d.chunk_count} chunks${d.shared ? ', shared' : ''}${extra.length ? ' | ' + extra.join(' | ') : ''})`;
+      }).join('\n');
+    }
+    if (tc.name === 'kb_read_page') {
+      const r = await studioFetch('POST', '/studio/v1/knowledge/read_page', {
+        doc_id: String(args.doc_id || ''),
+        page: args.page ?? 1,
+        radius: Number(args.radius) || 0,
+      });
+      const chunks = r?.chunks || [];
+      if (!chunks.length) return `No content found for ${args.doc_id} page ${args.page}.`;
+      const full = chunks.map((h) => {
+        const pm = String(h.page_label || '').match(/(\d+)/);
+        const hash = pm ? `#page=${pm[1]}` : '';
+        const url = `/studio/v1/knowledge/docs/${h.doc_id}/file${hash}`;
+        return `### ${h.doc_name} · ${h.page_label}\nLink: [${h.doc_name} · ${h.page_label}](${url})\n${h.content}`;
+      }).join('\n\n---\n\n');
+      return full.length > 12000 ? full.slice(0, 12000) + '\n…[page truncated]' : full;
+    }
+    if (tc.name === 'kb_query_tariffs') {
+      const r = await studioFetch('POST', '/studio/v1/knowledge/query_tariffs', {
+        sql: String(args.sql || ''),
+        limit: Number(args.limit) || 50,
+      });
+      const cols = r?.columns || [];
+      const rows = r?.rows || [];
+      if (!rows.length) return 'SQL query returned 0 rows on unified tariffs table.';
+      const header = '| ' + cols.join(' | ') + ' |';
+      const sep = '| ' + cols.map(() => '---').join(' | ') + ' |';
+      const body = rows.map((row) => '| ' + row.map((v) => String(v ?? '').replace(/\|/g, '/').replace(/\n/g, ' ').slice(0, 120)).join(' | ') + ' |').join('\n');
+      const tbl = `Unified Tariffs (${rows.length} rows)\n\n${header}\n${sep}\n${body}`;
+      return tbl.length > 10000 ? tbl.slice(0, 10000) + '\n…[truncated]' : tbl;
+    }
+    if (tc.name === 'export_excel') {
+      const r = await studioFetch('POST', '/studio/v1/exports/excel', {
+        filename: args.filename ? String(args.filename) : 'export.xlsx',
+        sheets: Array.isArray(args.sheets) ? args.sheets : [],
+      });
+      return `Excel file created: [${r.filename}](${r.url}) (${r.sheets} sheet(s), ${r.rows} rows, ${fmtBytes(r.size || 0)}). Include this exact markdown download link in your answer.`;
+    }
+    if (tc.name === 'kb_query_table') {
+      const r = await studioFetch('POST', '/studio/v1/knowledge/query_table', {
+        doc_id: String(args.doc_id || ''),
+        sql: String(args.sql || ''),
+        limit: Number(args.limit) || 50,
+      });
+      const cols = r?.columns || [];
+      const rows = r?.rows || [];
+      if (!rows.length) return `SQL query returned 0 rows on ${r?.doc_name || args.doc_id} (${r?.table_info || ''}).`;
+      const header = '| ' + cols.join(' | ') + ' |';
+      const sep = '| ' + cols.map(() => '---').join(' | ') + ' |';
+      const body = rows.map((row) => '| ' + row.map((v) => String(v ?? '').replace(/\|/g, '/').replace(/\n/g, ' ').slice(0, 120)).join(' | ') + ' |').join('\n');
+      const note = r?.truncated ? `\n\n*(Showing first ${rows.length} rows; add WHERE or LIMIT for more specific results.)*` : '';
+      const tbl = `Table: ${r?.doc_name || args.doc_id} (${rows.length} rows returned)\n\n${header}\n${sep}\n${body}${note}`;
+      return tbl.length > 10000 ? tbl.slice(0, 10000) + '\n…[table output truncated — select fewer columns or add LIMIT]' : tbl;
+    }
+    if (tc.name === 'kb_search') {
+      const r = await studioFetch('POST', '/studio/v1/knowledge/search', {
+        query: String(args.query || ''),
+        doc_id: args.doc_id ? String(args.doc_id) : undefined,
+        category: args.category ? String(args.category) : undefined,
+        limit: Number(args.limit) || 8,
+      });
+      const hits = r?.hits || [];
+      if (!hits.length) return `No matching passages found in Knowledge Base for "${args.query || ''}". Try different or shorter keywords, or call kb_list_docs to check document names.`;
+      const joined = hits.map((h, i) => {
+        const pm = String(h.page_label || '').match(/(\d+)/);
+        const hash = pm ? `#page=${pm[1]}` : '';
+        const url = `/studio/v1/knowledge/docs/${h.doc_id}/file${hash}`;
+        const body = String(h.content || '').length > 1000 ? String(h.content).slice(0, 1000) + '…' : String(h.content || '');
+        return `[${i + 1}] ${h.doc_name} · ${h.page_label}\nLink: [${h.doc_name} · ${h.page_label}](${url})\n${body}`;
+      }).join('\n\n---\n\n');
+      return joined.length > 8000 ? joined.slice(0, 8000) + '\n…[truncated]' : joined;
+    }
+    if (WS_TOOL_NAMES.has(tc.name)) {
+      const wsId = encodeURIComponent(thread.id);
+      if (tc.name === 'ws_write_file') {
+        const r = await studioFetch('POST', `/studio/v1/workspaces/${wsId}/write`, { path: String(args.path || ''), content: String(args.content ?? '') });
+        refreshWorkspaceIfOpen(thread.id);
+        return `Wrote ${r.path} (${r.size} bytes)`;
+      }
+      if (tc.name === 'ws_read_file') {
+        const qs = new URLSearchParams({ path: String(args.path || ''), numbered: 'true' });
+        if (args.start_line) qs.set('start_line', String(args.start_line));
+        if (args.end_line) qs.set('end_line', String(args.end_line));
+        const r = await studioFetch('GET', `/studio/v1/workspaces/${wsId}/file?` + qs.toString());
+        const range = r.total_lines ? ` · lines ${r.start_line}-${r.end_line}/${r.total_lines}` : '';
+        return `File: ${r.path} (${r.size} bytes${range})\n\n${r.content}`;
+      }
+      if (tc.name === 'ws_edit_file') {
+        const body = { path: String(args.path || '') };
+        if (Array.isArray(args.edits) && args.edits.length) {
+          body.edits = args.edits.map((e) => ({
+            old_text: e.old_text !== undefined ? String(e.old_text) : undefined,
+            new_text: String(e.new_text ?? ''),
+            replace_all: !!e.replace_all,
+            start_line: e.start_line ? Number(e.start_line) : undefined,
+            end_line: e.end_line ? Number(e.end_line) : undefined,
+          }));
+        } else {
+          if (args.old_text !== undefined) body.old_text = String(args.old_text);
+          body.new_text = String(args.new_text ?? '');
+          body.replace_all = !!args.replace_all;
+          if (args.start_line) body.start_line = Number(args.start_line);
+          if (args.end_line) body.end_line = Number(args.end_line);
+        }
+        const r = await studioFetch('POST', `/studio/v1/workspaces/${wsId}/edit`, body);
+        refreshWorkspaceIfOpen(thread.id);
+        const delta = (r.lines_added !== undefined && r.lines_removed !== undefined)
+          ? `, +${r.lines_added}/-${r.lines_removed} lines, ${r.total_lines} total lines`
+          : '';
+        return `Edited ${r.path} (${r.replacements} replacement(s)${delta}, ${r.size} bytes)`;
+      }
+      if (tc.name === 'ws_delete_file') {
+        const r = await studioFetch('POST', `/studio/v1/workspaces/${wsId}/delete`, { path: String(args.path || '') });
+        refreshWorkspaceIfOpen(thread.id);
+        return `Deleted ${r.path}`;
+      }
+      if (tc.name === 'ws_list_files') {
+        const r = await studioFetch('GET', `/studio/v1/workspaces/${wsId}/files`);
+        const files = r.files || [];
+        if (!files.length) return 'Workspace is empty (0 files).';
+        return files.map((f) => `${f.path} (${f.size} B)`).join('\n');
+      }
+      if (tc.name === 'ws_run_command') {
+        const r = await studioFetch('POST', `/studio/v1/workspaces/${wsId}/exec`, {
+          command: String(args.command || ''),
+          image: args.image ? String(args.image) : undefined,
+          timeout_secs: args.timeout_secs ? Number(args.timeout_secs) : undefined,
+        });
+        refreshWorkspaceIfOpen(thread.id);
+        return `Command (${r.image}) exited with code ${r.exit_code}${r.timed_out ? ' (TIMED OUT)' : ''}\n`
+          + (r.stdout ? `\n--- stdout ---\n${r.stdout}` : '')
+          + (r.stderr ? `\n--- stderr ---\n${r.stderr}` : '');
+      }
+      if (tc.name === 'ws_start_server') {
+        const r = await studioFetch('POST', `/studio/v1/workspaces/${wsId}/server/start`, {
+          command: String(args.command || ''),
+          port: args.port ? Number(args.port) : 3000,
+          image: args.image ? String(args.image) : undefined,
+        });
+        if (r.running) {
+          openWorkspaceArtifact(thread.id, 'preview');
+          return `Dev server started (${r.image}, port ${r.port}).\nLive preview URL: ${r.preview_url}\nLogs:\n${r.logs || '(no output yet)'}`;
+        }
+        return `Dev server failed to stay running (${r.image}, port ${r.port}): ${r.error || 'exited'}\nLogs:\n${r.logs || '(empty)'}`;
+      }
+      if (tc.name === 'ws_stop_server') {
+        const r = await studioFetch('POST', `/studio/v1/workspaces/${wsId}/server/stop`, {});
+        refreshWorkspaceIfOpen(thread.id);
+        return r.stopped ? 'Dev server stopped.' : 'No dev server was running.';
+      }
+      if (tc.name === 'ws_server_logs') {
+        const r = await studioFetch('GET', `/studio/v1/workspaces/${wsId}/server/logs`);
+        return `Server running: ${!!r.running}${r.port ? ' (port ' + r.port + ')' : ''}\n${r.logs || '(no logs)'}`;
+      }
+    }
     if (tc.name === 'generate_image') {
+      const refDataUrl = args.use_attached_image ? lastAttachedImageIn(thread) : undefined;
+      const loraName = args.lora ? String(args.lora) : (prefs.imgLora || undefined);
+      const loraStr = args.lora_strength !== undefined && args.lora_strength !== null
+        ? Number(args.lora_strength)
+        : (loraName ? Number(prefs.imgLoraStrength ?? 0.85) : undefined);
+      const neg = args.negative_prompt ? String(args.negative_prompt) : (prefs.imgNegative || undefined);
+      const sz = args.size ? String(args.size) : (prefs.imgSize || undefined);
       const r = await studioFetch('POST', '/studio/v1/images/generate', {
         prompt: String(args.prompt || ''),
-        size: args.size ? String(args.size) : undefined,
+        negative_prompt: neg,
+        size: sz,
         steps: Number(args.steps) || undefined,
         seed: args.seed !== undefined && args.seed !== null ? Number(args.seed) : undefined,
+        cfg: args.cfg !== undefined && args.cfg !== null ? Number(args.cfg) : undefined,
+        lora: loraName,
+        lora_strength: loraStr,
+        image_url: args.image_url ? String(args.image_url) : undefined,
+        image_data_url: refDataUrl || undefined,
+        denoise: args.denoise !== undefined && args.denoise !== null ? Number(args.denoise) : undefined,
       });
       const sec = ((r.elapsed_ms || 0) / 1000).toFixed(1);
-      return `Image generated (${r.width}x${r.height}, ${sec}s, seed ${r.seed})\nURL: ${r.url}\nShow this image to the user in markdown: ![generated image](${r.url})`;
+      return `Image generated (${r.width}x${r.height}, ${sec}s, seed ${r.seed}${r.img2img ? ', img2img' : ''})\nURL: ${r.url}\nShow this image to the user in markdown: ![generated image](${r.url})`;
     }
     if (isMcpToolName(tc.name)) {
       const entry = mcpRuntime.toolMap.get(tc.name);
@@ -3074,9 +3600,11 @@ async function execWebTool(tc, thread) {
 async function runWebTools(thread, msg) {
   const v = cur(msg);
   rebuildMcpToolMap();
-  if ((!webActive() && !imgActive() && !audioActive() && !videoActive() && mcpRuntime.toolMap.size === 0 && !threadHasCondensedMcp(thread)) || v.error || v.meta === 'Stopped') return;
+  if ((!webActive() && !kbActive() && !wsActive() && !imgActive() && !audioActive() && !videoActive() && mcpRuntime.toolMap.size === 0 && !threadHasCondensedMcp(thread)) || v.error || v.meta === 'Stopped') return;
   const allowed = (name) => (
     isMcpHelperTool(name) ? true
+    : KB_TOOL_NAMES.has(name) ? kbActive()
+    : WS_TOOL_NAMES.has(name) ? wsActive()
     : name === 'generate_image' ? imgActive()
     : name === 'generate_audio' ? audioActive()
     : (name === 'generate_video' || name === 'compose_story_video') ? videoActive()
@@ -3089,18 +3617,26 @@ async function runWebTools(thread, msg) {
   for (let i = thread.messages.length - 1; i >= 0 && thread.messages[i].role !== 'user'; i--) {
     if (thread.messages[i].role === 'assistant') rounds++;
   }
-  if (rounds > WEB_MAX_ROUNDS) { toast('Built-in tools stopped after ' + WEB_MAX_ROUNDS + ' rounds', 'error'); return; }
+  const hasWs = calls.some((tc) => WS_TOOL_NAMES.has(tc.name));
+  const hasKb = calls.some((tc) => KB_TOOL_NAMES.has(tc.name));
+  const maxRounds = hasWs ? WS_MAX_ROUNDS : (hasKb ? KB_MAX_ROUNDS : WEB_MAX_ROUNDS);
+  if (rounds > maxRounds) {
+    toast('Batas ' + maxRounds + ' round tool tercapai — menyusun jawaban akhir…', 'info');
+    const notice = `[Tool round limit reached (${maxRounds} rounds). Do NOT call any more tools — immediately write your complete final answer / chart / table using all data already collected above.]`;
+    calls.forEach((tc) => submitToolResult(thread, msg, tc, notice, { forceFinal: true }));
+    return;
+  }
   const hasImg = calls.some((tc) => tc.name === 'generate_image');
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
   const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
   const hasMcp = calls.some((tc) => isMcpToolName(tc.name) || isMcpHelperTool(tc.name));
-  $('live-tps-pill').textContent = hasMcp ? 'running MCP tool…' : (hasVid ? 'generating video…' : (hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…')));
+  $('live-tps-pill').textContent = hasWs ? 'updating workspace…' : (hasKb ? 'searching knowledge…' : (hasMcp ? 'running MCP tool…' : (hasVid ? 'generating video…' : (hasAud ? 'generating audio…' : (hasImg ? 'generating image…' : 'searching the web…')))));
   calls.forEach((tc) => web.running.add(tc.id));
-  renderMessages();
+  if (getActiveThread() === thread) renderMessages();
   let results;
   try { results = await Promise.all(calls.map((tc) => execWebTool(tc, thread))); } finally { calls.forEach((tc) => web.running.delete(tc.id)); }
-  // continue only in the chat on screen (runCompletion renders into it)
-  if (state.abortCtrl || !thread.messages.includes(msg) || getActiveThread() !== thread) return;
+  // Continue in background even if the user switched to another chat session!
+  if (isThreadBusy(thread.id) || !thread.messages.includes(msg)) return;
   calls.forEach((tc, i) => submitToolResult(thread, msg, tc, results[i]));
 }
 
@@ -3342,6 +3878,8 @@ function applyRole() {
   document.querySelectorAll('.nav-item').forEach((b) => { if (ADMIN_TABS.includes(b.dataset.tab)) b.hidden = !admin; });
   const showAdminCards = !!(auth.login && auth.user && auth.user.role === 'admin');
   $('users-card').hidden = !showAdminCards;
+  const ov = $('admin-overview-card');
+  if (ov) ov.hidden = !showAdminCards;
   if ($('mcp-priv-card')) $('mcp-priv-card').hidden = !showAdminCards;
   if (!admin && ADMIN_TABS.some((t) => $('tab-' + t).classList.contains('active'))) switchTab('chat');
 }
@@ -3816,7 +4354,7 @@ $('key-new-form').addEventListener('submit', async (e) => {
 });
 async function reloadServerThreads() {
   if (store.mode === 'server') { try { await flushThreads(); } catch (_) {} }
-  if (state.abortCtrl) state.abortCtrl.abort();
+  abortAllThreads();
   await loadServerThreads();
 }
 function authHeaders(extra) {
@@ -3840,18 +4378,19 @@ function setDrawer(open) {
 $('toggle-drawer-btn').addEventListener('click', () => setDrawer($('params-drawer').classList.contains('hidden')));
 $('close-drawer-btn').addEventListener('click', () => setDrawer(false));
 
-const TABS = ['chat', 'playground', 'usage', 'monitor', 'models', 'setup', 'settings'];
+const TABS = ['chat', 'knowledge', 'playground', 'usage', 'monitor', 'models', 'setup', 'settings'];
 function switchTab(tab) {
   if (ADMIN_TABS.includes(tab) && !isAdmin()) tab = 'chat';
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === 'tab-' + tab));
   const hash = tab === 'chat' ? '' : '#' + tab;
   if (location.hash !== hash) history.replaceState(null, '', location.pathname + location.search + hash);
+  if (tab === 'knowledge') loadKnowledgeDocs();
   if (tab === 'usage') loadUsage();
   if (tab === 'models') loadModels();
   if (tab === 'setup') { renderSnippets(); if (auth.login && auth.user) loadKeys(); }
   if (tab === 'monitor') { pollStatus(); loadHardware(); }
-  if (tab === 'settings') { renderSettingsInfo(); if (!$('users-card').hidden) { loadUsers(); loadMcpPrivileges(); } }
+  if (tab === 'settings') { renderSettingsInfo(); if (!$('users-card').hidden) { loadAdminOverview(); loadUsers(); loadMcpPrivileges(); } }
   if (tab === 'playground' && !state.consoleInit) { state.consoleInit = true; setConsoleEndpoint(0); }
   if (MOBILE.matches) setSidebar(false);
 }
@@ -4145,6 +4684,11 @@ function snippetEl(text, mark) {
   }
   return span;
 }
+function activeRun(threadId = state.activeThreadId) { return state.runs.get(threadId) || null; }
+function isThreadBusy(threadId = state.activeThreadId) { return state.runs.has(threadId); }
+function anyThreadBusy() { return state.runs.size > 0; }
+function abortThread(threadId = state.activeThreadId) { state.runs.get(threadId)?.ctrl.abort(); }
+function abortAllThreads() { for (const r of state.runs.values()) r.ctrl.abort(); }
 function getActiveThread() { return state.threads.find((t) => t.id === state.activeThreadId); }
 function threadSystem(t) { return t && typeof t.system === 'string' ? t.system : prefs.defaultSystem; }
 function setThreadSystem(text) {
@@ -4170,9 +4714,9 @@ function createThread(focusInput = true) {
   saveThreads();
 }
 function selectThread(id, focus = true) {
-  if (state.abortCtrl && id !== state.activeThreadId) state.abortCtrl.abort();
   if (id !== state.activeThreadId) closeArtifact();
   state.activeThreadId = id;
+  setBusy(isThreadBusy(id));
   $('sys-input').value = threadSystem(getActiveThread());
   $('prompt-lib').value = '';
   renderThreadList();
@@ -4193,7 +4737,7 @@ function selectThread(id, focus = true) {
   }
 }
 function deleteThread(id) {
-  if (state.abortCtrl && id === state.activeThreadId) state.abortCtrl.abort();
+  abortThread(id);
   state.threads = state.threads.filter((t) => t.id !== id);
   if (!state.threads.length) { state.activeThreadId = null; createThread(false); }
   else if (state.activeThreadId === id) selectThread(sortedThreads()[0].id, false);
@@ -4252,6 +4796,7 @@ function renderThreadList() {
       const item = el('div', 'thread-item' + (t.id === state.activeThreadId ? ' active' : ''));
       item.setAttribute('role', 'button');
       item.tabIndex = 0;
+      if (isThreadBusy(t.id)) { const sp = el('span', 'stream-spin'); sp.title = 'Generating in background…'; item.append(sp); }
       if (t.pinned) { const p = el('span', 'thread-pin'); p.append(icon('pin', 'i sm')); item.append(p); }
       const title = el('span', 'thread-title', t.title || 'New Chat');
       title.title = (t.title || 'New Chat') + ' — double-click to rename';
@@ -4368,7 +4913,7 @@ $('clear-all-btn').addEventListener('click', () => {
   clearTimeout(clearArmed);
   clearArmed = null;
   btn.lastChild.textContent = 'Delete all';
-  if (state.abortCtrl) state.abortCtrl.abort();
+  abortAllThreads();
   if (store.mode === 'server') {
     studioFetch('DELETE', '/studio/v1/threads').catch((e) => toast('Server delete failed: ' + e.message, 'error'));
     store.saved.clear();
@@ -5127,11 +5672,22 @@ function genImageCard(url, alt, meta) {
   im.addEventListener('click', () => openLightbox(url));
   const bar = el('div', 'gen-img-bar');
   bar.append(el('span', null, meta || 'Generated image'));
+  const acts = el('span', null);
+  acts.style.cssText = 'display:inline-flex;align-items:center;gap:10px';
+  const regen = el('button', 'link-btn');
+  regen.style.cssText = 'display:inline-flex;align-items:center;gap:4px';
+  regen.title = 'Generate a new variation with a fresh seed';
+  regen.append(icon('refresh', 'i sm'), 'Variation');
+  regen.addEventListener('click', () => {
+    if (isThreadBusy()) { toast('Wait for the current response to finish'); return; }
+    sendText(`Generate a new variation of ${url} with a fresh random seed (keep the same concept and quality).`);
+  });
   const dl = el('a');
   dl.href = url;
   dl.download = (url.split('/').pop() || 'generated-image.png');
   dl.append(icon('download', 'i sm'), 'Download PNG');
-  bar.append(dl);
+  acts.append(regen, dl);
+  bar.append(acts);
   card.append(im, bar);
   return card;
 }
@@ -5195,6 +5751,10 @@ function appendInline(parent, text) {
         parent.append(genVideoCard(mm[2], mm[1]));
       } else if (mm && /^\/studio\/v1\/audio\/[a-zA-Z0-9._-]+\.(wav|mp3|ogg|flac)$/i.test(mm[2])) {
         parent.append(genAudioCard(mm[2], mm[1]));
+      } else if (mm && /^\/studio\/v1\/knowledge\/docs\/kb_[a-zA-Z0-9_]+\/file(?:#page=\d+)?$/i.test(mm[2])) {
+        const a = el('a'); a.href = mm[2]; a.dataset.kbLink = mm[2]; a.title = 'Klik untuk preview dokumen';
+        appendInline(a, mm[1]);
+        parent.append(a);
       } else if (mm && /^https?:\/\//i.test(mm[2])) {
         const a = el('a'); a.href = mm[2]; a.target = '_blank'; a.rel = 'noopener noreferrer';
         appendInline(a, mm[1]);
@@ -5253,27 +5813,59 @@ function mdTable(rows) {
   return wrap;
 }
 const TABLE_SEP = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
-function renderMarkdown(container, text) {
+function renderMarkdown(container, text, opts = null) {
   container.replaceChildren();
   const lines = (text || '').replace(/\r/g, '').split('\n');
   let list = null, listTag = null, para = null;
   const flushList = () => { if (list) { container.append(list); list = null; listTag = null; } };
+  const detectedFiles = [];
+  let lastNonEmpty = '';
+  let localArtifact = (opts && typeof opts.msgIdx === 'number')
+    ? resolveArtifactBefore(getActiveThread(), opts.msgIdx)
+    : null;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     const t = line.trim();
-    const fence = t.match(/^(```+|~~~+)\s*([\w+#.-]*)/);
+    const fence = t.match(/^(```+|~~~+)\s*([^\r\n]*)/);
     if (fence) {
       flushList(); para = null;
+      const info = (fence[2] || '').trim();
+      const langTok = (info.split(/[\s:]+/)[0] || '').replace(/[^a-zA-Z0-9+#.-]/g, '');
       const buf = [];
       i++;
       while (i < lines.length && !lines[i].trim().startsWith(fence[1])) { buf.push(lines[i]); i++; }
       const closed = i < lines.length;
       i++;
-      container.append(codeBlock(fence[2], buf.join('\n'), closed));
+      const code = buf.join('\n');
+      const fpath = extractFencePath(info, lastNonEmpty, code);
+      if (closed && fpath) detectedFiles.push({ path: fpath, lang: langTok, content: code });
+      if (isArtifactPatchFence(langTok, code)) {
+        if (!closed) {
+          container.append(artifactPatchCard(localArtifact?.kind || 'html', null, code, false));
+        } else if (localArtifact) {
+          const res = applyArtifactPatch(localArtifact.code, code);
+          if (res.applied > 0) {
+            localArtifact = { kind: localArtifact.kind, code: res.code };
+            container.append(artifactPatchCard(localArtifact.kind, res, code, true));
+          } else {
+            container.append(plainCodeBlock(langTok || 'patch', code, null));
+          }
+        } else {
+          container.append(plainCodeBlock(langTok || 'patch', code, null));
+        }
+      } else {
+        const pk = previewKind(langTok, code);
+        if (closed && pk && (pk === 'svg' || /<(!doctype|html|body|canvas|script)[\s>]/i.test(code))) {
+          localArtifact = { kind: pk, code };
+        }
+        container.append(codeBlock(langTok, code, closed));
+      }
+      lastNonEmpty = '';
       continue;
     }
     if (!t) { flushList(); para = null; i++; continue; }
+    lastNonEmpty = t;
     // Display math blocks: $$...$$ (single or multi-line), \[...\], or top-level \begin{align|equation|...}
     if (t.startsWith('$$')) {
       flushList(); para = null;
@@ -5414,6 +6006,15 @@ function renderMarkdown(container, text) {
     i++;
   }
   flushList();
+  const hasManifest = detectedFiles.some((f) => /^(package\.json|go\.mod|Cargo\.toml|pyproject\.toml|requirements\.txt|Dockerfile)$/i.test(f.path.split('/').pop() || ''));
+  if (detectedFiles.length >= 2 || (detectedFiles.length === 1 && hasManifest)) {
+    const dedup = new Map();
+    for (const f of detectedFiles) dedup.set(f.path, f);
+    const listFiles = [...dedup.values()];
+    if (listFiles.length >= 2 || (listFiles.length === 1 && hasManifest)) {
+      container.append(projectArtifactCard(listFiles));
+    }
+  }
 }
 
 // ═════════════════════════════ Message rendering ═════════════════════════════
@@ -5801,9 +6402,11 @@ function webActivityDom(thread, msg, calls, streaming) {
   const hasAud = calls.some((tc) => tc.name === 'generate_audio');
   const hasVid = calls.some((tc) => tc.name === 'generate_video' || tc.name === 'compose_story_video');
   const hasMcp = calls.some((tc) => isMcpToolName(tc.name) || isMcpHelperTool(tc.name));
-  sum.append(icon(hasMcp ? 'plug' : (hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search'))), 'i sm'), label, icon('chev', 'i sm chev'));
+  const hasKb = calls.some((tc) => KB_TOOL_NAMES.has(tc.name));
+  const hasWs = calls.some((tc) => WS_TOOL_NAMES.has(tc.name));
+  sum.append(icon(hasWs ? 'folder' : (hasKb ? 'db' : (hasMcp ? 'plug' : (hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search'))))), 'i sm'), label, icon('chev', 'i sm chev'));
   const list = el('div', 'web-steps');
-  let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, videos = 0, mcps = 0, reading = false, generating = false, speaking = false, filming = false, callingMcp = false;
+  let pending = 0, sources = 0, queries = 0, pages = 0, images = 0, audios = 0, videos = 0, mcps = 0, wsOps = 0, wsWrites = 0, kbOps = 0, reading = false, generating = false, speaking = false, filming = false, callingMcp = false, workingWs = false, searchingKb = false;
   for (const tc of calls) {
     let args = {};
     try { args = JSON.parse(tc.args || '{}'); } catch (_) {}
@@ -5816,9 +6419,70 @@ function webActivityDom(thread, msg, calls, streaming) {
       if (tc.name === 'generate_audio') speaking = true;
       if (tc.name === 'generate_video' || tc.name === 'compose_story_video') filming = true;
       if (isMcpToolName(tc.name)) callingMcp = true;
+      if (WS_TOOL_NAMES.has(tc.name)) workingWs = true;
+      if (KB_TOOL_NAMES.has(tc.name)) searchingKb = true;
     }
     const step = el('div', 'web-step');
-    if (tc.name === DOC_TOOL) {
+    if (KB_TOOL_NAMES.has(tc.name)) {
+      kbOps++;
+      const desc = tc.name === 'kb_search'
+        ? ('Search Knowledge: ' + (args.query || '…'))
+        : tc.name === 'kb_query_table'
+          ? ('SQL Table: ' + String(args.sql || '…').slice(0, 80))
+          : tc.name === 'kb_query_tariffs'
+            ? ('SQL Tariffs: ' + String(args.sql || '…').slice(0, 80))
+            : tc.name === 'export_excel'
+              ? ('Export Excel: ' + String(args.filename || 'export.xlsx'))
+              : tc.name === 'kb_read_page'
+                ? (`Read KB Page ${args.page ?? ''} (${args.doc_id || ''})`)
+                : 'List Knowledge documents';
+      step.append(icon('db', 'i sm'), el('span', null, desc));
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : 'done'));
+      list.append(step);
+      if (tc.name === 'kb_search' && res && !failed) {
+        const re = /Link:\s*\[([^\]]+)\]\((\/studio\/v1\/knowledge\/docs\/(kb_[a-zA-Z0-9_]+)\/file(?:#page=(\d+))?)\)/g;
+        const seen = new Set();
+        const chips = [];
+        let m;
+        while ((m = re.exec(res.content || '')) !== null) {
+          const key = m[2];
+          if (seen.has(key)) continue;
+          seen.add(key);
+          chips.push({ label: m[1], url: m[2], docId: m[3], pageNum: m[4] ? parseInt(m[4], 10) : null });
+        }
+        if (chips.length) {
+          const srcs = el('div', 'web-sources');
+          for (const ch of chips) {
+            const a = el('a');
+            a.href = ch.url;
+            a.dataset.kbLink = ch.url;
+            a.title = 'Preview ' + ch.label;
+            const parts = ch.label.split(' · ');
+            a.append(el('span', 'web-src-title', parts[0] || ch.label), el('span', 'muted', parts[1] || 'Preview'));
+            srcs.append(a);
+          }
+          list.append(srcs);
+        }
+      }
+    } else if (WS_TOOL_NAMES.has(tc.name)) {
+      wsOps++;
+      if (tc.name === 'ws_write_file' || tc.name === 'ws_edit_file') wsWrites++;
+      const ic = (tc.name === 'ws_run_command' || tc.name === 'ws_start_server' || tc.name === 'ws_stop_server' || tc.name === 'ws_server_logs') ? 'terminal' : 'file';
+      const partialPath = args.path || ((tc.args || '').match(/"path"\s*:\s*"([^"]+)"/) || [])[1] || '';
+      const streamingSize = (!res && streaming && tc.args && tc.args.length > 40) ? ` (${fmtBytes(tc.args.length)}…)` : '';
+      const desc = tc.name === 'ws_write_file' ? ('Write ' + (partialPath || '…') + streamingSize)
+        : tc.name === 'ws_edit_file' ? ('Edit ' + (partialPath || '…') + streamingSize)
+        : tc.name === 'ws_read_file' ? ('Read ' + (partialPath || '…'))
+        : tc.name === 'ws_delete_file' ? ('Delete ' + (partialPath || '…'))
+        : tc.name === 'ws_list_files' ? 'List workspace files'
+        : tc.name === 'ws_run_command' ? ('$ ' + String(args.command || '…').slice(0, 100))
+        : tc.name === 'ws_start_server' ? ('Start server: ' + String(args.command || '…').slice(0, 80))
+        : tc.name === 'ws_stop_server' ? 'Stop dev server'
+        : 'Read server logs';
+      step.append(icon(ic, 'i sm'), el('span', null, desc));
+      if (res) step.append(el('span', 'muted', failed ? 'failed' : 'done'));
+      list.append(step);
+    } else if (tc.name === DOC_TOOL) {
       mcps++;
       if (!res) callingMcp = true;
       let name = '';
@@ -5906,10 +6570,12 @@ function webActivityDom(thread, msg, calls, streaming) {
     }
   }
   const live = pending > 0 && (streaming || calls.some((tc) => web.running.has(tc.id)));
-  if (live) label.textContent = callingMcp ? 'Running MCP tool…' : (filming ? 'Generating video…' : (speaking ? 'Generating audio…' : (generating ? 'Generating image…' : (reading ? 'Reading sources…' : 'Searching the web…'))));
-  else if (pending) label.textContent = hasMcp ? 'MCP tool not run' : (hasVid ? 'Video generation not run' : (hasAud ? 'Audio generation not run' : (hasImg ? 'Image generation not run' : 'Web search not run')));
+  if (live) label.textContent = workingWs ? 'Working in workspace…' : (searchingKb ? 'Searching Knowledge Base…' : (callingMcp ? 'Running MCP tool…' : (filming ? 'Generating video…' : (speaking ? 'Generating audio…' : (generating ? 'Generating image…' : (reading ? 'Reading sources…' : 'Searching the web…'))))));
+  else if (pending) label.textContent = hasWs ? 'Workspace actions not run' : (hasKb ? 'Knowledge search not run' : (hasMcp ? 'MCP tool not run' : (hasVid ? 'Video generation not run' : (hasAud ? 'Audio generation not run' : (hasImg ? 'Image generation not run' : 'Web search not run')))));
   else {
     const parts = [];
+    if (wsOps) parts.push(wsOps + (wsOps > 1 ? ' workspace ops' : ' workspace op'));
+    if (kbOps) parts.push(kbOps + (kbOps > 1 ? ' KB searches' : ' KB search'));
     if (mcps) parts.push(mcps + (mcps > 1 ? ' MCP calls' : ' MCP call'));
     if (videos) parts.push(videos + (videos > 1 ? ' videos' : ' video'));
     if (audios) parts.push(audios + (audios > 1 ? ' audio clips' : ' audio clip'));
@@ -5917,15 +6583,18 @@ function webActivityDom(thread, msg, calls, streaming) {
     if (queries) parts.push(queries + (queries > 1 ? ' queries' : ' query'));
     if (sources) parts.push(sources + ' sources');
     if (pages) parts.push('read ' + pages + (pages > 1 ? ' pages' : ' page'));
-    const verb = mcps && !videos && !audios && !images && !queries && !pages ? 'Used MCP tools'
+    const verb = wsOps && !kbOps && !mcps && !videos && !audios && !images && !queries && !pages ? 'Workspace'
+      : (kbOps && !wsOps && !mcps && !videos && !audios && !images && !queries && !pages ? 'Searched Knowledge Base'
+      : (mcps && !videos && !audios && !images && !queries && !pages ? 'Used MCP tools'
       : (videos && !audios && !images && !queries && !pages ? 'Generated video'
       : (audios && !images && !queries && !pages ? 'Generated audio'
-      : (images && !queries && !pages ? 'Generated image' : (queries ? 'Searched the web' : 'Read the web'))));
+      : (images && !queries && !pages ? 'Generated image' : (queries ? 'Searched the web' : 'Read the web'))))));
     label.textContent = verb + (parts.length ? ' · ' + parts.join(' · ') : '');
   }
+  if (wsWrites > 0 && !pending) dataCards.push(workspaceSummaryCard(thread.id, wsWrites));
   box.classList.toggle('live', live);
   box.append(sum, list);
-  if (pending && !live && !state.abortCtrl && (webActive() || imgActive() || audioActive() || videoActive() || mcpRuntime.toolMap.size > 0)) {
+  if (pending && !live && !isThreadBusy(thread.id) && (webActive() || wsActive() || imgActive() || audioActive() || videoActive() || mcpRuntime.toolMap.size > 0)) {
     const b = el('button', 'btn sm primary');
     b.append(icon(hasMcp ? 'plug' : (hasVid ? 'video' : (hasAud ? 'volume' : (hasImg ? 'image' : 'search'))), 'i sm'), 'Run');
     b.addEventListener('click', (e) => { e.preventDefault(); runWebTools(thread, msg); });
@@ -5957,9 +6626,11 @@ function createAssistantDom(thread, msg, idx) {
   const body = el('div', 'assistant-body');
   const toolsWrap = el('div');
   toolsWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px';
+  const streamStatus = el('div', 'stream-status');
+  streamStatus.hidden = true;
   const noticeSlot = el('div');
   const actions = el('div', 'msg-actions');
-  col.append(thinkSlot, body, toolsWrap, noticeSlot, actions);
+  col.append(thinkSlot, body, toolsWrap, streamStatus, noticeSlot, actions);
   row.append(av, col);
 
   let thinkDetails = null, thinkPre = null, thinkLabel = null, wasLive = false;
@@ -6008,7 +6679,7 @@ function createAssistantDom(thread, msg, idx) {
       const pre = el('pre');
       pre.append(highlight(pretty || '{}', 'json'));
       card.append(head, pre);
-      if (!streaming && tc.id && !hasToolResult(thread, tc.id, msg) && !state.abortCtrl) {
+      if (!streaming && tc.id && !hasToolResult(thread, tc.id, msg) && !isThreadBusy(thread.id)) {
         const form = el('div', 'tool-form');
         const ta = el('textarea');
         ta.placeholder = 'Paste the result of ' + (tc.name || 'this tool') + ' (any text or JSON)…';
@@ -6074,7 +6745,7 @@ function createAssistantDom(thread, msg, idx) {
     renderThink(v, streaming);
     if (v.text !== lastText || !streaming) {
       lastText = v.text;
-      renderMarkdown(body, v.text);
+      renderMarkdown(body, v.text, { msgIdx: idx });
       if (v.error) body.style.color = 'var(--danger)'; else body.style.color = '';
     }
     body.classList.toggle('streaming', streaming && !!v.text);
@@ -6087,6 +6758,46 @@ function createAssistantDom(thread, msg, idx) {
       body.append(ty);
     }
     renderTools(v, streaming);
+    const activeRunning = (v.toolCalls || []).some((tc) => web.running.has(tc.id));
+    if (streaming || activeRunning) {
+      let label = 'Memproses…';
+      let meta = $('live-tps-pill').textContent || '';
+      if (activeRunning) {
+        const runningTc = (v.toolCalls || []).find((tc) => web.running.has(tc.id));
+        const rName = runningTc?.name || 'tool';
+        label = WS_TOOL_NAMES.has(rName) ? `Menjalankan ${rName}…` : `Menjalankan ${rName}…`;
+        meta = '';
+      } else if ((v.toolCalls || []).length) {
+        const lastTc = v.toolCalls[v.toolCalls.length - 1];
+        const pm = (lastTc?.args || '').match(/"path"\s*:\s*"([^"]+)"/);
+        const sz = lastTc?.args ? fmtBytes(lastTc.args.length) : '';
+        if (lastTc?.name === 'ws_write_file' || lastTc?.name === 'ws_edit_file') {
+          label = `Menulis ${pm ? pm[1] : 'file'}…`;
+          meta = [sz, meta].filter(Boolean).join(' · ');
+        } else {
+          label = `Menyiapkan ${lastTc?.name || 'tool'}…`;
+        }
+      } else if (v.text) {
+        const openFence = (v.text.match(/```/g) || []).length % 2 === 1;
+        if (openFence) {
+          const tail = v.text.slice(v.text.lastIndexOf('```'));
+          const langM = tail.match(/^```([^\s\n]*)/);
+          const lines = tail.split('\n').length - 1;
+          label = `Menulis kode${langM && langM[1] ? ' (' + langM[1] + ')' : ''}…`;
+          meta = [`${lines} baris`, meta].filter(Boolean).join(' · ');
+        } else {
+          label = 'Menulis jawaban…';
+        }
+      } else if (v.thinking) {
+        label = 'Berpikir…';
+      } else {
+        label = 'Menunggu respons model…';
+      }
+      streamStatus.hidden = false;
+      streamStatus.replaceChildren(el('span', 'stream-spin'), el('span', null, label), ...(meta ? [el('span', 'ss-meta', meta)] : []));
+    } else {
+      streamStatus.hidden = true;
+    }
     renderNotice(v, streaming);
     renderActions(v, streaming);
   }
@@ -6116,9 +6827,11 @@ function renderMessages() {
     $('jump-btn').classList.remove('show');
     return;
   }
+  const run = activeRun(thread.id);
   thread.messages.forEach((m, idx) => {
     const h = m.role === 'user' ? createUserDom(thread, m, idx) : m.role === 'tool' ? createToolResultDom(thread, m, idx) : createAssistantDom(thread, m, idx);
     state.handles[idx] = h;
+    if (run && run.msg === m && h.refresh) h.refresh(true);
     box.append(h.row);
   });
   state.stick = true;
@@ -6127,7 +6840,7 @@ function renderMessages() {
 
 // ═════════════════════════════ Conversation actions ═════════════════════════════
 function regenerateFrom(idx) {
-  if (state.abortCtrl) return;
+  if (isThreadBusy()) return;
   const thread = getActiveThread();
   const msg = thread?.messages[idx];
   if (!msg || msg.role !== 'assistant') return;
@@ -6138,7 +6851,7 @@ function regenerateFrom(idx) {
   runCompletion(thread, msg);
 }
 function editFrom(idx) {
-  if (state.abortCtrl) return;
+  if (isThreadBusy()) return;
   const thread = getActiveThread();
   const m = thread?.messages[idx];
   if (!m) return;
@@ -6156,7 +6869,7 @@ function editFrom(idx) {
   scheduleCtxMeter();
 }
 function deleteMessage(idx) {
-  if (state.abortCtrl) return;
+  if (isThreadBusy()) return;
   const thread = getActiveThread();
   const m = thread?.messages[idx];
   if (!m) return;
@@ -6170,8 +6883,8 @@ function deleteMessage(idx) {
   renderMessages();
   scheduleCtxMeter();
 }
-function submitToolResult(thread, assistantMsg, tc, result) {
-  if (state.abortCtrl) return;
+function submitToolResult(thread, assistantMsg, tc, result, completionOpts = {}) {
+  if (isThreadBusy(thread.id)) return;
   const idx = thread.messages.indexOf(assistantMsg);
   let insertAt = idx + 1;
   while (thread.messages[insertAt]?.role === 'tool') insertAt++;
@@ -6187,11 +6900,11 @@ function submitToolResult(thread, assistantMsg, tc, result) {
   });
   saveThreads();
   const pending = cur(assistantMsg).toolCalls.filter((t) => t.id && !hasToolResult(thread, t.id, assistantMsg));
-  if (pending.length) { renderMessages(); return; }
+  if (pending.length) { if (getActiveThread() === thread) renderMessages(); return; }
   const next = { role: 'assistant', variants: [emptyVariant()], vi: 0 };
   thread.messages.push(next);
-  renderMessages();
-  runCompletion(thread, next);
+  if (getActiveThread() === thread) renderMessages();
+  runCompletion(thread, next, completionOpts);
 }
 
 function sendText(text) {
@@ -6201,7 +6914,7 @@ function sendText(text) {
 async function sendMessage() {
   const input = $('prompt-input');
   const text = input.value.trim();
-  if ((!text && !state.pending.length) || state.abortCtrl) return;
+  if ((!text && !state.pending.length) || isThreadBusy()) return;
   if (state.pending.some((a) => a.loading)) { toast('Still reading the attached documents'); return; }
   const thread = getActiveThread();
   if (!thread) return;
@@ -6259,6 +6972,8 @@ function fullSystem(thread) {
   const own = threadSystem(thread).trim();
   if (own) s = (s ? s + '\n\n' : '') + own;
   if (webActive()) s = (s ? s + '\n\n' : '') + webSystemHint();
+  if (kbActive()) s = (s ? s + '\n\n' : '') + kbSystemHint();
+  if (wsActive()) s = (s ? s + '\n\n' : '') + workspaceSystemHint();
   if (imgActive()) s = (s ? s + '\n\n' : '') + imageSystemHint();
   if (audioActive()) s = (s ? s + '\n\n' : '') + audioSystemHint();
   if (videoActive()) s = (s ? s + '\n\n' : '') + videoSystemHint();
@@ -6294,6 +7009,39 @@ function buildApiMessages(thread, upto) {
       }
     }
   }
+  // Automatic context budget protection: compact older tool results (and proportionally trim
+  // huge parallel tool bursts if needed) so long multi-hospital KB sessions never hit context_length_exceeded.
+  const msgChars = (m) => (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length);
+  const totalChars = () => out.reduce((a, m) => a + msgChars(m), 0);
+  const SOFT_BUDGET = 200000; // ~55-65K tokens
+  const HARD_BUDGET = 260000; // ~75-85K tokens (safe headroom under 131K ctx)
+  if (totalChars() > SOFT_BUDGET) {
+    let lastUserIdx = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i].role === 'user') { lastUserIdx = i; break; }
+    }
+    // Phase 1: compact tool outputs from earlier turns (already answered by assistant).
+    for (let i = 0; i < lastUserIdx; i++) {
+      if (out[i].role === 'tool' && typeof out[i].content === 'string' && out[i].content.length > 400) {
+        out[i].content = out[i].content.slice(0, 320) + '\n…[older tool output compacted to keep context within limit]';
+      }
+    }
+    // Phase 2: if current turn still exceeds hard budget (e.g. 15+ huge parallel tool calls), trim proportionally.
+    if (totalChars() > HARD_BUDGET) {
+      const curTools = [];
+      for (let i = Math.max(0, lastUserIdx); i < out.length; i++) {
+        if (out[i].role === 'tool' && typeof out[i].content === 'string') curTools.push(out[i]);
+      }
+      if (curTools.length) {
+        const cap = Math.max(1500, Math.floor(160000 / curTools.length));
+        for (const t of curTools) {
+          if (t.content.length > cap) {
+            t.content = t.content.slice(0, cap) + '\n…[trimmed to fit context window]';
+          }
+        }
+      }
+    }
+  }
   return out;
 }
 function parseStops() {
@@ -6319,6 +7067,8 @@ function buildRequestBody(thread, upto) {
   const userTools = prefs.toolsOn && !tools.err ? tools.value : [];
   const builtIn = [
     ...(webActive() ? WEB_TOOLS : []),
+    ...kbToolsForRequest(),
+    ...workspaceToolsForRequest(),
     ...(imgActive() ? [IMAGE_TOOL] : []),
     ...(audioActive() ? [AUDIO_TOOL] : []),
     ...(videoActive() ? [VIDEO_TOOL, COMPOSE_VIDEO_TOOL] : []),
@@ -6344,41 +7094,63 @@ function setBusy(busy) {
 // Continues a reply cut at the output limit in the same message: its text goes back as the start
 // of the assistant turn (prefill) and the new tokens are appended to it.
 function continueMessage(thread, msg) {
-  if (state.abortCtrl) return;
+  if (isThreadBusy(thread.id)) return;
   if (!cur(msg).text) { sendText('Continue exactly where you left off.'); return; }
   runCompletion(thread, msg, { cont: true });
 }
 async function runCompletion(thread, msg, opts = {}) {
   const idx = thread.messages.indexOf(msg);
-  const ui = state.handles[idx];
   const v = cur(msg);
   const headers = authHeaders({ 'Content-Type': 'application/json', 'X-Cmod-Priority': prefs.lane });
-  state.abortCtrl = new AbortController();
-  setBusy(true);
-  if (mcpRuntime.loading) $('live-tps-pill').textContent = 'connecting MCP…';
+  const ctrl = new AbortController();
+  state.runs.set(thread.id, { ctrl, msg });
+  const isShown = () => getActiveThread() === thread;
+  const getUi = () => (isShown() ? state.handles[thread.messages.indexOf(msg)] : null);
+  if (isShown()) setBusy(true);
+  renderThreadList();
+  if (isShown() && mcpRuntime.loading) $('live-tps-pill').textContent = 'connecting MCP…';
   await mcpDefaultsReady();
   await retryFailedMcpDefaults();
   const reqBody = buildRequestBody(thread, idx);
+  if (opts.forceFinal) {
+    delete reqBody.tools;
+    delete reqBody.tool_choice;
+  }
   if (opts.cont) {
     reqBody.messages.push({ role: 'assistant', content: v.text });
     v.finish = null;
   }
-  $('live-tps-pill').textContent = 'waiting…';
-  state.stick = true;
-  ui.refresh(true);
-  autoScroll(true);
+  if (isShown()) {
+    $('live-tps-pill').textContent = 'waiting…';
+    state.stick = true;
+    getUi()?.refresh(true);
+    autoScroll(true);
+  }
 
   const t0 = performance.now();
   let ttft = null;
   let chunkTokens = 0;
   let usage = null;
+  let finished = false;
+  let frameId = null;
   let frameQueued = false;
-  const flush = () => { frameQueued = false; ui.refresh(true); autoScroll(); };
-  const schedule = () => { if (!frameQueued) { frameQueued = true; requestAnimationFrame(flush); } };
+  const flush = () => {
+    frameQueued = false;
+    frameId = null;
+    if (finished || !isShown()) return;
+    getUi()?.refresh(true);
+    autoScroll();
+  };
+  const schedule = () => {
+    if (!frameQueued && !finished) {
+      frameQueued = true;
+      frameId = requestAnimationFrame(flush);
+    }
+  };
   const markFirst = () => { if (ttft === null) ttft = performance.now() - t0; };
 
   try {
-    const res = await fetch('/v1/chat/completions', { method: 'POST', headers, signal: state.abortCtrl.signal, body: JSON.stringify(reqBody) });
+    const res = await fetch('/v1/chat/completions', { method: 'POST', headers, signal: ctrl.signal, body: JSON.stringify(reqBody) });
     if (!res.ok) {
       const errText = await res.text();
       let m = errText;
@@ -6430,7 +7202,7 @@ async function runCompletion(thread, msg, opts = {}) {
           chunkTokens++;
         }
         const elapsed = Math.max((performance.now() - t0) / 1000, 0.05);
-        $('live-tps-pill').textContent = (chunkTokens / elapsed).toFixed(1) + ' tok/s';
+        if (isShown()) $('live-tps-pill').textContent = (chunkTokens / elapsed).toFixed(1) + ' tok/s';
         schedule();
       }
     }
@@ -6446,23 +7218,27 @@ async function runCompletion(thread, msg, opts = {}) {
     const inTok = usage?.prompt_tokens ?? 0;
     const cachedTok = usage?.prompt_tokens_details?.cached_tokens ?? 0;
     const finalTps = (outTok / totalSec).toFixed(1);
-    $('live-tps-pill').textContent = finalTps + ' tok/s';
+    if (isShown()) $('live-tps-pill').textContent = finalTps + ' tok/s';
     v.meta = `${finalTps} tok/s · TTFT ${ttft ? Math.round(ttft) : 0} ms · in ${fmtInt(inTok)} (cached ${fmtInt(cachedTok)}) · out ${fmtInt(outTok)}`;
     if (!v.text && !v.thinking && !v.toolCalls.length) v.text = '*(empty response)*';
   } catch (err) {
     if (err.name === 'AbortError') v.meta = 'Stopped';
     else { v.text = (v.text ? v.text + '\n\n' : '') + '**Request failed** — ' + err.message; v.error = true; v.meta = 'Error'; }
   } finally {
-    state.abortCtrl = null;
-    setBusy(false);
+    finished = true;
+    if (frameId !== null) { cancelAnimationFrame(frameId); frameId = null; }
+    frameQueued = false;
+    if (state.runs.get(thread.id)?.ctrl === ctrl) state.runs.delete(thread.id);
+    setBusy(isThreadBusy());
     touchThread(thread);
     saveThreads();
     renderThreadList();
-    if (getActiveThread() === thread && state.handles[idx]) {
+    if (isShown()) {
       // Full re-render so tool-result forms and notices reflect the final state.
       renderMessages();
       if (prefs.autoPreview && !v.error && v.meta !== 'Stopped') {
-        const a = lastArtifactIn(v.text);
+        const msgIdx = thread.messages.indexOf(msg);
+        const a = lastArtifactIn(v.text, thread, msgIdx);
         if (a) openArtifact(a);
       }
     }
@@ -6472,7 +7248,7 @@ async function runCompletion(thread, msg, opts = {}) {
 }
 
 $('send-btn').addEventListener('click', sendMessage);
-$('stop-btn').addEventListener('click', () => state.abortCtrl?.abort());
+$('stop-btn').addEventListener('click', () => abortThread());
 $('prompt-input').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || e.isComposing) return;
   const mod = e.metaKey || e.ctrlKey;
@@ -6547,7 +7323,7 @@ document.addEventListener('keydown', (e) => {
   if (mod && k === '.') { e.preventDefault(); setDrawer($('params-drawer').classList.contains('hidden')); return; }
   if (e.key === 'Escape') {
     if (anyDialog) return; // native <dialog> handles Esc
-    if (state.abortCtrl) { state.abortCtrl.abort(); return; }
+    if (isThreadBusy()) { abortThread(); return; }
     if (state.artifact) { closeArtifact(); return; }
     if (!$('params-drawer').classList.contains('hidden')) { setDrawer(false); return; }
     if (MOBILE.matches) setSidebar(false);
@@ -7896,7 +8672,10 @@ function renderSettingsInfo() {
 }
 
 // ═════════════════════════════ Artifacts: live HTML / SVG preview ═════════════════════════════
-const ARTIFACT_HINT_BASE = 'When the user asks for something visual or interactive (a web page, animation, game, chart, or 3D scene), reply with ONE complete, self-contained HTML file in a single ```html code block; the chat renders it as a live preview. Inline all CSS and JavaScript. Prefer procedural textures over external images. Make the page fill the window and handle resizing.';
+const ARTIFACT_HINT_BASE = 'When the user asks for something visual or interactive (a web page, animation, game, chart, or 3D scene), reply with ONE complete, self-contained HTML file in a single ```html code block; the chat renders it as a live preview. Inline all CSS and JavaScript. Prefer procedural textures over external images. Make the page fill the window and handle resizing. '
+  + 'SURGICAL ARTIFACT EDITS: When the user asks to modify, fix, restyle, or add a feature to an HTML/SVG artifact already present earlier in this conversation, DO NOT rewrite the entire file! Instead, output a compact ```html-patch (or ```svg-patch) block with one or more SEARCH/REPLACE hunks using exact lines from the latest version:\n'
+  + '```html-patch\n<<<<<<< SEARCH\nexact existing lines (include 1-3 lines of context)\n=======\nreplacement lines\n>>>>>>> REPLACE\n```\n'
+  + 'The chat UI automatically patches the previous artifact and updates the live preview. Only output a full ```html block when creating a brand-new page or rewriting >60% of it.';
 // The preview runtime provides these libraries (served offline by cmod-studio, or from the CDN
 // when the server has no studio routes), so the model needn't load them itself.
 function artifactHint() {
@@ -7959,16 +8738,158 @@ function artifactTitle(kind, code) {
   if (m && m[1].trim()) return m[1].trim();
   return kind === 'svg' ? 'SVG image' : 'HTML page';
 }
-function lastArtifactIn(text) {
-  const re = /```[ \t]*([\w+#.-]*)[ \t]*\n([\s\S]*?)\n[ \t]*```/g;
-  let m, found = null;
-  while ((m = re.exec(text || '')) !== null) {
-    const kind = previewKind(m[1], m[2]);
-    if (!kind) continue;
-    // Only auto-open things that are meant to run: full pages, canvases, scripts, or SVG.
-    if (kind === 'svg' || /<(!doctype|html|body|canvas|script)[\s>]/i.test(m[2])) found = { kind, code: m[2] };
+function isArtifactPatchFence(lang, code) {
+  const l = (lang || '').toLowerCase();
+  if (l === 'html-patch' || l === 'svg-patch' || l === 'artifact-patch') return true;
+  if ((l === 'patch' || l === 'diff' || !l) && /<{4,}\s*SEARCH\b[\s\S]*?={4,}\s*\n[\s\S]*?>{4,}\s*REPLACE/i.test(code || '')) {
+    return true;
   }
-  return found;
+  return false;
+}
+function parseArtifactPatchHunks(patchText) {
+  const hunks = [];
+  const src = String(patchText || '').replace(/\r\n/g, '\n');
+  const re = /<{4,}[ \t]*SEARCH[^\n]*\n([\s\S]*?)\n={4,}[ \t]*\n([\s\S]*?)\n>{4,}[ \t]*REPLACE/gi;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    hunks.push({ search: m[1], replace: m[2] });
+  }
+  return hunks;
+}
+function applyArtifactPatch(baseCode, patchText) {
+  let code = String(baseCode || '').replace(/\r\n/g, '\n');
+  const hunks = parseArtifactPatchHunks(patchText);
+  let applied = 0, failed = 0, added = 0, removed = 0;
+  for (const h of hunks) {
+    if (!h.search) { failed++; continue; }
+    const idx = code.indexOf(h.search);
+    if (idx !== -1) {
+      code = code.slice(0, idx) + h.replace + code.slice(idx + h.search.length);
+      applied++;
+      removed += h.search.split('\n').length;
+      added += h.replace ? h.replace.split('\n').length : 0;
+      continue;
+    }
+    // Fallback: line-trimmed sequence match (tolerates minor indentation drift)
+    const baseLines = code.split('\n');
+    const searchLines = h.search.split('\n').map((l) => l.trim());
+    let matchStart = -1;
+    for (let i = 0; i <= baseLines.length - searchLines.length; i++) {
+      let ok = true;
+      for (let j = 0; j < searchLines.length; j++) {
+        if (baseLines[i + j].trim() !== searchLines[j]) { ok = false; break; }
+      }
+      if (ok) { matchStart = i; break; }
+    }
+    if (matchStart !== -1) {
+      const replLines = h.replace ? h.replace.split('\n') : [];
+      baseLines.splice(matchStart, searchLines.length, ...replLines);
+      code = baseLines.join('\n');
+      applied++;
+      removed += searchLines.length;
+      added += replLines.length;
+    } else {
+      failed++;
+    }
+  }
+  return { code, applied, failed, added, removed };
+}
+function scanTextForArtifact(text, current) {
+  const re = /```[ \t]*([\w+#.-]*)[ \t]*\n([\s\S]*?)\n[ \t]*```/g;
+  let m, curArt = current;
+  let foundInThis = null;
+  while ((m = re.exec(text || '')) !== null) {
+    const lang = m[1], body = m[2];
+    if (isArtifactPatchFence(lang, body)) {
+      if (curArt) {
+        const res = applyArtifactPatch(curArt.code, body);
+        if (res.applied > 0) {
+          curArt = { kind: curArt.kind, code: res.code };
+          foundInThis = curArt;
+        }
+      }
+      continue;
+    }
+    const kind = previewKind(lang, body);
+    if (!kind) continue;
+    if (kind === 'svg' || /<(!doctype|html|body|canvas|script)[\s>]/i.test(body)) {
+      curArt = { kind, code: body };
+      foundInThis = curArt;
+    }
+  }
+  return { current: curArt, foundInThis };
+}
+function resolveArtifactBefore(thread, msgIdx) {
+  if (!thread || !Array.isArray(thread.messages)) return null;
+  let curArt = null;
+  const limit = Math.min(msgIdx, thread.messages.length);
+  for (let i = 0; i < limit; i++) {
+    const m = thread.messages[i];
+    if (!m || m.role !== 'assistant') continue;
+    const v = cur(m);
+    if (!v || !v.text) continue;
+    curArt = scanTextForArtifact(v.text, curArt).current;
+  }
+  return curArt;
+}
+function lastArtifactIn(text, thread = null, msgIdx = -1) {
+  const base = (thread && msgIdx >= 0) ? resolveArtifactBefore(thread, msgIdx) : null;
+  return scanTextForArtifact(text, base).foundInThis;
+}
+function artifactPatchCard(kind, res, patchText, closed) {
+  const wrap = el('div', 'artifact-wrap');
+  const card = el('div', 'artifact-card');
+  const code = res ? res.code : patchText;
+  const h = hashStr(code);
+  card.dataset.h = h;
+  if (closed && state.artifact && state.artifact.h === h) card.classList.add('active');
+  const ico = el('span', 'ac-ico');
+  ico.append(icon(kind === 'svg' ? 'image' : 'layout'));
+  const main = el('div', 'ac-main');
+  if (!closed || !res) {
+    const pLines = patchText.split('\n').length;
+    main.append(
+      el('div', 'ac-title', kind === 'svg' ? 'SVG image (patching)' : 'HTML page (patching)'),
+      el('div', 'ac-sub live', `Patching… ${pLines} lines`),
+    );
+  } else {
+    const totalLines = res.code.split('\n').length;
+    const warn = res.failed ? ` · ${res.failed} unmatched` : '';
+    main.append(
+      el('div', 'ac-title', artifactTitle(kind, res.code)),
+      el('div', 'ac-sub', `Patched · ${res.applied} edit${res.applied > 1 ? 's' : ''} (+${res.added}/-${res.removed}) · ${totalLines} lines${warn} · click to preview`),
+    );
+  }
+  card.append(ico, main);
+  let patchEl = null;
+  let codeEl = null;
+  const patchBtn = el('button', 'btn sm');
+  patchBtn.append(icon('code', 'i sm'), el('span', 'lbl', 'Patch'));
+  patchBtn.addEventListener('click', () => {
+    if (codeEl) { codeEl.remove(); codeEl = null; }
+    if (patchEl) { patchEl.remove(); patchEl = null; return; }
+    patchEl = plainCodeBlock('diff', patchText, null);
+    wrap.append(patchEl);
+  });
+  card.append(patchBtn);
+  if (closed && res) {
+    const codeBtn = el('button', 'btn sm');
+    codeBtn.append(icon('code', 'i sm'), el('span', 'lbl', 'Full'));
+    codeBtn.addEventListener('click', () => {
+      if (patchEl) { patchEl.remove(); patchEl = null; }
+      if (codeEl) { codeEl.remove(); codeEl = null; return; }
+      codeEl = plainCodeBlock(kind, res.code, null);
+      wrap.append(codeEl);
+    });
+    card.append(codeBtn);
+    const pv = el('button', 'btn sm primary');
+    pv.append(icon('eye', 'i sm'), 'Preview');
+    pv.addEventListener('click', () => openArtifact({ kind, code: res.code }));
+    main.addEventListener('click', () => openArtifact({ kind, code: res.code }));
+    card.append(pv);
+  }
+  wrap.append(card);
+  return wrap;
 }
 function artifactCard(kind, lang, code, closed) {
   const wrap = el('div', 'artifact-wrap');
@@ -8041,13 +8962,28 @@ function isDocLink(href) {
 function docNameOf(url) {
   try { return decodeURIComponent(new URL(url).pathname.split('/').pop()) || url; } catch (_) { return url; }
 }
-function setArtifactMode(doc) {
-  $('artifact-tabs').hidden = doc;
-  $('artifact-copy').title = doc ? 'Copy link' : 'Copy code';
-  $('artifact-frame').hidden = doc;
+function setArtifactMode(mode) {
+  // mode: 'html' | 'doc' | 'workspace' | 'project'
+  const isHtml = mode === 'html';
+  const isDoc = mode === 'doc';
+  const isWs = mode === 'workspace' || mode === 'project';
+  $('artifact-tabs').hidden = !isHtml;
+  $('artifact-ws-tabs').hidden = !isWs;
+  if (isWs) {
+    const pvBtn = $('artifact-ws-tabs').querySelector('[data-v="preview"]');
+    const tmBtn = $('artifact-ws-tabs').querySelector('[data-v="terminal"]');
+    if (pvBtn) pvBtn.hidden = mode !== 'workspace' || !wsRuntime.sandboxEnabled;
+    if (tmBtn) tmBtn.hidden = mode !== 'workspace' || !wsRuntime.sandboxEnabled;
+  }
+  $('artifact-copy').title = isDoc ? 'Copy link' : (isWs ? 'Copy active file' : 'Copy code');
+  $('artifact-download').title = isWs ? 'Download project (.zip)' : 'Download file';
+  $('artifact-frame').hidden = !isHtml;
+  $('artifact-pv-bar').hidden = true;
   $('artifact-code').hidden = true;
-  $('artifact-doc').hidden = !doc;
-  if (doc) $('artifact-errors').hidden = true;
+  $('artifact-doc').hidden = !isDoc;
+  $('artifact-ws').hidden = !isWs;
+  $('artifact-term').hidden = true;
+  if (!isHtml) $('artifact-errors').hidden = true;
 }
 function releaseDocPreview() {
   const a = state.artifact;
@@ -8061,7 +8997,7 @@ function openDocPreview(url) {
   state.artifactToken = null;
   $('artifact-frame').removeAttribute('srcdoc');
   $('artifact-frame').src = 'about:blank';
-  setArtifactMode(true);
+  setArtifactMode('doc');
   $('artifact-title').textContent = a.title;
   $('artifact-meta').textContent = 'loading…';
   $('artifact-panel').classList.remove('hidden');
@@ -8111,16 +9047,104 @@ async function loadDocPreview(a) {
 $('messages').addEventListener('click', (e) => {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   const link = e.target.closest && e.target.closest('a[href]');
-  if (!link || link.hasAttribute('download') || !isDocLink(link.href)) return;
+  if (!link || link.hasAttribute('download')) return;
+  const rawHref = link.getAttribute('href') || '';
+  const kbMatch = rawHref.match(/^\/studio\/v1\/knowledge\/docs\/(kb_[a-zA-Z0-9_]+)\/file(?:#page=(\d+))?$/i);
+  if (kbMatch) {
+    e.preventDefault();
+    const label = (link.textContent || '').trim();
+    const docName = label.split(' · ')[0] || kbMatch[1];
+    const pageNum = kbMatch[2] ? parseInt(kbMatch[2], 10) : null;
+    openKbPreview(kbMatch[1], docName, pageNum);
+    return;
+  }
+  if (!isDocLink(link.href)) return;
   e.preventDefault();
   openDocPreview(link.href);
 });
+function openKbPreview(docId, docName, pageNum) {
+  releaseDocPreview();
+  const title = docName + (pageNum ? ` · Hal. ${pageNum}` : '');
+  const a = { kind: 'doc', kbDocId: docId, kbPage: pageNum, url: `/studio/v1/knowledge/docs/${docId}/file${pageNum ? '#page=' + pageNum : ''}`, title, h: 'kb:' + docId + ':' + (pageNum || ''), code: '' };
+  state.artifact = a;
+  state.artifactToken = null;
+  $('artifact-frame').removeAttribute('srcdoc');
+  $('artifact-frame').src = 'about:blank';
+  setArtifactMode('doc');
+  $('artifact-title').textContent = a.title;
+  $('artifact-meta').textContent = 'loading…';
+  $('artifact-panel').classList.remove('hidden');
+  if (window.innerWidth < 1280) setDrawer(false);
+  document.querySelectorAll('.artifact-card.active').forEach((c) => c.classList.remove('active'));
+  loadKbPreview(a);
+}
+async function loadKbPreview(a) {
+  const box = $('artifact-doc');
+  box.replaceChildren(el('div', 'doc-msg muted', 'Memuat dokumen…'));
+  try {
+    const r = await fetch(`/studio/v1/knowledge/docs/${encodeURIComponent(a.kbDocId)}/file`, { method: 'GET', headers: authHeaders() });
+    if (r.ok) {
+      const type = (r.headers.get('content-type') || '').split(';')[0].trim();
+      const blob = new Blob([await r.arrayBuffer()], { type });
+      if (state.artifact !== a) return;
+      if (a.blobUrl) URL.revokeObjectURL(a.blobUrl);
+      a.blobUrl = URL.createObjectURL(blob);
+      a.mime = type;
+      $('artifact-meta').textContent = (type === 'application/pdf' ? 'PDF' : type.toUpperCase()) + (a.kbPage ? ` · Hal. ${a.kbPage}` : '') + ' · ' + fmtBytes(blob.size);
+      if (type === 'application/pdf') {
+        const f = el('iframe');
+        f.title = a.title;
+        f.src = a.blobUrl + (a.kbPage ? `#page=${a.kbPage}&view=FitH` : '#view=FitH');
+        box.replaceChildren(f);
+        return;
+      }
+      if (/^image\//.test(type)) {
+        const img = el('img');
+        img.alt = a.title;
+        img.src = a.blobUrl;
+        box.replaceChildren(img);
+        return;
+      }
+      const txt = await blob.text();
+      const pre = el('pre', 'artifact-code', txt);
+      pre.style.whiteSpace = 'pre-wrap';
+      box.replaceChildren(pre);
+      return;
+    }
+    // Fallback for older KB docs uploaded before original file storage: show indexed text chunks.
+    const qs = a.kbPage ? `?page=${encodeURIComponent('Page ' + a.kbPage)}` : '';
+    const cr = await studioFetch('GET', `/studio/v1/knowledge/docs/${encodeURIComponent(a.kbDocId)}/chunks${qs}`);
+    if (state.artifact !== a) return;
+    let chunks = cr?.chunks || [];
+    if (!chunks.length && a.kbPage) {
+      const crAll = await studioFetch('GET', `/studio/v1/knowledge/docs/${encodeURIComponent(a.kbDocId)}/chunks`);
+      chunks = crAll?.chunks || [];
+    }
+    $('artifact-meta').textContent = `${cr?.doc?.kind || 'Doc'} · ${chunks.length} chunks (text preview)`;
+    const wrap = el('div', 'doc-msg');
+    wrap.append(el('div', 'muted', 'Preview teks terindeks (upload ulang dokumen jika ingin preview PDF asli per halaman):'));
+    for (const ch of chunks) {
+      const card = el('div', 'tool-card');
+      const hd = el('div', 'tool-head');
+      hd.append(icon('file', 'i sm'), el('span', null, ch.page_label || 'Section'));
+      const pre = el('pre', null, ch.content);
+      pre.style.whiteSpace = 'pre-wrap';
+      card.append(hd, pre);
+      wrap.append(card);
+    }
+    box.replaceChildren(wrap);
+  } catch (e) {
+    if (state.artifact !== a) return;
+    $('artifact-meta').textContent = 'preview failed';
+    box.replaceChildren(el('div', 'doc-msg', 'Gagal memuat preview dokumen: ' + e.message));
+  }
+}
 function openArtifact(a) {
   a.h = hashStr(a.code);
   a.title = artifactTitle(a.kind, a.code);
   releaseDocPreview();
   state.artifact = a;
-  setArtifactMode(false);
+  setArtifactMode('html');
   $('artifact-title').textContent = a.title;
   $('artifact-meta').textContent = `${a.kind} · ${a.code.split('\n').length} lines · sandboxed`;
   $('artifact-panel').classList.remove('hidden');
@@ -8132,7 +9156,9 @@ function openArtifact(a) {
 function loadArtifact() {
   const a = state.artifact;
   if (!a) return;
-  if (a.kind === 'doc') { loadDocPreview(a); return; }
+  if (a.kind === 'doc') { if (a.kbDocId) loadKbPreview(a); else loadDocPreview(a); return; }
+  if (a.kind === 'workspace') { loadWorkspaceArtifact(a); return; }
+  if (a.kind === 'project') { renderWsExplorer(a); return; }
   state.artifactToken = Math.random().toString(36).slice(2) + Date.now().toString(36);
   state.artifactErrors = [];
   renderArtifactErrors();
@@ -8144,6 +9170,8 @@ function closeArtifact() {
   state.artifact = null;
   state.artifactToken = null;
   $('artifact-panel').classList.add('hidden');
+  $('artifact-ws').replaceChildren();
+  $('artifact-term').replaceChildren();
   // Stop any running animation / audio in the old document.
   $('artifact-frame').removeAttribute('srcdoc');
   $('artifact-frame').src = 'about:blank';
@@ -8169,7 +9197,7 @@ function renderArtifactErrors() {
   const fix = el('button', 'btn sm');
   fix.append(icon('refresh', 'i sm'), 'Ask model to fix');
   fix.addEventListener('click', () => {
-    if (state.abortCtrl) { toast('Wait for the current response to finish'); return; }
+    if (isThreadBusy()) { toast('Wait for the current response to finish'); return; }
     const list = errs.join('\n');
     switchTab('chat');
     sendText('The HTML preview fails with ' + (errs.length > 1 ? 'these errors' : 'this error') + ':\n\n```\n' + list + '\n```\n\nPlease fix it and reply with the complete corrected file in a single ```html block.');
@@ -8191,9 +9219,21 @@ window.addEventListener('message', (e) => {
   }
 });
 segBind('artifact-tabs', 'v', setArtifactTab);
+segBind('artifact-ws-tabs', 'v', setWsArtifactTab);
 $('artifact-reload').addEventListener('click', loadArtifact);
 $('artifact-close').addEventListener('click', closeArtifact);
-$('artifact-copy').addEventListener('click', () => state.artifact && copyText(state.artifact.kind === 'doc' ? state.artifact.url : state.artifact.code, $('artifact-copy')));
+$('artifact-copy').addEventListener('click', () => {
+  const a = state.artifact;
+  if (!a) return;
+  if (a.kind === 'doc') { copyText(a.url, $('artifact-copy')); return; }
+  if (a.kind === 'workspace' || a.kind === 'project') {
+    const content = a.activeContent ?? '';
+    if (!content) { toast('Select a file first'); return; }
+    copyText(content, $('artifact-copy'));
+    return;
+  }
+  copyText(a.code, $('artifact-copy'));
+});
 $('artifact-download').addEventListener('click', () => {
   const a = state.artifact;
   if (!a) return;
@@ -8205,12 +9245,38 @@ $('artifact-download').addEventListener('click', () => {
     x.click();
     return;
   }
+  if (a.kind === 'workspace') { downloadWorkspaceZip(a.wsId); return; }
+  if (a.kind === 'project') { downloadBundleZip(a.title, a.files); return; }
   download(safeName(a.title) + (a.kind === 'svg' ? '.svg' : '.html'), a.code, a.kind === 'svg' ? 'image/svg+xml' : 'text/html');
 });
 $('artifact-open').addEventListener('click', () => {
   const a = state.artifact;
   if (!a) return;
   if (a.kind === 'doc') { window.open(a.blobUrl || a.url, '_blank', 'noopener'); return; }
+  if (a.kind === 'workspace') {
+    if (a.server?.running && a.server?.preview_url) { window.open(wsPreviewUrl(a), '_blank', 'noopener'); return; }
+    if (a.activePath && /\.(html?|svg)$/i.test(a.activePath) && a.activeContent) {
+      const k = /\.svg$/i.test(a.activePath) ? 'svg' : 'html';
+      openHtmlInNewTab({ kind: k, title: a.activePath, code: a.activeContent });
+      return;
+    }
+    toast(wsRuntime.sandboxEnabled
+      ? 'Start a dev server in Terminal first to open live preview'
+      : 'Docker/Podman belum terpasang di server untuk menjalankan dev server. Gunakan Download (.zip) untuk jalankan project secara lokal.');
+    return;
+  }
+  if (a.kind === 'project') {
+    if (a.activePath && /\.(html?|svg)$/i.test(a.activePath) && a.activeContent) {
+      const k = /\.svg$/i.test(a.activePath) ? 'svg' : 'html';
+      openHtmlInNewTab({ kind: k, title: a.activePath, code: a.activeContent });
+      return;
+    }
+    downloadBundleZip(a.title, a.files);
+    return;
+  }
+  openHtmlInNewTab(a);
+});
+function openHtmlInNewTab(a) {
   // The new tab hosts only our wrapper; the model's code still runs inside a sandboxed
   // (opaque-origin) iframe, so it cannot reach this app's storage or API key.
   const esc = (t) => t.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -8222,7 +9288,7 @@ $('artifact-open').addEventListener('click', () => {
   const url = URL.createObjectURL(new Blob([wrapper], { type: 'text/html' }));
   window.open(url, '_blank', 'noopener');
   setTimeout(() => URL.revokeObjectURL(url), 60000);
-});
+}
 (function initArtifactResizer() {
   const r = $('artifact-resizer');
   const panel = $('artifact-panel');
@@ -8251,6 +9317,893 @@ loadPrefs();
 loadApiKey();
 applyTheme(currentTheme());
 applyAppearance();
+// ═════════════════════════════ Virtual Workspace & Multi-file Project Artifacts ═════════════════════════════
+function looksLikeRelPath(s) {
+  if (!s) return false;
+  const p = s.trim().replace(/^['"`]|['"`]$/g, '').replace(/^\.\//, '');
+  if (!p || p.length > 180 || p.startsWith('/') || p.includes('..') || /\s/.test(p) || /^https?:\/\//i.test(p)) return false;
+  if (/^(Dockerfile|Makefile|LICENSE|README|Procfile|\.gitignore|\.env\.example)$/i.test(p)) return true;
+  return /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*\.[a-zA-Z0-9]{1,12}$/.test(p);
+}
+function cleanRelPath(s) {
+  return s.trim().replace(/^['"`]|['"`]$/g, '').replace(/^\.\//, '').replace(/\\/g, '/');
+}
+function extractFencePath(info, prevLine, code) {
+  // 1) Fence info: ```tsx path="src/app/page.tsx", ```go:cmd/main.go, ```ts src/index.ts
+  if (info) {
+    const kv = info.match(/(?:path|file|filename|title)\s*=\s*["']?([^\s"']+)["']?/i);
+    if (kv && looksLikeRelPath(kv[1])) return cleanRelPath(kv[1]);
+    const colon = info.match(/^[\w+#.-]+:([^\s]+)$/);
+    if (colon && looksLikeRelPath(colon[1])) return cleanRelPath(colon[1]);
+    const parts = info.split(/\s+/).slice(1);
+    for (const part of parts) {
+      if (looksLikeRelPath(part)) return cleanRelPath(part);
+    }
+  }
+  // 2) Preceding heading / bold / inline code: ### src/app/page.tsx, **go.mod**, `cmd/api/main.go`
+  if (prevLine) {
+    const stripped = prevLine
+      .replace(/^#+\s*/, '')
+      .replace(/^(?:file|path)\s*:\s*/i, '')
+      .replace(/^\d+\.\s*/, '')
+      .replace(/^[-*]\s*/, '')
+      .replace(/^\*\*|\*\*$/g, '')
+      .replace(/^`|`$/g, '')
+      .replace(/:$/, '')
+      .trim();
+    if (looksLikeRelPath(stripped)) return cleanRelPath(stripped);
+    const bt = prevLine.match(/`([^`\s]+)`/);
+    if (bt && looksLikeRelPath(bt[1])) return cleanRelPath(bt[1]);
+  }
+  // 3) First-line comment: // src/app/page.tsx, # app/main.py, <!-- index.html -->
+  const first = (code || '').split('\n', 1)[0]?.trim() || '';
+  const cm = first.match(/^(?:\/\/|#|<!--|\/\*)\s*(?:file\s*:\s*)?([^\s*<>]+?)(?:\s*(?:-->|\*\/))?$/i);
+  if (cm && looksLikeRelPath(cm[1])) return cleanRelPath(cm[1]);
+  return null;
+}
+function detectProjectName(files) {
+  const names = files.map((f) => f.path);
+  const pkg = files.find((f) => f.path === 'package.json');
+  if (pkg?.content) {
+    try { const j = JSON.parse(pkg.content); if (j.name) return String(j.name); } catch (_) {}
+  }
+  const gomod = files.find((f) => f.path === 'go.mod');
+  if (gomod?.content) {
+    const m = gomod.content.match(/^module\s+(\S+)/m);
+    if (m) return m[1].split('/').pop() || 'go-project';
+  }
+  if (names.some((n) => /next\.config/i.test(n))) return 'nextjs-app';
+  if (names.some((n) => n === 'package.json')) return 'node-project';
+  if (names.some((n) => n === 'go.mod' || n.endsWith('.go'))) return 'go-project';
+  if (names.some((n) => n === 'Cargo.toml')) return 'rust-project';
+  if (names.some((n) => n === 'requirements.txt' || n === 'pyproject.toml')) return 'python-project';
+  return 'project';
+}
+function langFromPath(path) {
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  const map = { ts: 'ts', tsx: 'tsx', js: 'js', jsx: 'jsx', mjs: 'js', cjs: 'js', go: 'go', rs: 'rust', py: 'python', json: 'json', md: 'markdown', html: 'html', htm: 'html', css: 'css', scss: 'css', yml: 'yaml', yaml: 'yaml', toml: 'toml', sh: 'bash', sql: 'sql', xml: 'xml', svg: 'xml' };
+  return map[ext] || '';
+}
+async function downloadZipResponse(res, fallbackName) {
+  if (!res.ok) {
+    let m = 'HTTP ' + res.status;
+    try { const j = await res.json(); m = j.error?.message || m; } catch (_) {}
+    throw new Error(m);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get('content-disposition') || '';
+  const m = disp.match(/filename="([^"]+)"/i);
+  const fname = (m && m[1]) || fallbackName;
+  const url = URL.createObjectURL(blob);
+  const a = el('a');
+  a.href = url;
+  a.download = fname;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+async function downloadWorkspaceZip(wsId) {
+  try {
+    const res = await fetch(`/studio/v1/workspaces/${encodeURIComponent(wsId)}/zip`, { method: 'GET', headers: authHeaders() });
+    await downloadZipResponse(res, `workspace-${wsId}.zip`);
+    toast('Downloaded project .zip');
+  } catch (e) { toast('Download failed: ' + e.message, 'error'); }
+}
+async function downloadBundleZip(name, files) {
+  try {
+    const res = await fetch('/studio/v1/workspaces/bundle-zip', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ name, files: files.map((f) => ({ path: f.path, content: f.content })) }),
+    });
+    await downloadZipResponse(res, safeName(name || 'project') + '.zip');
+    toast('Downloaded project .zip');
+  } catch (e) { toast('Download failed: ' + e.message, 'error'); }
+}
+function projectArtifactCard(files) {
+  const title = detectProjectName(files);
+  const card = el('div', 'artifact-card project-card');
+  const ico = el('span', 'ac-ico');
+  ico.append(icon('folder'));
+  const main = el('div', 'ac-main');
+  main.append(
+    el('div', 'ac-title', title),
+    el('div', 'ac-sub', `${files.length} files · project artifact`),
+  );
+  main.addEventListener('click', () => openProjectArtifact(title, files));
+  const acts = el('div', 'pc-actions');
+  const browse = el('button', 'btn sm primary');
+  browse.append(icon('folder', 'i sm'), 'Browse Files');
+  browse.addEventListener('click', () => openProjectArtifact(title, files));
+  const zipBtn = el('button', 'btn sm');
+  zipBtn.append(icon('download', 'i sm'), 'Download .zip');
+  zipBtn.addEventListener('click', () => downloadBundleZip(title, files));
+  acts.append(browse, zipBtn);
+  if (wsRuntime.enabled) {
+    const saveBtn = el('button', 'btn sm');
+    saveBtn.append(icon('terminal', 'i sm'), 'Save to Workspace');
+    saveBtn.addEventListener('click', async () => {
+      const t = getActiveThread();
+      if (!t) return;
+      saveBtn.disabled = true;
+      try {
+        await studioFetch('POST', `/studio/v1/workspaces/${encodeURIComponent(t.id)}/write_batch`, {
+          files: files.map((f) => ({ path: f.path, content: f.content })),
+        });
+        toast(`Saved ${files.length} files to workspace`);
+        openWorkspaceArtifact(t.id, 'files');
+      } catch (e) { toast('Save failed: ' + e.message, 'error'); }
+      finally { saveBtn.disabled = false; }
+    });
+    acts.append(saveBtn);
+  }
+  card.append(ico, main, acts);
+  return card;
+}
+function workspaceSummaryCard(wsId, writeCount) {
+  const card = el('div', 'artifact-card project-card');
+  const ico = el('span', 'ac-ico');
+  ico.append(icon('folder'));
+  const main = el('div', 'ac-main');
+  main.append(
+    el('div', 'ac-title', 'Project Workspace'),
+    el('div', 'ac-sub', `${writeCount} file update${writeCount > 1 ? 's' : ''} · click to explore or download`),
+  );
+  main.addEventListener('click', () => openWorkspaceArtifact(wsId, 'files'));
+  const acts = el('div', 'pc-actions');
+  const openBtn = el('button', 'btn sm primary');
+  openBtn.append(icon('folder', 'i sm'), 'Open Workspace');
+  openBtn.addEventListener('click', () => openWorkspaceArtifact(wsId, 'files'));
+  const zipBtn = el('button', 'btn sm');
+  zipBtn.append(icon('download', 'i sm'), 'Download .zip');
+  zipBtn.addEventListener('click', () => downloadWorkspaceZip(wsId));
+  acts.append(openBtn, zipBtn);
+  card.append(ico, main, acts);
+  return card;
+}
+function openProjectArtifact(title, files) {
+  releaseDocPreview();
+  const a = { kind: 'project', title, files, activePath: files[0]?.path || null, activeContent: files[0]?.content || '', tab: 'files' };
+  state.artifact = a;
+  state.artifactToken = null;
+  setArtifactMode('project');
+  segSet('artifact-ws-tabs', 'files');
+  $('artifact-title').textContent = title;
+  $('artifact-meta').textContent = `${files.length} files · Markdown project`;
+  $('artifact-panel').classList.remove('hidden');
+  if (window.innerWidth < 1280) setDrawer(false);
+  renderWsExplorer(a);
+}
+function openWorkspaceArtifact(wsId, initialTab = 'files') {
+  releaseDocPreview();
+  const prev = state.artifact && state.artifact.kind === 'workspace' && state.artifact.wsId === wsId ? state.artifact : null;
+  const a = {
+    kind: 'workspace',
+    wsId,
+    title: prev?.title || 'Project Workspace',
+    files: prev?.files || [],
+    cache: prev?.cache || new Map(),
+    activePath: prev?.activePath || null,
+    activeContent: prev?.activeContent || '',
+    server: prev?.server || { running: false },
+    termLogs: prev?.termLogs || '',
+    tab: initialTab,
+  };
+  state.artifact = a;
+  state.artifactToken = null;
+  setArtifactMode('workspace');
+  $('artifact-title').textContent = a.title;
+  $('artifact-meta').textContent = 'loading workspace…';
+  $('artifact-panel').classList.remove('hidden');
+  if (window.innerWidth < 1280) setDrawer(false);
+  setWsArtifactTab(initialTab);
+  loadWorkspaceArtifact(a);
+}
+function refreshWorkspaceIfOpen(wsId) {
+  const a = state.artifact;
+  if (a && a.kind === 'workspace' && a.wsId === wsId) loadWorkspaceArtifact(a);
+}
+async function loadWorkspaceArtifact(a) {
+  try {
+    const r = await studioFetch('GET', `/studio/v1/workspaces/${encodeURIComponent(a.wsId)}/files`);
+    if (state.artifact !== a) return;
+    a.files = r.files || [];
+    a.server = r.server || { running: false };
+    a.cache.clear();
+    if (!a.activePath || !a.files.some((f) => f.path === a.activePath)) {
+      a.activePath = a.files[0]?.path || null;
+      a.activeContent = '';
+    }
+    const sb = wsRuntime.sandboxEnabled ? ` · ${wsRuntime.sandboxRuntime}` : '';
+    const srvMeta = a.server?.running ? ` · server :${a.server.port}` : '';
+    $('artifact-meta').textContent = `${a.files.length} files${sb}${srvMeta}`;
+    if (a.tab === 'files') await renderWsExplorer(a);
+    else if (a.tab === 'preview') renderWsPreview(a);
+    else if (a.tab === 'terminal') await renderWsTerminal(a);
+  } catch (e) {
+    if (state.artifact !== a) return;
+    $('artifact-meta').textContent = 'error loading workspace';
+    toast('Workspace error: ' + e.message, 'error');
+  }
+}
+function setWsArtifactTab(v) {
+  const a = state.artifact;
+  if (!a || (a.kind !== 'workspace' && a.kind !== 'project')) return;
+  a.tab = v;
+  segSet('artifact-ws-tabs', v);
+  $('artifact-ws').hidden = v !== 'files';
+  $('artifact-frame').hidden = v !== 'preview';
+  $('artifact-pv-bar').hidden = !(v === 'preview' && a.kind === 'workspace' && a.server?.running);
+  $('artifact-term').hidden = v !== 'terminal';
+  if (v === 'files') renderWsExplorer(a);
+  else if (v === 'preview') renderWsPreview(a);
+  else if (v === 'terminal') renderWsTerminal(a);
+}
+async function selectWsFile(a, path) {
+  a.activePath = path;
+  if (a.kind === 'project') {
+    const f = a.files.find((x) => x.path === path);
+    a.activeContent = f ? f.content : '';
+    renderWsExplorer(a);
+    return;
+  }
+  if (a.cache.has(path)) {
+    a.activeContent = a.cache.get(path);
+    renderWsExplorer(a);
+    return;
+  }
+  a.activeContent = '// Loading…';
+  renderWsExplorer(a);
+  try {
+    const r = await studioFetch('GET', `/studio/v1/workspaces/${encodeURIComponent(a.wsId)}/file?path=` + encodeURIComponent(path));
+    if (state.artifact !== a) return;
+    a.cache.set(path, r.content || '');
+    if (a.activePath === path) {
+      a.activeContent = r.content || '';
+      renderWsExplorer(a);
+    }
+  } catch (e) {
+    if (state.artifact === a && a.activePath === path) {
+      a.activeContent = '// Error loading file: ' + e.message;
+      renderWsExplorer(a);
+    }
+  }
+}
+async function renderWsExplorer(a) {
+  const box = $('artifact-ws');
+  box.replaceChildren();
+  const files = a.files || [];
+  if (!files.length) {
+    const empty = el('div', 'ws-empty');
+    empty.append(
+      icon('folder'),
+      el('strong', null, 'Workspace is empty'),
+      el('div', null, 'Ask the model to generate a project (e.g. Next.js, Golang, Python, Rust) and its files will appear here ready to browse and download as .zip.'),
+    );
+    box.append(empty);
+    return;
+  }
+  if (a.kind === 'workspace' && a.activePath && !a.cache.has(a.activePath) && a.activeContent === '') {
+    selectWsFile(a, a.activePath);
+  }
+  const tree = el('div', 'ws-tree');
+  const groups = new Map();
+  for (const f of files) {
+    const idx = f.path.lastIndexOf('/');
+    const dir = idx === -1 ? '' : f.path.slice(0, idx);
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir).push(f);
+  }
+  for (const [dir, list] of groups.entries()) {
+    if (dir) {
+      const dh = el('div', 'ws-tree-dir');
+      dh.append(icon('folder', 'i sm'), el('span', null, dir));
+      tree.append(dh);
+    }
+    for (const f of list) {
+      const btn = el('button', 'ws-tree-item' + (a.activePath === f.path ? ' active' : ''));
+      const base = f.path.split('/').pop() || f.path;
+      const sz = typeof f.size === 'number' ? f.size : (f.content ? f.content.length : 0);
+      btn.title = f.path;
+      btn.append(icon('file', 'i sm'), el('span', 'ws-fn', base), el('span', 'ws-sz', fmtBytes(sz)));
+      btn.addEventListener('click', () => selectWsFile(a, f.path));
+      tree.append(btn);
+    }
+  }
+  const viewer = el('div', 'ws-viewer');
+  const head = el('div', 'ws-viewer-head');
+  head.append(el('span', 'ws-path', a.activePath || 'Select a file'));
+  if (a.activePath) {
+    if (/\.(html?|svg)$/i.test(a.activePath) && a.activeContent) {
+      const pv = el('button', 'btn sm primary');
+      pv.append(icon('eye', 'i sm'), 'Preview');
+      pv.addEventListener('click', () => openArtifact({ kind: /\.svg$/i.test(a.activePath) ? 'svg' : 'html', code: a.activeContent }));
+      head.append(pv);
+    }
+    const cp = el('button', 'btn sm');
+    cp.append(icon('copy', 'i sm'), 'Copy');
+    cp.addEventListener('click', () => copyText(a.activeContent || '', cp));
+    const dl = el('button', 'btn sm');
+    dl.append(icon('download', 'i sm'), 'File');
+    dl.addEventListener('click', () => download(a.activePath.split('/').pop() || 'file.txt', a.activeContent || '', 'text/plain'));
+    head.append(cp, dl);
+  }
+  const pre = el('pre');
+  const code = el('code');
+  code.append(highlight(a.activeContent || '', langFromPath(a.activePath || '')));
+  pre.append(code);
+  viewer.append(head, pre);
+  box.append(tree, viewer);
+}
+function wsPreviewUrl(a) {
+  const base = a.server?.preview_url || '';
+  if (!base) return '';
+  const raw = (a.previewPath || '/').trim();
+  const clean = raw.replace(/^\/+/, '');
+  if (!clean) return base;
+  const [pathPart, qsPart] = base.split('?');
+  const root = pathPart.endsWith('/') ? pathPart : pathPart + '/';
+  const [subPath, subQs] = clean.split('?');
+  const mergedQs = [subQs, qsPart].filter(Boolean).join('&');
+  return root + subPath + (mergedQs ? '?' + mergedQs : '');
+}
+function renderWsPreview(a) {
+  const frame = $('artifact-frame');
+  const bar = $('artifact-pv-bar');
+  const inp = $('artifact-pv-path');
+  frame.removeAttribute('srcdoc');
+  if (a.server?.running && a.server?.preview_url) {
+    bar.hidden = false;
+    inp.value = a.previewPath || '/';
+    frame.src = wsPreviewUrl(a);
+  } else {
+    bar.hidden = true;
+    frame.srcdoc = '<!doctype html><html><body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#64748b;background:#f8fafc;text-align:center;padding:24px"><div><h3 style="margin:0 0 8px;color:#0f172a">No dev server running</h3><p style="margin:0;font-size:14px">Ask the model to run <code>ws_start_server</code>, or open the <b>Terminal</b> tab to start a dev server inside the sandbox.</p></div></body></html>';
+  }
+}
+$('artifact-pv-bar').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const a = state.artifact;
+  if (!a || a.kind !== 'workspace' || !a.server?.running) return;
+  let p = ($('artifact-pv-path').value || '/').trim();
+  if (!p.startsWith('/')) p = '/' + p;
+  a.previewPath = p;
+  renderWsPreview(a);
+});
+function detectStartServerDefaults(files) {
+  const names = (files || []).map((f) => f.path);
+  if (names.includes('package.json')) return { command: 'npm run dev -- -H 0.0.0.0 -p 3000', port: 3000 };
+  if (names.includes('go.mod') || names.some((n) => n.endsWith('.go'))) return { command: 'go run .', port: 8080 };
+  if (names.includes('requirements.txt') || names.some((n) => n.endsWith('.py'))) return { command: 'python3 -m http.server 8000 --bind 0.0.0.0', port: 8000 };
+  return { command: 'npx --yes serve -l 3000', port: 3000 };
+}
+async function renderWsTerminal(a) {
+  const box = $('artifact-term');
+  box.replaceChildren();
+  const bar = el('div', 'ws-term-bar');
+  const dot = el('span', 'ws-dot' + (a.server?.running ? ' on' : ''));
+  const statusTxt = el('span', null, a.server?.running
+    ? `Server running (${a.server.image || 'sandbox'}, port ${a.server.port})`
+    : `Sandbox ready (${wsRuntime.sandboxRuntime})`);
+  bar.append(dot, statusTxt);
+  const refreshBtn = el('button', 'btn sm');
+  refreshBtn.style.marginLeft = 'auto';
+  refreshBtn.append(icon('refresh', 'i sm'), 'Logs');
+  refreshBtn.addEventListener('click', async () => {
+    try {
+      const r = await studioFetch('GET', `/studio/v1/workspaces/${encodeURIComponent(a.wsId)}/server/logs`);
+      a.server = r;
+      a.termLogs = r.logs || '(no server logs)';
+      renderWsTerminal(a);
+    } catch (e) { toast(e.message, 'error'); }
+  });
+  bar.append(refreshBtn);
+  if (a.server?.running) {
+    const pvBtn = el('button', 'btn sm primary');
+    pvBtn.append(icon('eye', 'i sm'), 'Preview');
+    pvBtn.addEventListener('click', () => setWsArtifactTab('preview'));
+    const stopBtn = el('button', 'btn sm danger');
+    stopBtn.append(icon('stop', 'i sm'), 'Stop');
+    stopBtn.addEventListener('click', async () => {
+      try {
+        await studioFetch('POST', `/studio/v1/workspaces/${encodeURIComponent(a.wsId)}/server/stop`, {});
+        a.server = { running: false };
+        toast('Dev server stopped');
+        renderWsTerminal(a);
+      } catch (e) { toast(e.message, 'error'); }
+    });
+    bar.append(pvBtn, stopBtn);
+  }
+  box.append(bar);
+  if (!a.server?.running) {
+    const defs = detectStartServerDefaults(a.files);
+    const srvForm = el('form', 'ws-srv-bar');
+    const cmdIn = el('input', 'ws-srv-cmd');
+    cmdIn.placeholder = 'Server command (e.g. go run ., npm run dev)';
+    cmdIn.value = a.srvCmd || defs.command;
+    const portIn = el('input', 'ws-srv-port');
+    portIn.type = 'number';
+    portIn.min = '1';
+    portIn.max = '65535';
+    portIn.title = 'Container port';
+    portIn.value = String(a.srvPort || defs.port);
+    const startBtn = el('button', 'btn sm primary');
+    startBtn.type = 'submit';
+    startBtn.append(icon('play', 'i sm'), 'Start Server');
+    srvForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const command = cmdIn.value.trim();
+      const port = parseInt(portIn.value, 10) || 3000;
+      if (!command) return;
+      a.srvCmd = command;
+      a.srvPort = port;
+      startBtn.disabled = true;
+      a.termLogs = (a.termLogs ? a.termLogs + '\n\n' : '') + `$ [server :${port}] ${command}\nStarting…`;
+      out.textContent = a.termLogs;
+      out.scrollTop = out.scrollHeight;
+      try {
+        const r = await studioFetch('POST', `/studio/v1/workspaces/${encodeURIComponent(a.wsId)}/server/start`, { command, port });
+        a.server = r;
+        a.termLogs = a.termLogs.replace(/Starting…$/, '') + (r.logs || (r.running ? '(server started)' : '(exited)'));
+        if (r.running) {
+          toast(`Server running on port ${r.port}`);
+          const sb = wsRuntime.sandboxEnabled ? ` · ${wsRuntime.sandboxRuntime}` : '';
+          $('artifact-meta').textContent = `${(a.files || []).length} files${sb} · server :${r.port}`;
+          setWsArtifactTab('preview');
+        } else {
+          toast(r.error || 'Server exited immediately', 'error');
+          renderWsTerminal(a);
+        }
+      } catch (err) {
+        a.termLogs = a.termLogs.replace(/Starting…$/, '') + 'Error: ' + err.message;
+        out.textContent = a.termLogs;
+        toast('Start failed: ' + err.message, 'error');
+      } finally { startBtn.disabled = false; }
+    });
+    srvForm.append(cmdIn, portIn, startBtn);
+    box.append(srvForm);
+  }
+  const out = el('pre', 'ws-term-out', a.termLogs || '$ Ready. Click "Start Server" above for Live Preview, or run a one-shot command below (e.g. "npm install", "go test ./...").');
+  const form = el('form', 'ws-term-input');
+  const inp = el('input');
+  inp.placeholder = 'Run command in sandbox (e.g. npm install, go test ./...)';
+  const runBtn = el('button', 'btn sm primary');
+  runBtn.type = 'submit';
+  runBtn.append(icon('play', 'i sm'), 'Run');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const cmd = inp.value.trim();
+    if (!cmd) return;
+    inp.value = '';
+    runBtn.disabled = true;
+    a.termLogs = (a.termLogs ? a.termLogs + '\n\n' : '') + '$ ' + cmd + '\nRunning…';
+    out.textContent = a.termLogs;
+    out.scrollTop = out.scrollHeight;
+    try {
+      const r = await studioFetch('POST', `/studio/v1/workspaces/${encodeURIComponent(a.wsId)}/exec`, { command: cmd });
+      a.termLogs = a.termLogs.replace(/Running…$/, '')
+        + (r.stdout || '')
+        + (r.stderr ? (r.stdout ? '\n' : '') + r.stderr : '')
+        + `\n[exit ${r.exit_code}${r.timed_out ? ' · timed out' : ''} · ${r.image}]`;
+      out.textContent = a.termLogs;
+      out.scrollTop = out.scrollHeight;
+      loadWorkspaceArtifact(a);
+    } catch (err) {
+      a.termLogs = a.termLogs.replace(/Running…$/, '') + 'Error: ' + err.message;
+      out.textContent = a.termLogs;
+    } finally { runBtn.disabled = false; }
+  });
+  form.append(inp, runBtn);
+  box.append(out, form);
+}
+
+// ═════════════════════════════ Knowledge Base Tab UI ═════════════════════════════
+let kbJobsTimer = null;
+const kbKnownDoneJobs = new Set();
+let kbJobsInitialized = false;
+
+async function pollKnowledgeJobs() {
+  if (kbJobsTimer) { clearTimeout(kbJobsTimer); kbJobsTimer = null; }
+  const box = $('kb-jobs-box');
+  try {
+    const r = await studioFetch('GET', '/studio/v1/knowledge/jobs');
+    const jobs = Array.isArray(r?.jobs) ? r.jobs : [];
+    let hasActive = false;
+    let newlyFinished = false;
+    if (box) box.replaceChildren();
+    for (const j of jobs) {
+      if (!j.finished) {
+        hasActive = true;
+      } else if (!kbKnownDoneJobs.has(j.id)) {
+        kbKnownDoneJobs.add(j.id);
+        if (kbJobsInitialized) {
+          newlyFinished = true;
+          if (j.error) toast(`${j.name}: ${j.error}`, 'error');
+          else toast(`Selesai terindeks: ${j.name} (${j.stage || 'OK'})`);
+        }
+      }
+      if (!box) continue;
+      const card = el('div', 'artifact-card project-card');
+      card.style.margin = '0';
+      card.style.padding = '10px 12px';
+      const main = el('div', 'ac-main');
+      main.style.width = '100%';
+      const top = el('div', '');
+      top.style.display = 'flex';
+      top.style.alignItems = 'center';
+      top.style.gap = '8px';
+      if (!j.finished) {
+        const sp = el('span', 'stream-spin');
+        top.append(sp);
+      }
+      const title = el('div', 'ac-title', j.name || 'Dokumen');
+      title.style.flex = '1';
+      const pct = j.total_pages > 0 ? Math.min(100, Math.round((j.done_pages / j.total_pages) * 100)) : 0;
+      const badgeText = j.finished
+        ? (j.error ? 'Gagal' : 'Selesai')
+        : (j.total_pages > 0 ? `${pct}%` : 'Berjalan…');
+      const badge = el('span', 'mono', badgeText);
+      badge.style.fontSize = '11px';
+      badge.style.color = j.error ? 'var(--danger, #ef4444)' : (j.finished ? 'var(--ok, #22c55e)' : 'var(--accent)');
+      top.append(title, badge);
+      const sub = el('div', 'ac-sub', j.error ? `Error: ${j.error}` : (j.stage || 'Memproses…'));
+      if (j.error) sub.style.color = 'var(--danger, #ef4444)';
+      main.append(top, sub);
+      if (!j.finished && j.total_pages > 0) {
+        const track = el('div', '');
+        track.style.height = '5px';
+        track.style.marginTop = '6px';
+        track.style.borderRadius = '999px';
+        track.style.background = 'var(--border)';
+        track.style.overflow = 'hidden';
+        const bar = el('div', '');
+        bar.style.height = '100%';
+        bar.style.width = `${pct}%`;
+        bar.style.background = 'var(--accent)';
+        bar.style.transition = 'width .3s ease';
+        track.append(bar);
+        main.append(track);
+      }
+      card.append(main);
+      box.append(card);
+    }
+    kbJobsInitialized = true;
+    if (newlyFinished) await loadKnowledgeDocs(true);
+    if (hasActive) kbJobsTimer = setTimeout(pollKnowledgeJobs, 2000);
+  } catch {
+    // Ignore transient polling errors.
+  }
+}
+
+async function loadKnowledgeDocs(skipPoll = false) {
+  const list = $('kb-doc-list');
+  const sum = $('kb-summary');
+  if (!list) return;
+  if (!skipPoll) pollKnowledgeJobs();
+  try {
+    const [r, st] = await Promise.all([
+      studioFetch('GET', '/studio/v1/knowledge/docs'),
+      studioFetch('GET', '/studio/v1/knowledge/status').catch(() => null),
+    ]);
+    const docs = Array.isArray(r?.docs) ? r.docs : [];
+    kbRuntime.docs = docs;
+    kbRuntime.docsCount = docs.length;
+    kbRuntime.chunksCount = docs.reduce((a, d) => a + (d.chunk_count || 0), 0);
+    kbRuntime.canShare = !!r?.can_share;
+    const emb = Number(st?.embedded_chunks || 0);
+    const vecOn = !!st?.vector_enabled;
+    const reBtn = $('kb-reindex-btn');
+    if (reBtn) reBtn.hidden = !(vecOn && kbRuntime.chunksCount > emb);
+    setKnowledge(prefs.knowledge !== false, false);
+    const sw = $('kb-share-wrap');
+    if (sw) sw.hidden = !kbRuntime.canShare;
+    if (sum) {
+      const mName = st?.embed_model || 'bge-m3';
+      const dev = st?.embed_device ? ` [${st.embed_device}]` : '';
+      const rr = st?.reranker_enabled ? ' + rerank' : '';
+      const ram = st?.ram_loaded ? ` · RAM ${st.ram_mb || 0} MB` : '';
+      const tar = Number(st?.tariffs_count || 0) > 0 ? ` · ${fmtInt(st.tariffs_count)} tarif SQL` : '';
+      sum.textContent = `${docs.length} dokumen · ${fmtInt(kbRuntime.chunksCount)} chunks` + (vecOn ? ` · ${fmtInt(emb)}/${fmtInt(kbRuntime.chunksCount)} ${mName}${dev}${rr}${ram}${tar}` : '');
+    }
+    list.replaceChildren();
+    if (!docs.length) {
+      list.append(el('div', 'muted', 'Belum ada dokumen di Knowledge Base. Upload PDF, Excel, Word, atau CSV di atas agar bisa dicari instan di semua chat.'));
+      return;
+    }
+    for (const d of docs) {
+      const row = el('div', 'artifact-card project-card');
+      row.style.margin = '0';
+      const ico = el('span', 'ac-ico');
+      ico.append(icon('file'));
+      const main = el('div', 'ac-main');
+      const badge = d.shared ? 'Shared' : 'Personal';
+      const catInfo = d.category ? ` · [${d.category}]` : '';
+      const ocrInfo = d.ocr_pages ? ` · OCR ${d.ocr_pages}p` : '';
+      const sqlInfo = d.table_info ? ' · SQL ready' : '';
+      main.append(
+        el('div', 'ac-title', d.name),
+        el('div', 'ac-sub', `${badge}${catInfo} · ${d.kind} · ${d.units} hal · ${d.chunk_count} chunks · ${fmtInt(d.chars)} chars${ocrInfo}${sqlInfo}`),
+      );
+      if (d.summary) {
+        const sumEl = el('div', 'ac-sub', d.summary);
+        sumEl.style.color = 'var(--text-2, var(--muted))';
+        sumEl.style.marginTop = '2px';
+        main.append(sumEl);
+      }
+      const acts = el('div', 'pc-actions');
+      const isLowTextPdf = d.kind === 'PDF' && (d.units || 0) >= 10 && ((d.chars || 0) / Math.max(1, d.units || 1)) < 400;
+      if (isLowTextPdf) {
+        const warnEl = el('div', 'ac-sub', '⚠ Teks sangat tipis — klik Re-OCR (Vision) untuk memindai ulang semua halaman');
+        warnEl.style.color = '#d97706';
+        warnEl.style.marginTop = '2px';
+        main.append(warnEl);
+      }
+      const pvBtn = el('button', 'btn sm primary');
+      pvBtn.append(icon('eye', 'i sm'), 'Preview');
+      pvBtn.addEventListener('click', () => { switchTab('chat'); openKbPreview(d.id, d.name, 1); });
+      acts.append(pvBtn);
+      if (d.kind === 'PDF') {
+        const ocrBtn = el('button', isLowTextPdf ? 'btn sm primary' : 'btn sm');
+        ocrBtn.textContent = 'Re-OCR (Vision)';
+        ocrBtn.title = 'Scan ulang PDF ini di background menggunakan Qwen4 Vision OCR';
+        ocrBtn.addEventListener('click', async () => {
+          ocrBtn.disabled = true;
+          try {
+            await studioFetch('POST', '/studio/v1/knowledge/docs/' + encodeURIComponent(d.id) + '/reocr', {});
+            toast(`Re-OCR (Vision) dimulai di background: ${d.name}`);
+            pollKnowledgeJobs();
+          } catch (e) { toast(e.message, 'error'); }
+          finally { ocrBtn.disabled = false; }
+        });
+        acts.append(ocrBtn);
+      }
+      if (kbRuntime.canShare) {
+        const shBtn = el('button', 'btn sm');
+        shBtn.textContent = d.shared ? 'Unshare' : 'Share';
+        shBtn.addEventListener('click', async () => {
+          try {
+            await studioFetch('PATCH', '/studio/v1/knowledge/docs/' + encodeURIComponent(d.id), { shared: !d.shared });
+            toast(d.shared ? 'Dokumen jadi Personal' : 'Dokumen di-share ke semua user');
+            loadKnowledgeDocs();
+          } catch (e) { toast(e.message, 'error'); }
+        });
+        acts.append(shBtn);
+      }
+      const delBtn = el('button', 'btn sm danger');
+      delBtn.append(icon('trash', 'i sm'), 'Hapus');
+      delBtn.addEventListener('click', async () => {
+        try {
+          await studioFetch('DELETE', '/studio/v1/knowledge/docs/' + encodeURIComponent(d.id));
+          toast('Dokumen dihapus dari Knowledge Base');
+          loadKnowledgeDocs();
+        } catch (e) { toast(e.message, 'error'); }
+      });
+      acts.append(delBtn);
+      row.append(ico, main, acts);
+      list.append(row);
+    }
+  } catch (e) {
+    list.replaceChildren(el('div', 'muted', 'Gagal memuat Knowledge Base: ' + e.message));
+  }
+}
+$('kb-refresh-btn')?.addEventListener('click', () => loadKnowledgeDocs(false));
+async function loadAdminOverview() {
+  const box = $('admin-overview-body');
+  if (!box) return;
+  box.replaceChildren(el('div', 'muted', 'Memuat ringkasan admin…'));
+  try {
+    const r = await studioFetch('GET', '/studio/v1/admin/overview');
+    box.replaceChildren();
+    const kt = r?.kb_totals || {};
+    const emb = r?.embed || {};
+    const sess = Array.isArray(r?.active_sessions) ? r.active_sessions : [];
+    const use = Array.isArray(r?.usage_today) ? r.usage_today : [];
+    const low = Array.isArray(r?.low_text_docs) ? r.low_text_docs : [];
+
+    const stats = el('div', 'mono',
+      `Sesi aktif: ${sess.length} user · KB: ${kt.docs || 0} dok, ${fmtInt(kt.chunks || 0)} chunks, ${fmtInt(kt.tariffs || 0)} tarif SQL · `
+      + `${emb.model || 'bge-m3'} [${emb.device || 'cpu'}] · RAM ${emb.ram_mb || 0} MB · MCP: ${location.origin}/studio/v1/mcp`
+    );
+    stats.style.fontSize = '12px';
+    box.append(stats);
+
+    if (use.length) {
+      const h = el('div', 'muted', 'Aktivitas Hari Ini (WIB):');
+      h.style.fontSize = '12px';
+      box.append(h);
+      for (const u of use.slice(0, 10)) {
+        const who = String(u.tenant || '').replace(/^k_[0-9a-f]+_u_/, '') || 'API Key';
+        const line = el('div', 'mono', `• ${who} (${u.via}) — ${u.requests} req · in ${fmtInt(u.input_tokens)} · out ${fmtInt(u.output_tokens)}`);
+        line.style.fontSize = '12px';
+        box.append(line);
+      }
+    } else {
+      box.append(el('div', 'muted', 'Belum ada request hari ini.'));
+    }
+
+    if (low.length) {
+      const wh = el('div', '', `⚠ ${low.length} PDF teks tipis (perlu Re-OCR Vision):`);
+      wh.style.fontSize = '12px';
+      wh.style.color = '#d97706';
+      box.append(wh);
+      for (const d of low) {
+        const row = el('div', '');
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.gap = '8px';
+        const lbl = el('span', 'mono', `${d.name} (${d.units} hal, ${d.chars} chars)`);
+        lbl.style.fontSize = '12px';
+        const b = el('button', 'btn sm primary', 'Re-OCR (Vision)');
+        b.addEventListener('click', async () => {
+          b.disabled = true;
+          try {
+            await studioFetch('POST', '/studio/v1/knowledge/docs/' + encodeURIComponent(d.id) + '/reocr', {});
+            toast(`Re-OCR dimulai: ${d.name}`);
+            switchTab('knowledge');
+            pollKnowledgeJobs();
+          } catch (e) { toast(e.message, 'error'); b.disabled = false; }
+        });
+        row.append(lbl, b);
+        box.append(row);
+      }
+    }
+  } catch (e) {
+    box.replaceChildren(el('div', 'muted', 'Gagal memuat overview: ' + e.message));
+  }
+}
+$('admin-overview-refresh')?.addEventListener('click', loadAdminOverview);
+$('kb-reindex-btn')?.addEventListener('click', async () => {
+  const btn = $('kb-reindex-btn');
+  const st = $('kb-upload-status');
+  if (btn) btn.disabled = true;
+  if (st) st.textContent = 'Memulai reindex vector embeddings…';
+  try {
+    const r = await studioFetch('POST', '/studio/v1/knowledge/reindex', {});
+    if (r?.queued) {
+      toast(`Reindex berjalan di background (${r.missing || 0} chunks)`);
+      if (st) st.textContent = `Reindex berjalan di background (${r.missing || 0} chunks)`;
+      await pollKnowledgeJobs();
+    } else {
+      toast(`Embedded ${r.embedded || 0} chunks`);
+      if (st) st.textContent = `Selesai: ${r.embedded || 0} chunks di-embed`;
+      await loadKnowledgeDocs();
+    }
+  } catch (e) {
+    toast('Reindex gagal: ' + e.message, 'error');
+    if (st) st.textContent = '';
+  } finally { if (btn) btn.disabled = false; }
+});
+const KB_ALLOWED_EXT = new Set(['pdf', 'docx', 'xlsx', 'xls', 'ods', 'pptx', 'odt', 'csv', 'tsv', 'txt', 'md', 'markdown', 'json', 'jsonl', 'yaml', 'yml', 'xml', 'html', 'htm', 'png', 'jpg', 'jpeg', 'webp']);
+
+async function uploadKnowledgeFiles(rawFiles, preservePath) {
+  let files = Array.from(rawFiles || []);
+  if (preservePath) {
+    files = files.filter((f) => {
+      const base = (f.name || '').trim();
+      if (!base || base.startsWith('.') || base.startsWith('~$') || base.toLowerCase() === 'thumbs.db' || base.toLowerCase() === 'desktop.ini') return false;
+      const ext = base.includes('.') ? base.split('.').pop().toLowerCase() : '';
+      return KB_ALLOWED_EXT.has(ext);
+    });
+  }
+  if (!files.length) {
+    toast(preservePath ? 'Tidak ditemukan file dokumen didukung (PDF/Office/CSV/TXT) di dalam folder tersebut' : 'Tidak ada file dipilih', 'error');
+    return;
+  }
+  const st = $('kb-upload-status');
+  const btn = $('kb-upload-btn');
+  const fbtn = $('kb-folder-btn');
+  const shared = !!$('kb-share-cb')?.checked;
+  const visionOcr = !!$('kb-vision-cb')?.checked;
+  if (btn) btn.disabled = true;
+  if (fbtn) fbtn.disabled = true;
+  let ok = 0;
+  let queued = 0;
+  let failed = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const rel = preservePath && f.webkitRelativePath ? f.webkitRelativePath.replace(/\\/g, '/').split('/').filter(Boolean).join(' / ') : f.name;
+    const docName = rel.length > 340 ? ('…' + rel.slice(-339)) : rel;
+    if (st) st.textContent = `Mengunggah (${i + 1}/${files.length}): ${docName}…`;
+    try {
+      const qs = new URLSearchParams({ name: docName, shared: String(shared), vision_ocr: String(visionOcr) });
+      const res = await fetch('/studio/v1/knowledge/upload?' + qs.toString(), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+        body: await f.arrayBuffer(),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(j.error?.message || ('HTTP ' + res.status));
+      if (j.queued) {
+        queued++;
+        if (files.length <= 3) toast(`Diproses di background: ${docName}`);
+      } else {
+        ok++;
+        if (files.length <= 3) toast(`Indexed: ${docName} (${j.doc?.chunk_count || 0} chunks)`);
+      }
+      if (i === 0 || (i + 1) % 5 === 0) pollKnowledgeJobs();
+    } catch (err) {
+      failed++;
+      toast(`${docName}: ${err.message}`, 'error');
+    }
+  }
+  if (files.length > 3) {
+    toast(`Folder upload selesai: ${queued} masuk antrean background, ${ok} langsung terindeks` + (failed ? `, ${failed} gagal` : ''));
+  }
+  if (st) {
+    const parts = [];
+    if (queued) parts.push(`${queued} masuk antrean background`);
+    if (ok) parts.push(`${ok} terindeks`);
+    if (failed) parts.push(`${failed} gagal`);
+    st.textContent = parts.join(' · ');
+  }
+  if (btn) btn.disabled = false;
+  if (fbtn) fbtn.disabled = false;
+  await loadKnowledgeDocs();
+}
+$('kb-upload-btn')?.addEventListener('click', () => $('kb-file-input')?.click());
+$('kb-folder-btn')?.addEventListener('click', () => $('kb-folder-input')?.click());
+$('kb-file-input')?.addEventListener('change', async (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (files.length) await uploadKnowledgeFiles(files, false);
+});
+$('kb-folder-input')?.addEventListener('change', async (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (files.length) await uploadKnowledgeFiles(files, true);
+});
+$('kb-search-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const q = ($('kb-search-input')?.value || '').trim();
+  const box = $('kb-search-results');
+  const meta = $('kb-search-meta');
+  if (!q || !box) return;
+  const t0 = performance.now();
+  box.replaceChildren(el('div', 'muted', 'Mencari…'));
+  try {
+    const r = await studioFetch('POST', '/studio/v1/knowledge/search', { query: q, limit: 8 });
+    const hits = r?.hits || [];
+    const ms = Math.round(performance.now() - t0);
+    if (meta) meta.textContent = `${hits.length} hasil (${r?.mode || 'fts5'}) · ${ms} ms`;
+    box.replaceChildren();
+    if (!hits.length) {
+      box.append(el('div', 'muted', 'Tidak ada kecocokan untuk "' + q + '".'));
+      return;
+    }
+    for (const h of hits) {
+      const c = el('div', 'tool-card');
+      const hd = el('div', 'tool-head');
+      hd.append(icon('file', 'i sm'), el('span', null, h.doc_name), el('span', 'muted', h.page_label));
+      const pre = el('pre');
+      pre.style.whiteSpace = 'pre-wrap';
+      pre.textContent = h.content;
+      c.append(hd, pre);
+      box.append(c);
+    }
+  } catch (err) {
+    box.replaceChildren(el('div', 'muted', 'Error: ' + err.message));
+  }
+});
+
 renderConsoleSelect();
 applyParamUI();
 setAuthState('unknown');
@@ -8269,7 +10222,7 @@ setInterval(() => {
   if (document.hidden) return;
   state.tick++;
   const onMonitor = $('tab-monitor').classList.contains('active');
-  if ((onMonitor && !state.monitorPaused) || state.abortCtrl || state.tick % 3 === 0) pollStatus();
+  if ((onMonitor && !state.monitorPaused) || anyThreadBusy() || state.tick % 3 === 0) pollStatus();
 }, 1000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollStatus(); });
 </script>

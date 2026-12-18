@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 12;
 /// Upper bound on the text indexed per thread, so one huge paste can't bloat the FTS index.
 const MAX_INDEXED_CHARS: usize = 200_000;
 /// Markers around matched terms in search snippets; the UI turns them into <mark>.
@@ -89,6 +89,52 @@ pub struct SearchHit {
     pub id: String,
     pub title: String,
     pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct KbDocRow {
+    pub id: String,
+    pub tenant: String,
+    pub owner: String,
+    pub name: String,
+    pub kind: String,
+    pub shared: bool,
+    pub units: i64,
+    pub chars: i64,
+    pub chunk_count: i64,
+    pub ocr_pages: i64,
+    pub created: i64,
+    pub summary: String,
+    pub table_info: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct KbChunkInput {
+    pub page_label: String,
+    pub content: String,
+    pub embedding: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KbTariffInput {
+    pub hospital: String,
+    pub section: String,
+    pub code: String,
+    pub item_name: String,
+    pub class_name: String,
+    pub price: i64,
+    pub page_label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbSearchHit {
+    pub doc_id: String,
+    pub doc_name: String,
+    pub page_label: String,
+    pub chunk_idx: i64,
+    pub content: String,
+    pub score: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +401,82 @@ impl Db {
                      updated      INTEGER NOT NULL
                  );
                  PRAGMA user_version = 8;
+                 COMMIT;",
+            )?;
+        }
+        if version < 9 {
+            // Per-user & shared Knowledge Base documents, chunks (with optional embedding BLOB for Phase 2), and FTS5 index.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS kb_docs(
+                     id          TEXT    PRIMARY KEY,
+                     tenant      TEXT    NOT NULL,
+                     owner       TEXT    NOT NULL DEFAULT '',
+                     name        TEXT    NOT NULL,
+                     kind        TEXT    NOT NULL DEFAULT 'text',
+                     shared      INTEGER NOT NULL DEFAULT 0,
+                     units       INTEGER NOT NULL DEFAULT 0,
+                     chars       INTEGER NOT NULL DEFAULT 0,
+                     chunk_count INTEGER NOT NULL DEFAULT 0,
+                     ocr_pages   INTEGER NOT NULL DEFAULT 0,
+                     created     INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS kb_docs_by_tenant ON kb_docs(tenant, created DESC);
+                 CREATE INDEX IF NOT EXISTS kb_docs_shared ON kb_docs(shared, created DESC);
+                 CREATE TABLE IF NOT EXISTS kb_chunks(
+                     pk         INTEGER PRIMARY KEY,
+                     doc_id     TEXT    NOT NULL REFERENCES kb_docs(id) ON DELETE CASCADE,
+                     chunk_idx  INTEGER NOT NULL,
+                     page_label TEXT    NOT NULL DEFAULT '',
+                     content    TEXT    NOT NULL,
+                     embedding  BLOB
+                 );
+                 CREATE INDEX IF NOT EXISTS kb_chunks_by_doc ON kb_chunks(doc_id, chunk_idx);
+                 CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
+                     doc_name, page_label, content, tokenize = 'unicode61 remove_diacritics 2'
+                 );
+                 PRAGMA user_version = 9;
+                 COMMIT;",
+            )?;
+        }
+        if version < 10 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE kb_docs ADD COLUMN summary TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE kb_docs ADD COLUMN table_info TEXT NOT NULL DEFAULT '';
+                 PRAGMA user_version = 10;
+                 COMMIT;",
+            )?;
+        }
+        if version < 11 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE kb_docs ADD COLUMN category TEXT NOT NULL DEFAULT '';
+                 PRAGMA user_version = 11;
+                 COMMIT;",
+            )?;
+        }
+        if version < 12 {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS kb_tariffs(
+                     id         INTEGER PRIMARY KEY,
+                     doc_id     TEXT    NOT NULL REFERENCES kb_docs(id) ON DELETE CASCADE,
+                     tenant     TEXT    NOT NULL,
+                     shared     INTEGER NOT NULL DEFAULT 0,
+                     hospital   TEXT    NOT NULL,
+                     section    TEXT    NOT NULL DEFAULT '',
+                     code       TEXT    NOT NULL DEFAULT '',
+                     item_name  TEXT    NOT NULL,
+                     class_name TEXT    NOT NULL DEFAULT '',
+                     price      INTEGER NOT NULL,
+                     page_label TEXT    NOT NULL DEFAULT ''
+                 );
+                 CREATE INDEX IF NOT EXISTS kb_tariffs_doc ON kb_tariffs(doc_id);
+                 CREATE INDEX IF NOT EXISTS kb_tariffs_item ON kb_tariffs(item_name COLLATE NOCASE);
+                 CREATE INDEX IF NOT EXISTS kb_tariffs_hosp ON kb_tariffs(hospital COLLATE NOCASE);
+                 CREATE INDEX IF NOT EXISTS kb_tariffs_price ON kb_tariffs(price);
+                 PRAGMA user_version = 12;
                  COMMIT;",
             )?;
         }
@@ -1067,6 +1189,740 @@ impl Db {
 
         Ok(UsageAnalytics { totals, series, by_source, by_model, recent })
     }
+
+    // ───────────────────────────── Knowledge Base (RAG) ─────────────────────────────
+
+    pub fn kb_insert_doc(&self, doc: &KbDocRow, chunks: &[KbChunkInput]) -> Result<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO kb_docs(id, tenant, owner, name, kind, shared, units, chars, chunk_count, ocr_pages, created, summary, table_info, category)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                doc.id,
+                doc.tenant,
+                doc.owner,
+                doc.name,
+                doc.kind,
+                doc.shared as i64,
+                doc.units,
+                doc.chars,
+                chunks.len() as i64,
+                doc.ocr_pages,
+                doc.created,
+                doc.summary,
+                doc.table_info,
+                doc.category,
+            ],
+        )?;
+        let fts_doc_name = if doc.summary.is_empty() {
+            doc.name.clone()
+        } else {
+            format!("{} — {}", doc.name, doc.summary)
+        };
+        let mut pks = Vec::with_capacity(chunks.len());
+        for (i, ch) in chunks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO kb_chunks(doc_id, chunk_idx, page_label, content, embedding)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![doc.id, i as i64, ch.page_label, ch.content, ch.embedding.as_deref()],
+            )?;
+            let pk = tx.last_insert_rowid();
+            pks.push(pk);
+            tx.execute(
+                "INSERT INTO kb_chunks_fts(rowid, doc_name, page_label, content)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![pk, fts_doc_name, ch.page_label, ch.content],
+            )?;
+        }
+        tx.commit()?;
+        Ok(pks)
+    }
+
+    pub fn kb_get_doc(&self, tenant: &str, id: &str) -> Result<Option<KbDocRow>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, tenant, owner, name, kind, shared, units, chars, chunk_count, ocr_pages, created, summary, table_info, category
+                 FROM kb_docs
+                 WHERE id = ?1 AND (tenant = ?2 OR shared = 1)",
+                params![id, tenant],
+                |r| {
+                    Ok(KbDocRow {
+                        id: r.get(0)?,
+                        tenant: r.get(1)?,
+                        owner: r.get(2)?,
+                        name: r.get(3)?,
+                        kind: r.get(4)?,
+                        shared: r.get::<_, i64>(5)? != 0,
+                        units: r.get(6)?,
+                        chars: r.get(7)?,
+                        chunk_count: r.get(8)?,
+                        ocr_pages: r.get(9)?,
+                        created: r.get(10)?,
+                        summary: r.get(11)?,
+                        table_info: r.get(12)?,
+                        category: r.get(13)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn kb_read_pages(&self, tenant: &str, doc_id: &str, page_labels: &[String]) -> Result<Vec<KbSearchHit>> {
+        if page_labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut out = Vec::new();
+        let mut st = conn.prepare(
+            "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content
+             FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+             WHERE d.id = ?1 AND (d.tenant = ?2 OR d.shared = 1) AND c.page_label = ?3
+             ORDER BY c.chunk_idx ASC
+             LIMIT 40",
+        )?;
+        for pl in page_labels {
+            let rows = st
+                .query_map(params![doc_id, tenant, pl], |r| {
+                    Ok(KbSearchHit {
+                        doc_id: r.get(0)?,
+                        doc_name: r.get(1)?,
+                        page_label: r.get(2)?,
+                        chunk_idx: r.get(3)?,
+                        content: r.get(4)?,
+                        score: 1.0,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
+    pub fn kb_set_meta(&self, id: &str, summary: Option<&str>, table_info: Option<&str>) -> Result<()> {
+        let conn = self.conn();
+        if let Some(s) = summary {
+            conn.execute("UPDATE kb_docs SET summary = ?1 WHERE id = ?2", params![s, id])?;
+        }
+        if let Some(t) = table_info {
+            conn.execute("UPDATE kb_docs SET table_info = ?1 WHERE id = ?2", params![t, id])?;
+        }
+        Ok(())
+    }
+
+    pub fn kb_doc_chunks(&self, tenant: &str, doc_id: &str, page_label: Option<&str>) -> Result<Vec<KbSearchHit>> {
+        let conn = self.conn();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<KbSearchHit> {
+            Ok(KbSearchHit {
+                doc_id: r.get(0)?,
+                doc_name: r.get(1)?,
+                page_label: r.get(2)?,
+                chunk_idx: r.get(3)?,
+                content: r.get(4)?,
+                score: 1.0,
+            })
+        };
+        let rows = if let Some(pl) = page_label {
+            let mut st = conn.prepare(
+                "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content
+                 FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+                 WHERE d.id = ?1 AND (d.tenant = ?2 OR d.shared = 1) AND c.page_label = ?3
+                 ORDER BY c.chunk_idx ASC
+                 LIMIT 20",
+            )?;
+            let r = st.query_map(params![doc_id, tenant, pl], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            r
+        } else {
+            let mut st = conn.prepare(
+                "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content
+                 FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+                 WHERE d.id = ?1 AND (d.tenant = ?2 OR d.shared = 1)
+                 ORDER BY c.chunk_idx ASC
+                 LIMIT 20",
+            )?;
+            let r = st.query_map(params![doc_id, tenant], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            r
+        };
+        Ok(rows)
+    }
+
+    pub fn kb_list_docs(&self, tenant: &str) -> Result<Vec<KbDocRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, tenant, owner, name, kind, shared, units, chars, chunk_count, ocr_pages, created, summary, table_info, category
+             FROM kb_docs
+             WHERE tenant = ?1 OR shared = 1
+             ORDER BY shared DESC, created DESC",
+        )?;
+        let rows = st
+            .query_map([tenant], |r| {
+                Ok(KbDocRow {
+                    id: r.get(0)?,
+                    tenant: r.get(1)?,
+                    owner: r.get(2)?,
+                    name: r.get(3)?,
+                    kind: r.get(4)?,
+                    shared: r.get::<_, i64>(5)? != 0,
+                    units: r.get(6)?,
+                    chars: r.get(7)?,
+                    chunk_count: r.get(8)?,
+                    ocr_pages: r.get(9)?,
+                    created: r.get(10)?,
+                    summary: r.get(11)?,
+                    table_info: r.get(12)?,
+                    category: r.get(13)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Loads all stored embeddings matching `expected_blob_bytes` from SQLite so the in-memory
+    /// `f16` vector cache can preload on startup.
+    #[allow(clippy::type_complexity)]
+    pub fn kb_load_all_vectors(
+        &self,
+        expected_blob_bytes: usize,
+    ) -> Result<Vec<(i64, String, String, bool, String, Vec<u8>)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT c.pk, d.id, d.tenant, d.shared, d.category, c.embedding
+             FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+             WHERE c.embedding IS NOT NULL AND (?1 = 0 OR length(c.embedding) = ?1)",
+        )?;
+        let rows = st
+            .query_map([expected_blob_bytes as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Hydrates full chunk content for a small list of `(pk, score)` winners returned by the
+    /// in-memory `f16` vector index.
+    pub fn kb_fetch_chunks_by_pks(&self, scored_pks: &[(i64, f32)]) -> Result<Vec<KbSearchHit>> {
+        if scored_pks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content
+             FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+             WHERE c.pk = ?1",
+        )?;
+        let mut out = Vec::with_capacity(scored_pks.len());
+        for &(pk, sim) in scored_pks {
+            if let Some(hit) = st
+                .query_row([pk], |r| {
+                    Ok(KbSearchHit {
+                        doc_id: r.get(0)?,
+                        doc_name: r.get(1)?,
+                        page_label: r.get(2)?,
+                        chunk_idx: r.get(3)?,
+                        content: r.get(4)?,
+                        score: sim as f64,
+                    })
+                })
+                .optional()?
+            {
+                out.push(hit);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn kb_counts(&self, tenant: &str, expected_blob_bytes: usize) -> Result<(i64, i64, i64)> {
+        let conn = self.conn();
+        let (docs, chunks): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(chunk_count), 0)
+             FROM kb_docs WHERE tenant = ?1 OR shared = 1",
+            [tenant],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let embedded: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+             WHERE (d.tenant = ?1 OR d.shared = 1)
+               AND c.embedding IS NOT NULL
+               AND (?2 = 0 OR length(c.embedding) = ?2)",
+            params![tenant, expected_blob_bytes as i64],
+            |r| r.get(0),
+        )?;
+        Ok((docs, chunks, embedded))
+    }
+
+    /// Vector similarity search over all embedded chunks accessible to `tenant`.
+    pub fn kb_search_vector(
+        &self,
+        tenant: &str,
+        query_vec: &[f32],
+        doc_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbSearchHit>> {
+        let conn = self.conn();
+        let limit = limit.clamp(1, 30);
+        let mut scored: Vec<(f32, KbSearchHit)> = Vec::new();
+        let sql = if doc_id.is_some() {
+            "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content, c.embedding
+             FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+             WHERE (d.tenant = ?1 OR d.shared = 1) AND d.id = ?2 AND c.embedding IS NOT NULL"
+        } else {
+            "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content, c.embedding
+             FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+             WHERE (d.tenant = ?1 OR d.shared = 1) AND c.embedding IS NOT NULL"
+        };
+        let mut st = conn.prepare(sql)?;
+        let mut handle_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let blob: Vec<u8> = r.get(5)?;
+            let sim = crate::embed::cosine_blob(query_vec, &blob);
+            if sim > 0.15 {
+                scored.push((
+                    sim,
+                    KbSearchHit {
+                        doc_id: r.get(0)?,
+                        doc_name: r.get(1)?,
+                        page_label: r.get(2)?,
+                        chunk_idx: r.get(3)?,
+                        content: r.get(4)?,
+                        score: sim as f64,
+                    },
+                ));
+            }
+            Ok(())
+        };
+        if let Some(did) = doc_id {
+            let mut rows = st.query(params![tenant, did])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
+        } else {
+            let mut rows = st.query([tenant])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
+        }
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(scored.into_iter().take(limit).map(|(_, h)| h).collect())
+    }
+
+    /// Returns `(pk, doc_id, tenant, shared, category, doc_name, summary, page_label, content)`
+    /// for chunks belonging to `tenant` (or shared) whose embedding is missing or mismatched.
+    #[allow(clippy::type_complexity)]
+    pub fn kb_missing_embeddings(
+        &self,
+        tenant: &str,
+        expected_blob_bytes: usize,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, bool, String, String, String, String, String)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT c.pk, d.id, d.tenant, d.shared, d.category, d.name, d.summary, c.page_label, c.content
+             FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id
+             WHERE (d.tenant = ?1 OR d.shared = 1)
+               AND (c.embedding IS NULL OR (?2 > 0 AND length(c.embedding) != ?2))
+             LIMIT ?3",
+        )?;
+        let rows = st
+            .query_map(params![tenant, expected_blob_bytes as i64, limit as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn kb_update_embeddings(&self, updates: &[(i64, Vec<u8>)]) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut n = 0usize;
+        for (pk, blob) in updates {
+            n += tx.execute("UPDATE kb_chunks SET embedding = ?1 WHERE pk = ?2", params![blob, pk])?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    pub fn kb_set_shared(&self, tenant: &str, is_admin: bool, id: &str, shared: bool) -> Result<bool> {
+        let conn = self.conn();
+        let n = if is_admin {
+            conn.execute("UPDATE kb_docs SET shared = ?1 WHERE id = ?2", params![shared as i64, id])?
+        } else {
+            conn.execute(
+                "UPDATE kb_docs SET shared = ?1 WHERE id = ?2 AND tenant = ?3",
+                params![shared as i64, id, tenant],
+            )?
+        };
+        if n > 0 {
+            let _ = conn.execute("UPDATE kb_tariffs SET shared = ?1 WHERE doc_id = ?2", params![shared as i64, id]);
+        }
+        Ok(n > 0)
+    }
+
+    pub fn kb_replace_tariffs(
+        &self,
+        doc_id: &str,
+        tenant: &str,
+        shared: bool,
+        rows: &[KbTariffInput],
+    ) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM kb_tariffs WHERE doc_id = ?1", [doc_id])?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO kb_tariffs(doc_id, tenant, shared, hospital, section, code, item_name, class_name, price, page_label)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for r in rows {
+                st.execute(params![
+                    doc_id,
+                    tenant,
+                    shared as i64,
+                    r.hospital,
+                    r.section,
+                    r.code,
+                    r.item_name,
+                    r.class_name,
+                    r.price,
+                    r.page_label,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    pub fn kb_tariff_count(&self, tenant: &str) -> Result<i64> {
+        let conn = self.conn();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM kb_tariffs WHERE tenant = ?1 OR shared = 1",
+            [tenant],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// Replaces chunks + FTS5 + metadata for an existing document (used by 1-click Re-OCR Vision).
+    pub fn kb_replace_doc_chunks(
+        &self,
+        doc_id: &str,
+        doc_name: &str,
+        summary: &str,
+        units: i64,
+        chars: i64,
+        ocr_pages: i64,
+        chunks: &[KbChunkInput],
+    ) -> Result<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT pk FROM kb_chunks WHERE doc_id = ?1)",
+            [doc_id],
+        )?;
+        tx.execute("DELETE FROM kb_chunks WHERE doc_id = ?1", [doc_id])?;
+        tx.execute(
+            "UPDATE kb_docs SET units = ?1, chars = ?2, chunk_count = ?3, ocr_pages = ?4, summary = ?5 WHERE id = ?6",
+            params![units, chars, chunks.len() as i64, ocr_pages, summary, doc_id],
+        )?;
+        let fts_doc_name = if summary.is_empty() {
+            doc_name.to_string()
+        } else {
+            format!("{doc_name} — {summary}")
+        };
+        let mut pks = Vec::with_capacity(chunks.len());
+        for (i, ch) in chunks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO kb_chunks(doc_id, chunk_idx, page_label, content, embedding)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![doc_id, i as i64, ch.page_label, ch.content, ch.embedding.as_deref()],
+            )?;
+            let pk = tx.last_insert_rowid();
+            pks.push(pk);
+            tx.execute(
+                "INSERT INTO kb_chunks_fts(rowid, doc_name, page_label, content)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![pk, fts_doc_name, ch.page_label, ch.content],
+            )?;
+        }
+        tx.commit()?;
+        Ok(pks)
+    }
+
+    /// Runs a validated read-only SQL SELECT against the tenant-scoped `tariffs` view over `kb_tariffs`.
+    pub fn kb_query_tariffs_sql(
+        &self,
+        tenant: &str,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
+        let conn = self.conn();
+        let esc_tenant = tenant.replace('\'', "''");
+        conn.execute_batch(&format!(
+            "DROP VIEW IF EXISTS temp.tariffs;
+             CREATE TEMP VIEW temp.tariffs AS
+             SELECT doc_id, hospital, section, code, item_name, class_name, price, page_label
+             FROM main.kb_tariffs
+             WHERE tenant = '{esc_tenant}' OR shared = 1;"
+        ))?;
+        let mut stmt = conn.prepare(sql)?;
+        let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let mut out_rows: Vec<Vec<String>> = Vec::new();
+        let mut truncated = false;
+        let mut qrows = stmt.query([])?;
+        while let Some(r) = qrows.next()? {
+            if out_rows.len() >= max_rows {
+                truncated = true;
+                break;
+            }
+            let mut row_vals = Vec::with_capacity(cols.len());
+            for i in 0..cols.len() {
+                let v = match r.get_ref(i) {
+                    Ok(rusqlite::types::ValueRef::Null) => String::new(),
+                    Ok(rusqlite::types::ValueRef::Integer(n)) => n.to_string(),
+                    Ok(rusqlite::types::ValueRef::Real(f)) => f.to_string(),
+                    Ok(rusqlite::types::ValueRef::Text(b)) => String::from_utf8_lossy(b).into_owned(),
+                    Ok(rusqlite::types::ValueRef::Blob(b)) => format!("<{} bytes>", b.len()),
+                    Err(_) => String::new(),
+                };
+                row_vals.push(v);
+            }
+            out_rows.push(row_vals);
+        }
+        Ok((cols, out_rows, truncated))
+    }
+
+    /// Returns admin dashboard overview: active sessions, per-user usage today, and low-text PDF alerts.
+    pub fn admin_overview(&self, now_s: i64, today_start_s: i64) -> Result<Value> {
+        let conn = self.conn();
+        let mut st_sess = conn.prepare(
+            "SELECT username, display, COUNT(*), MAX(expires)
+             FROM sessions WHERE expires > ?1
+             GROUP BY username ORDER BY MAX(expires) DESC LIMIT 30",
+        )?;
+        let sessions: Vec<Value> = st_sess
+            .query_map([now_s], |r| {
+                Ok(serde_json::json!({
+                    "username": r.get::<_, String>(0)?,
+                    "display": r.get::<_, String>(1)?,
+                    "sessions": r.get::<_, i64>(2)?,
+                    "expires": r.get::<_, i64>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut st_use = conn.prepare(
+            "SELECT tenant, via, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), MAX(ts)
+             FROM usage_events WHERE ts >= ?1
+             GROUP BY tenant, via ORDER BY MAX(ts) DESC LIMIT 30",
+        )?;
+        let usage_today: Vec<Value> = st_use
+            .query_map([today_start_s], |r| {
+                Ok(serde_json::json!({
+                    "tenant": r.get::<_, String>(0)?,
+                    "via": r.get::<_, String>(1)?,
+                    "requests": r.get::<_, i64>(2)?,
+                    "input_tokens": r.get::<_, i64>(3)?,
+                    "output_tokens": r.get::<_, i64>(4)?,
+                    "last_ts": r.get::<_, i64>(5)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut st_low = conn.prepare(
+            "SELECT id, name, units, chars, ocr_pages
+             FROM kb_docs
+             WHERE kind = 'PDF' AND units >= 10 AND (chars * 1.0 / units) < 400
+             ORDER BY (chars * 1.0 / units) ASC LIMIT 20",
+        )?;
+        let low_text_docs: Vec<Value> = st_low
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "units": r.get::<_, i64>(2)?,
+                    "chars": r.get::<_, i64>(3)?,
+                    "ocr_pages": r.get::<_, i64>(4)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let total_docs: i64 = conn.query_row("SELECT COUNT(*) FROM kb_docs", [], |r| r.get(0))?;
+        let total_chunks: i64 = conn.query_row("SELECT COUNT(*) FROM kb_chunks", [], |r| r.get(0))?;
+        let total_tariffs: i64 = conn.query_row("SELECT COUNT(*) FROM kb_tariffs", [], |r| r.get(0))?;
+
+        Ok(serde_json::json!({
+            "active_sessions": sessions,
+            "usage_today": usage_today,
+            "low_text_docs": low_text_docs,
+            "kb_totals": {
+                "docs": total_docs,
+                "chunks": total_chunks,
+                "tariffs": total_tariffs,
+            }
+        }))
+    }
+
+    pub fn kb_set_category(&self, tenant: &str, is_admin: bool, id: &str, category: &str) -> Result<bool> {
+        let conn = self.conn();
+        let n = if is_admin {
+            conn.execute("UPDATE kb_docs SET category = ?1 WHERE id = ?2", params![category, id])?
+        } else {
+            conn.execute(
+                "UPDATE kb_docs SET category = ?1 WHERE id = ?2 AND tenant = ?3",
+                params![category, id, tenant],
+            )?
+        };
+        Ok(n > 0)
+    }
+
+    pub fn kb_delete_doc(&self, tenant: &str, is_admin: bool, id: &str) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let allowed: Option<String> = if is_admin {
+            tx.query_row("SELECT id FROM kb_docs WHERE id = ?1", [id], |r| r.get(0)).optional()?
+        } else {
+            tx.query_row(
+                "SELECT id FROM kb_docs WHERE id = ?1 AND tenant = ?2",
+                params![id, tenant],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if allowed.is_none() {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT pk FROM kb_chunks WHERE doc_id = ?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM kb_docs WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn kb_search(
+        &self,
+        tenant: &str,
+        query: &str,
+        doc_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbSearchHit>> {
+        self.kb_search_filtered(tenant, query, doc_id, None, limit)
+    }
+
+    pub fn kb_search_filtered(
+        &self,
+        tenant: &str,
+        query: &str,
+        doc_id: Option<&str>,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbSearchHit>> {
+        let limit = limit.clamp(1, 60) as i64;
+        // 1. Try medical/tariff synonym-expanded AND query first for high precision + bilingual recall.
+        if let Some(exp_q) = fts_medical_query(query) {
+            let hits = self.kb_search_fts_raw(tenant, &exp_q, doc_id, category, limit)?;
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+        // 2. Fallback to standard AND query, then relaxed OR query.
+        let Some(and_q) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut hits = self.kb_search_fts_raw(tenant, &and_q, doc_id, category, limit)?;
+        if hits.is_empty() {
+            if let Some(or_q) = fts_or_query(query) {
+                if or_q != and_q {
+                    hits = self.kb_search_fts_raw(tenant, &or_q, doc_id, category, limit)?;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    fn kb_search_fts_raw(
+        &self,
+        tenant: &str,
+        fts_expr: &str,
+        doc_id: Option<&str>,
+        category: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<KbSearchHit>> {
+        let conn = self.conn();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<KbSearchHit> {
+            Ok(KbSearchHit {
+                doc_id: r.get(0)?,
+                doc_name: r.get(1)?,
+                page_label: r.get(2)?,
+                chunk_idx: r.get(3)?,
+                content: r.get(4)?,
+                score: r.get(5)?,
+            })
+        };
+        let rows = if let Some(did) = doc_id {
+            let mut st = conn.prepare(
+                "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content, -bm25(kb_chunks_fts) AS score
+                 FROM kb_chunks_fts f
+                 JOIN kb_chunks c ON c.pk = f.rowid
+                 JOIN kb_docs d ON d.id = c.doc_id
+                 WHERE kb_chunks_fts MATCH ?1 AND (d.tenant = ?2 OR d.shared = 1) AND d.id = ?3
+                 ORDER BY bm25(kb_chunks_fts)
+                 LIMIT ?4",
+            )?;
+            let r = st
+                .query_map(params![fts_expr, tenant, did, limit], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            r
+        } else if let Some(cat) = category {
+            let mut st = conn.prepare(
+                "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content, -bm25(kb_chunks_fts) AS score
+                 FROM kb_chunks_fts f
+                 JOIN kb_chunks c ON c.pk = f.rowid
+                 JOIN kb_docs d ON d.id = c.doc_id
+                 WHERE kb_chunks_fts MATCH ?1 AND (d.tenant = ?2 OR d.shared = 1) AND lower(d.category) = lower(?3)
+                 ORDER BY bm25(kb_chunks_fts)
+                 LIMIT ?4",
+            )?;
+            let r = st
+                .query_map(params![fts_expr, tenant, cat, limit], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            r
+        } else {
+            let mut st = conn.prepare(
+                "SELECT d.id, d.name, c.page_label, c.chunk_idx, c.content, -bm25(kb_chunks_fts) AS score
+                 FROM kb_chunks_fts f
+                 JOIN kb_chunks c ON c.pk = f.rowid
+                 JOIN kb_docs d ON d.id = c.doc_id
+                 WHERE kb_chunks_fts MATCH ?1 AND (d.tenant = ?2 OR d.shared = 1)
+                 ORDER BY bm25(kb_chunks_fts)
+                 LIMIT ?3",
+            )?;
+            let r = st
+                .query_map(params![fts_expr, tenant, limit], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            r
+        };
+        Ok(rows)
+    }
 }
 
 /// Check the shape the UI relies on. Returns the thread id.
@@ -1173,6 +2029,61 @@ fn searchable_text(t: &Value) -> String {
 
 /// Turn free text into an FTS5 query: every word becomes a quoted prefix term, ANDed together,
 /// so user input can never be parsed as FTS syntax.
+fn medical_synonyms(word: &str) -> &'static [&'static str] {
+    match word {
+        "kamar" | "ruang" | "bangsal" => &["kamar", "rawat inap", "ruang perawatan", "akomodasi"],
+        "inap" => &["inap", "kamar", "ruang perawatan"],
+        "cabut" | "ekstraksi" => &["cabut", "ekstraksi", "pencabutan"],
+        "gigi" | "dental" => &["gigi", "dental", "odontologi"],
+        "sesar" | "caesar" | "caesarea" => &["sesar", "sectio caesarea", "sc"],
+        "usg" | "ultrasonografi" => &["usg", "ultrasonografi", "ultrasound"],
+        "rontgen" | "xray" => &["rontgen", "x-ray", "foto thorax", "radiologi"],
+        "visite" | "visit" => &["visite", "visit", "kunjungan dokter"],
+        "igd" | "ugd" => &["igd", "ugd", "gawat darurat"],
+        "lab" | "laboratorium" => &["lab", "laboratorium", "patologi"],
+        "persalinan" | "melahirkan" | "partus" => &["persalinan", "partus", "melahirkan", "kebidanan"],
+        "bius" | "anestesi" => &["bius", "anestesi", "anastesi"],
+        "bedah" | "operasi" => &["bedah", "operasi", "ok", "tindakan bedah"],
+        "konsultasi" | "konsul" => &["konsultasi", "konsul", "poliklinik"],
+        "hemodialisa" | "hemodialisis" => &["hemodialisa", "hemodialisis", "cuci darah", "hd"],
+        "fisioterapi" | "rehab" => &["fisioterapi", "rehabilitasi medik", "rehab"],
+        "kandungan" | "obgyn" | "kebidanan" => &["kandungan", "obgyn", "kebidanan", "obstetri"],
+        "anak" | "pediatri" => &["anak", "pediatri", "pediatrik"],
+        "jantung" | "kardiologi" => &["jantung", "kardiologi", "ekg", "echocardiografi"],
+        "mata" | "oftalmologi" => &["mata", "oftalmologi"],
+        "farmasi" | "obat" => &["farmasi", "obat", "alkes"],
+        _ => &[],
+    }
+}
+
+fn fts_medical_query(input: &str) -> Option<String> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut expanded = false;
+    for raw in input.split_whitespace().take(12) {
+        let w = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        if w.is_empty() {
+            continue;
+        }
+        let low = w.to_ascii_lowercase();
+        let syns = medical_synonyms(&low);
+        if !syns.is_empty() {
+            expanded = true;
+            let alts: Vec<String> = syns
+                .iter()
+                .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+                .collect();
+            groups.push(format!("({})", alts.join(" OR ")));
+        } else {
+            groups.push(format!("\"{}\"*", w.replace('"', "\"\"")));
+        }
+    }
+    if expanded && !groups.is_empty() {
+        Some(groups.join(" AND "))
+    } else {
+        None
+    }
+}
+
 fn fts_query(input: &str) -> Option<String> {
     let terms: Vec<String> = input
         .split_whitespace()
@@ -1182,6 +2093,17 @@ fn fts_query(input: &str) -> Option<String> {
         .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+fn fts_or_query(input: &str) -> Option<String> {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .take(12)
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect();
+    (terms.len() >= 2).then(|| terms.join(" OR "))
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {

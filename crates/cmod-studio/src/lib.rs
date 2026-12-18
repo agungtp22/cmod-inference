@@ -12,7 +12,11 @@ pub mod api;
 pub mod audio;
 pub mod db;
 pub mod docs;
+pub mod embed;
+pub mod export;
 pub mod images;
+pub mod kb_mcp;
+pub mod knowledge;
 pub mod login;
 pub mod mcp;
 pub mod ocr;
@@ -22,6 +26,7 @@ pub mod usage;
 pub mod vendor;
 pub mod video;
 pub mod web;
+pub mod workspace;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,6 +70,8 @@ pub struct Studio {
     /// Shared single-permit gate for GPU 1 sidecars (images, audio, video) to prevent VRAM OOM.
     sidecar_gate: Arc<tokio::sync::Semaphore>,
     ocr: Arc<ocr::OcrEngine>,
+    embed: Arc<embed::EmbedEngine>,
+    workspaces: Arc<workspace::WorkspaceManager>,
     login: Option<login::Login>,
 }
 
@@ -132,8 +139,33 @@ fn build(cfg: StudioConfig) -> Studio {
     let audio = audio::AudioConfig::from_env(&data_dir);
     let video = video::VideoConfig::from_env(&data_dir);
     let ocr = Arc::new(ocr::OcrEngine::new(ocr::OcrConfig::from_env(&data_dir)));
+    let embed = Arc::new(embed::EmbedEngine::from_env(&data_dir));
+    if let (Some(db_preload), true) = (db.clone(), embed.config.enabled) {
+        let embed_preload = Arc::clone(&embed);
+        let expected_bytes = embed.config.expected_blob_bytes();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let t0 = std::time::Instant::now();
+                let res = tokio::task::spawn_blocking(move || db_preload.kb_load_all_vectors(expected_bytes)).await;
+                if let Ok(Ok(rows)) = res {
+                    let count = rows.len();
+                    embed_preload.vec_cache.load_from_blobs(rows);
+                    let (n, bytes, _) = embed_preload.vec_cache.stats();
+                    tracing::info!(
+                        vectors = n,
+                        loaded = count,
+                        ram_mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
+                        ms = t0.elapsed().as_millis(),
+                        "cmod-studio: preloaded SQLite vectors into in-memory f16 RAM cache"
+                    );
+                }
+            });
+        }
+    }
+    let workspaces = Arc::new(workspace::WorkspaceManager::new(workspace::WorkspaceConfig::from_env(&data_dir)));
+    workspaces.spawn_reaper();
     let sidecar_gate = Arc::new(tokio::sync::Semaphore::new(1));
-    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, video, sidecar_gate, ocr, login }
+    Studio { db, db_error, api_keys: cfg.api_keys, web: web::WebConfig::from_env(), images, audio, video, sidecar_gate, ocr, embed, workspaces, login }
 }
 
 #[cfg(test)]
@@ -167,6 +199,7 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/web/search", post(web::search))
         .route("/studio/v1/web/fetch", post(web::fetch))
         .route("/studio/v1/images/status", get(images::status))
+        .route("/studio/v1/images/loras", get(images::list_loras))
         .route("/studio/v1/images/generate", post(images::generate))
         .route("/studio/v1/images/{file}", get(images::serve_image))
         .route("/studio/v1/audio/status", get(audio::status))
@@ -176,6 +209,7 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/video/generate", post(video::generate))
         .route("/studio/v1/video/compose", post(video::compose))
         .route("/studio/v1/video/{file}", get(video::serve))
+        .route("/studio/v1/mcp", post(kb_mcp::handle_mcp))
         .route("/studio/v1/mcp/defaults", get(mcp::list_defaults))
         .route("/studio/v1/mcp/tools", post(mcp::list_tools))
         .route("/studio/v1/mcp/call", post(mcp::call_tool))
@@ -191,6 +225,39 @@ fn routes(studio: Arc<Studio>) -> Router {
         .route("/studio/v1/docs/fetch", post(docs::fetch))
         .route("/studio/v1/docs/raw", post(docs::raw))
         .route("/studio/v1/ocr/status", get(ocr::status))
+        .route("/studio/v1/knowledge/status", get(knowledge::status))
+        .route("/studio/v1/knowledge/docs", get(knowledge::list_docs))
+        .route("/studio/v1/knowledge/docs/{id}", axum::routing::patch(knowledge::patch_doc).delete(knowledge::delete_doc))
+        .route("/studio/v1/knowledge/docs/{id}/file", get(knowledge::serve_file))
+        .route("/studio/v1/knowledge/docs/{id}/chunks", get(knowledge::get_chunks))
+        .route("/studio/v1/knowledge/docs/{id}/reocr", post(knowledge::reocr_doc))
+        .route("/studio/v1/knowledge/upload", post(knowledge::upload))
+        .route("/studio/v1/knowledge/jobs", get(knowledge::list_jobs))
+        .route("/studio/v1/knowledge/search", post(knowledge::search))
+        .route("/studio/v1/knowledge/read_page", post(knowledge::read_page))
+        .route("/studio/v1/knowledge/query_table", post(knowledge::query_table))
+        .route("/studio/v1/knowledge/query_tariffs", post(knowledge::query_tariffs))
+        .route("/studio/v1/knowledge/ask", post(knowledge::ask_knowledge))
+        .route("/studio/v1/knowledge/reindex", post(knowledge::reindex))
+        .route("/studio/v1/exports/excel", post(export::create_excel))
+        .route("/studio/v1/exports/{id}/{filename}", get(export::download_export))
+        .route("/studio/v1/admin/overview", get(knowledge::admin_overview))
+        .route("/studio/v1/workspaces/status", get(workspace::status))
+        .route("/studio/v1/workspaces/bundle-zip", post(workspace::bundle_zip))
+        .route("/studio/v1/workspaces/{id}/files", get(workspace::list_files))
+        .route("/studio/v1/workspaces/{id}/file", get(workspace::read_file))
+        .route("/studio/v1/workspaces/{id}/write", post(workspace::write_file))
+        .route("/studio/v1/workspaces/{id}/write_batch", post(workspace::write_batch))
+        .route("/studio/v1/workspaces/{id}/edit", post(workspace::edit_file))
+        .route("/studio/v1/workspaces/{id}/delete", post(workspace::delete_file))
+        .route("/studio/v1/workspaces/{id}/zip", get(workspace::download_zip))
+        .route("/studio/v1/workspaces/{id}/exec", post(workspace::exec_command))
+        .route("/studio/v1/workspaces/{id}/server/start", post(workspace::start_server))
+        .route("/studio/v1/workspaces/{id}/server/stop", post(workspace::stop_server))
+        .route("/studio/v1/workspaces/{id}/server/logs", get(workspace::server_logs))
+        .route("/studio/v1/workspaces/{id}/preview", axum::routing::any(workspace::preview_root))
+        .route("/studio/v1/workspaces/{id}/preview/", axum::routing::any(workspace::preview_root))
+        .route("/studio/v1/workspaces/{id}/preview/{*rest}", axum::routing::any(workspace::preview_path))
         .route("/studio/vendor/{*path}", get(vendor::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(studio)
@@ -227,6 +294,8 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         })
@@ -329,6 +398,8 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
@@ -549,6 +620,8 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
@@ -569,6 +642,8 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
@@ -583,6 +658,8 @@ mod tests {
             audio: audio::AudioConfig::default(),
             video: video::VideoConfig::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
@@ -605,6 +682,8 @@ mod tests {
             audio: Default::default(),
             video: Default::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
@@ -800,6 +879,8 @@ mod tests {
             audio: Default::default(),
             video: Default::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: Some(login::Login {
                 ldap: login::LdapConfig::new(vec![], "DC=x".into()),
@@ -943,6 +1024,8 @@ mod tests {
             audio: Default::default(),
             video: Default::default(),
             ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: Arc::new(workspace::WorkspaceManager::default()),
             sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             login: None,
         });
@@ -963,6 +1046,150 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let got = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         assert_eq!(got.as_ref(), png_bytes.as_slice());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn workspace_crud_zip_and_tenant_isolation() {
+        let tmp_dir = std::env::temp_dir().join(format!("cmod-studio-ws-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let ws_mgr = Arc::new(workspace::WorkspaceManager::new(workspace::WorkspaceConfig {
+            root: tmp_dir.clone(),
+            ..Default::default()
+        }));
+        let app = router_with(Studio {
+            db: None,
+            db_error: None,
+            api_keys: vec!["key-a".into(), "key-b".into()],
+            web: Default::default(),
+            images: Default::default(),
+            audio: Default::default(),
+            video: Default::default(),
+            ocr: Arc::new(ocr::OcrEngine::default()),
+            embed: Arc::new(embed::EmbedEngine::default()),
+            workspaces: ws_mgr,
+            sidecar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            login: None,
+        });
+
+        // Status check
+        let (st, info) = call(&app, "GET", "/studio/v1/workspaces/status", Some("key-a"), None).await;
+        assert_eq!((st, info["enabled"].as_bool()), (StatusCode::OK, Some(true)));
+
+        // Write files for tenant A
+        let (st, w1) = call(
+            &app,
+            "POST",
+            "/studio/v1/workspaces/proj1/write",
+            Some("key-a"),
+            Some(json!({ "path": "package.json", "content": "{\"name\":\"demo-next\"}\n" })),
+        )
+        .await;
+        assert_eq!((st, w1["ok"].as_bool()), (StatusCode::OK, Some(true)));
+
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/studio/v1/workspaces/proj1/write",
+            Some("key-a"),
+            Some(json!({ "path": "src/app/page.tsx", "content": "export default function Page() { return <h1>Hi</h1>; }" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Path traversal is blocked
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/studio/v1/workspaces/proj1/write",
+            Some("key-a"),
+            Some(json!({ "path": "../escape.txt", "content": "nope" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Edit file
+        let (st, ed) = call(
+            &app,
+            "POST",
+            "/studio/v1/workspaces/proj1/edit",
+            Some("key-a"),
+            Some(json!({ "path": "src/app/page.tsx", "old_text": "Hi", "new_text": "Hello Next.js" })),
+        )
+        .await;
+        assert_eq!((st, ed["replacements"].as_u64()), (StatusCode::OK, Some(1)));
+
+        // Read edited file
+        let (st, rd) = call(&app, "GET", "/studio/v1/workspaces/proj1/file?path=src%2Fapp%2Fpage.tsx", Some("key-a"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(rd["content"].as_str().unwrap().contains("Hello Next.js"));
+
+        // Tenant B cannot see Tenant A's files
+        let (st, list_b) = call(&app, "GET", "/studio/v1/workspaces/proj1/files", Some("key-b"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_b["files"].as_array().unwrap().len(), 0);
+
+        // Download workspace ZIP for Tenant A
+        let req = Request::builder()
+            .uri("/studio/v1/workspaces/proj1/zip")
+            .header("authorization", "Bearer key-a")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "application/zip");
+        let zip_bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes.as_ref())).unwrap();
+        assert_eq!(archive.len(), 2);
+
+        // Stateless bundle-zip for Markdown multi-file projects
+        let req = Request::builder()
+            .method("POST")
+            .uri("/studio/v1/workspaces/bundle-zip")
+            .header("authorization", "Bearer key-b")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "name": "go-api",
+                    "files": [
+                        { "path": "go.mod", "content": "module go-api\n\ngo 1.23\n" },
+                        { "path": "cmd/api/main.go", "content": "package main\nfunc main() {}\n" }
+                    ]
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let zip_bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes.as_ref())).unwrap();
+        assert_eq!(archive.len(), 2);
+
+        // Exec when sandbox is disabled returns 503
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/studio/v1/workspaces/proj1/exec",
+            Some("key-a"),
+            Some(json!({ "command": "echo hi" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Delete file
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/studio/v1/workspaces/proj1/delete",
+            Some("key-a"),
+            Some(json!({ "path": "src/app/page.tsx" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, list_a) = call(&app, "GET", "/studio/v1/workspaces/proj1/files", Some("key-a"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_a["files"].as_array().unwrap().len(), 1);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

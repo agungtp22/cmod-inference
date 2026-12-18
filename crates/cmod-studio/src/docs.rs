@@ -43,8 +43,8 @@ const MIN_PAGE_TEXT: usize = 20;
 /// Longest side of a page image sent to the vision model; it encodes ~4096 tokens at most anyway.
 pub const PAGE_MAX_SIDE: u32 = 2400;
 const DEFAULT_MAX_IMAGES: usize = 20;
-const MAX_IMAGES: usize = 60;
-const MAX_OCR_PAGES: usize = 20;
+const MAX_IMAGES: usize = 200;
+const MAX_OCR_PAGES: usize = 60;
 /// Documents parsed at the same time; more wait for a slot.
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -328,7 +328,7 @@ fn ocr_first_on() -> bool {
 const MIN_OCR_CHARS: usize = 30;
 
 /// Extracts `body` (named `name`) into the JSON the UI gets from `/studio/v1/extract`.
-async fn extract_json(
+pub(crate) async fn extract_json(
     ocr: &crate::ocr::OcrEngine,
     name: String,
     body: Vec<u8>,
@@ -487,24 +487,57 @@ async fn extract_json(
 
 // ───────────────────────────── PDF ─────────────────────────────
 
+pub(crate) fn pdf_page_count(data: &[u8]) -> usize {
+    lopdf::Document::load_mem(data)
+        .map(|d| d.get_pages().len())
+        .unwrap_or(0)
+}
+
+fn has_real_text(s: &str) -> bool {
+    tidy(s).chars().filter(|c| c.is_alphanumeric()).count() >= 5
+}
+
 fn pdf(data: &[u8], max_images: usize) -> Result<Extracted, String> {
-    let doc = lopdf::Document::load_mem(data).map_err(|e| e.to_string())?;
+    let mut doc = lopdf::Document::load_mem(data).map_err(|e| e.to_string())?;
+    let was_encrypted = doc.is_encrypted();
+    if was_encrypted {
+        let _ = doc.decrypt("");
+    }
     let page_ids = doc.get_pages();
-    // pdf-extract has its own error cases (fonts, encodings); a scan has no text to lose anyway.
-    let texts = match pdf_extract::extract_text_from_mem_by_pages(data) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::debug!("pdf text extraction failed, trying page images: {e}");
+    // pdf-extract has its own error cases and occasional upstream panics (e.g. adobe-cmap-parser
+    // on malformed CMaps). Catch panics and fall back per-page to `lopdf::Document::extract_text`.
+    let texts = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem_by_pages(data)
+    })) {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            tracing::debug!("pdf-extract failed, falling back to lopdf text/images: {e}");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!("pdf-extract panicked (malformed CMap/font), falling back to lopdf text/images");
             Vec::new()
         }
     };
     let mut out = Extracted { units: page_ids.len(), ..Default::default() };
     for (&num, &page_id) in &page_ids {
-        let page_text = texts.get(num as usize - 1).map(String::as_str).unwrap_or("");
+        let mut page_text = texts.get(num as usize - 1).cloned().unwrap_or_default();
+        if !has_real_text(&page_text) {
+            page_text.clear();
+        }
+        if page_text.trim().chars().count() < MIN_PAGE_TEXT {
+            if let Ok(Ok(fallback)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                doc.extract_text(&[num])
+            })) {
+                if has_real_text(&fallback) && fallback.trim().chars().count() > page_text.trim().chars().count() {
+                    page_text = fallback;
+                }
+            }
+        }
         let push_text = |out: &mut Extracted| {
             if !page_text.trim().is_empty() {
                 out.text.push_str(&format!("\n\n--- Page {num} ---\n"));
-                out.text.push_str(page_text);
+                out.text.push_str(&page_text);
             }
         };
         // Pages with real text, and pages without any image (short or blank pages), stay text.
@@ -533,6 +566,37 @@ fn pdf(data: &[u8], max_images: usize) -> Result<Extracted, String> {
             }
         }
     }
+    // If pure-Rust parsers extracted neither real text nor usable images/OCR candidates
+    // (e.g. AES-256 empty-password PDF, nested Form XObjects, vector/outlined text, or
+    // JPEG2000/JBIG2/CCITT scans where `page_image` returned None), try `pdftotext` and
+    // `pdftoppm` (poppler-utils) BEFORE adding the "(Scanned pages not included)" footer.
+    if out.images.is_empty() && out.ocr_candidates.is_empty() && !has_real_text(&out.text) {
+        out.text.clear();
+        out.skipped.clear();
+        out.over_limit.clear();
+        if let Some(txt) = pdf_fallback_pdftotext(data) {
+            out.text = txt;
+        } else if let Some(imgs) = pdf_fallback_pdftoppm(data, max_images.max(MAX_OCR_PAGES).min(MAX_IMAGES)) {
+            for im in imgs {
+                let num = im.page;
+                if out.images.len() < max_images {
+                    out.text.push_str(&format!("\n\n--- Page {num}: rendered as image (page {num}) ---\n"));
+                    out.images.push(im);
+                } else {
+                    out.over_limit.push(num);
+                    if out.ocr_candidates.len() < MAX_OCR_PAGES {
+                        out.ocr_candidates.push(im);
+                    }
+                }
+            }
+        } else {
+            tracing::warn!(
+                pages = page_ids.len(),
+                encrypted = was_encrypted,
+                "pdf extraction yielded no text and no page images (install poppler-utils for pdftotext/pdftoppm fallback)"
+            );
+        }
+    }
     let mut missing: Vec<u32> = out.skipped.iter().chain(&out.over_limit).copied().collect();
     missing.sort_unstable();
     if !missing.is_empty() {
@@ -540,6 +604,82 @@ fn pdf(data: &[u8], max_images: usize) -> Result<Extracted, String> {
         out.text.push_str(&format!("\n\n(Scanned pages not included: {})\n", list.join(", ")));
     }
     Ok(out)
+}
+
+fn pdf_fallback_pdftotext(data: &[u8]) -> Option<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(data);
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = tidy(&String::from_utf8_lossy(&out.stdout));
+    has_real_text(&text).then_some(text)
+}
+
+fn pdf_fallback_pdftoppm(data: &[u8], limit: usize) -> Option<Vec<PageImage>> {
+    use std::process::{Command, Stdio};
+    if limit == 0 {
+        return None;
+    }
+    let mut rnd = [0u8; 6];
+    let _ = getrandom::getrandom(&mut rnd);
+    let tag: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("cmod-pdf-{tag}"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let in_pdf = dir.join("in.pdf");
+    let prefix = dir.join("page");
+    let res = (|| -> Option<Vec<PageImage>> {
+        std::fs::write(&in_pdf, data).ok()?;
+        let status = Command::new("pdftoppm")
+            .args([
+                "-jpeg",
+                "-r",
+                "150",
+                "-f",
+                "1",
+                "-l",
+                &limit.to_string(),
+                in_pdf.to_str()?,
+                prefix.to_str()?,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jpg"))
+            .collect();
+        files.sort();
+        let mut out = Vec::new();
+        for (i, f) in files.into_iter().take(limit).enumerate() {
+            let Ok(jpeg) = std::fs::read(&f) else { continue };
+            let (w, h) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+                .map(|im| (im.width(), im.height()))
+                .unwrap_or((0, 0));
+            out.push(PageImage { page: (i + 1) as u32, width: w, height: h, jpeg });
+        }
+        (!out.is_empty()).then_some(out)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    res
 }
 
 fn standalone_image(data: &[u8], max_images: usize) -> Result<Extracted, String> {
